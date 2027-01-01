@@ -52,7 +52,7 @@ pub fn summary(b: Board) -> str {
     let rolling = [1u64 for a in b.apps if a.health == .Rolling].len()
     if bad > 0 { return "$bad of ${count(b.apps.len(), "Deployment")} ${if bad == 1 { "needs" } else { "need" }} attention" }
     if rolling > 0 { return "$rolling of ${count(b.apps.len(), "Deployment")} rolling out" }
-    "Everything is up to date"
+    if b.blocked.is_empty() { "Everything is up to date" } else { "All that molt can read is up to date" }
 }
 
 /// What is wrong, and where to look next.
@@ -119,6 +119,12 @@ pub fn check_trouble(a: App) -> Option<str> {
 pub fn why(a: App) -> Option<str> {
     if pod_trouble(a) is .Some(t) { return .Some(t.text.clone()) }
     check_trouble(a)
+}
+
+/// Why molt can't read a namespace, and what helps.
+pub fn blocked_text(why: str) -> str {
+    if why.contains("HTTP 403") { "molt isn't allowed to. Check that the namespace exists and is listed under “namespaces” in the values of the chart." }
+    else { "molt tries again every few seconds. Deployments it already knew stay listed as they were." }
 }
 
 /// An image without its registry, which seldom tells two apart.

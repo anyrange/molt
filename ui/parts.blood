@@ -8,10 +8,9 @@ priv const DEPLOY: Icon = Icon { class: "line", path: "M13.3 8.6A5.4 5.4 0 1 1 1
 priv const SET: Icon = Icon { class: "line", path: "M2 5.5h8.5V14H2ZM5.5 5.5V2H14v8.5h-3.5" }
 priv const POD: Icon = Icon { class: "line", path: "M8 1.5 13.8 4.7v6.6L8 14.5 2.2 11.3V4.7ZM2.2 4.7 8 8l5.8-3.3M8 8v6.5" }
 priv const HISTORY: Icon = Icon { class: "line", path: "M2.7 7.4A5.4 5.4 0 1 1 4.4 12M4 1.2v4h4M8 5v3.3l2.4 1.4" }
-priv const LINES: Icon = Icon { class: "line", path: "M2 3.5h12M2 8h12M2 12.5h12" }
 priv const ARROW: Icon = Icon { class: "line", path: "M3 8h10M9 4l4 4-4 4" }
 priv const CLOSE: Icon = Icon { class: "line", path: "M3.5 3.5l9 9M12.5 3.5l-9 9" }
-priv const TILES: Icon = Icon { class: "line", path: "M2.5 2.5h4.2v4.2H2.5ZM9.3 2.5h4.2v4.2H9.3ZM2.5 9.3h4.2v4.2H2.5ZM9.3 9.3h4.2v4.2H9.3Z" }
+priv const LIST: Icon = Icon { class: "line", path: "M2 3.5h12M2 8h12M2 12.5h12" }
 priv const SEARCH: Icon = Icon { class: "line", path: "M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9ZM10.3 10.3 14 14" }
 priv const MARK: Icon = Icon { class: "mark", path: "M5 1h6a1.25 1.25 0 0 1 0 2.5H5A1.25 1.25 0 0 1 5 1ZM3.25 4.75h9.5a1.4 1.4 0 0 1 0 2.8h-9.5a1.4 1.4 0 0 1 0-2.8ZM4.4 8.8h7.2a1.3 1.3 0 0 1 0 2.6H4.4a1.3 1.3 0 0 1 0-2.6ZM6.6 12.6h2.8a1.2 1.2 0 0 1 0 2.4H6.6a1.2 1.2 0 0 1 0-2.4Z" }
 
@@ -36,7 +35,7 @@ pub fn Tag.icon(t: Tag) -> Icon {
     }
 }
 
-pub fn Pod.health(p: Pod) -> Health { if p.ready { .Ready } else if p.broken() { .Failing } else { .Rolling } }
+pub fn Pod.health(p: Pod) -> Health { if p.ready { .Ready } else if p.broken() || !p.unplaced.is_empty() { .Failing } else { .Rolling } }
 /// Its status. Kubernetes already says `Running` before a pod is ready.
 pub fn Pod.says(p: Pod) -> str {
     match p.status { "Running" if !p.ready => "Not ready", "ContainerCreating" | "PodInitializing" => "Starting", _ => p.status.clone() }
@@ -64,16 +63,14 @@ priv fn draw_status(class: str, i: Icon, text: str, mut v: web.View<Msg>) {
 priv fn draw_health(h: Health, mut v: web.View<Msg>) { draw_status(h.class(), h.icon(), h.label(), mut v) }
 priv fn draw_tag(t: Tag, mut v: web.View<Msg>) { draw_status(t.class(), t.icon(), t.label(), mut v) }
 
-/// A body with a segment for each pod. Those of a revision that is on its way out are hollow.
-priv fn draw_body(a: App, mut v: web.View<Msg>) {
-    v.span(class: "segments", decorative: true) { v =>
-        if a.wanted == 0 { v.span(class: "idle") { _ => () } }
-        for i in 0..a.rollouts.len() {
-            for p in a.rollouts[i].pods { v.span(class: p.health().class()) { v => if i != 0 { v.class("shed") } } }
-        }
-    }
+/// How many pods are ready, with a mark for each while that stays readable.
+priv fn draw_pods(a: App, mut v: web.View<Msg>) {
+    if a.wanted == 0 { v.span(class: "soft") { v => v.text("No pods") }; return }
+    let all: Vec<Pod> = []
+    for r in a.rollouts { for p in r.pods { all.push(p.clone()) } }
+    if all.len() <= 8 { v.span(class: "pods", decorative: true) { v => for p in all { v.span(class: p.health().class()) { _ => () } } } }
+    v.span(class: "ready") { v => v.text("${a.ready} of ${a.wanted}") }
 }
-priv fn pods_ready(a: App) -> str { if a.wanted == 0 { "No pods" } else { "${a.ready} of ${a.wanted} ready" } }
 
 /// Copies what people would otherwise have to select.
 priv fn draw_copy(s: State, text: str, what: str, mut v: web.View<Msg>) {

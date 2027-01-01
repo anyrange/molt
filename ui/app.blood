@@ -46,8 +46,6 @@ pub struct State {
     pub attempt: u64 = 0
     pub picks: Vec<Pick> = []
     pub query: str = ""
-    /// The list as lines instead of tiles.
-    pub lines: bool = false
     /// Whether a phone shows the filters, for which it has little room.
     pub filtering: bool = false
     /// What someone just asked to copy, for a moment.
@@ -63,7 +61,6 @@ pub enum Msg {
     Picked(Pick, bool)
     Searched(str)
     Cleared
-    Lines(bool)
     Filtering
     Find
     Copy(str)
@@ -81,7 +78,7 @@ pub fn app() -> web.App<State, Msg, Props> {
 }
 
 pub fn init(move p: Props) -> State {
-    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, picks: [], query: "", lines: false, filtering: false, copying: "", copied: .None }
+    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, picks: [], query: "", filtering: false, copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
@@ -107,7 +104,6 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.picks = [p.clone() for p in s.picks if p != pick]
             if on { s.picks.push(move pick) }
         }
-        .Lines(on) => s.lines = on
         .Filtering => s.filtering = !s.filtering
         .Searched(text) => s.query = move text
         .Cleared => {

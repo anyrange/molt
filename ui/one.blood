@@ -39,8 +39,10 @@ priv fn draw_strip(s: State, a: App, mut v: web.View<Msg>) {
     v.dl(class: "strip") { v =>
         fact("App health", mut v) { v =>
             v.div(class: "big") { v => draw_health(a.health, mut v) }
-            draw_body(a, mut v)
-            v.p { v => v.text(if a.health == .Rolling && !a.rollouts.is_empty() { "${ready_in(a.rollouts[0])} of ${a.wanted} pods replaced" } else { pods_ready(a) }) }
+            v.p { v =>
+                draw_pods(a, mut v)
+                if a.wanted != 0 { v.text(if a.health == .Rolling && !a.rollouts.is_empty() { " pods ready, ${ready_in(a.rollouts[0])} replaced" } else { " pods ready" }) }
+            }
         }
         fact("Image status", mut v) { v =>
             v.div(class: "big") { v => draw_tag(tag_of(a), mut v) }
@@ -71,7 +73,7 @@ priv fn draw_troubles(s: State, a: App, mut v: web.View<Msg>) {
                 v.p(class: "soft") { v =>
                     v.text("In ")
                     v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: t.pod.clone() }) { v => v.text(t.pod) }
-                    v.text(". To see why, run:")
+                    v.text(". To look closer, run:")
                 }
                 draw_command(s, t.command, mut v)
             }
@@ -116,8 +118,8 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
                 v.ul(role: "list") { v =>
                     v.each(sets, { r => r.set.clone() }) { r, v =>
                         v.li { v =>
-                            // The old skin, and what comes out of it.
-                            if sets.len() > 1 { v.class(if r.set == sets[0].set { "fresh" } else { "shed" }) }
+                            // An empty skin, once something new came out of it.
+                            if r.set != sets[0].set { v.class("shed") }
                             draw_node(a, item, r.set, mut v) { v =>
                                 draw_kind(SET, "rs", mut v)
                                 draw_name(r.set, mut v)
@@ -128,7 +130,11 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
                                 v.span(class: "badges") { v => draw_badge(age(r.at, now), mut v); draw_badge("rev:${r.revision}", mut v) }
                             }
                             if r.pods.is_empty() { return }
-                            v.ul(role: "list") { v => v.each(r.pods, { p => p.name.clone() }) { p, v => v.li { v => draw_pod_node(a, item, p, now, mut v) } } }
+                            let some = few(r, item)
+                            v.ul(role: "list") { v =>
+                                v.each(some, { p => p.name.clone() }) { p, v => v.li { v => draw_pod_node(a, item, p, now, mut v) } }
+                                if some.len() < r.pods.len() { v.li(key: "more") { v => draw_more(a, r, some, mut v) } }
+                            }
                         }
                     }
                 }
@@ -149,6 +155,30 @@ priv fn draw_pod_node(a: App, item: str, p: Pod, now: i64, mut v: web.View<Msg>)
             draw_badge(age(p.at, now), mut v)
             if p.restarts != 0 { draw_badge(count(p.restarts, "restart"), mut v) }
             draw_badge("${[1u64 for c in p.containers if c.ready].len()}/${p.containers.len()}", mut v)
+        }
+    }
+}
+
+priv const MANY: u64 = 8
+
+/// The pods to show in the tree. Of many, those that aren't ready matter, and the one someone opened.
+pub fn few(r: Rollout, item: str) -> Vec<Pod> {
+    if r.pods.len() <= MANY { return r.pods.clone() }
+    let out: Vec<Pod> = []
+    for p in r.pods { if p.name == item || !p.ready && out.len() < MANY - 1 { out.push(p.clone()) } }
+    out
+}
+
+priv fn draw_more(a: App, r: Rollout, some: Vec<Pod>, mut v: web.View<Msg>) {
+    let rest = [p.clone() for p in r.pods if ![q.name.clone() for q in some].contains(p.name)]
+    let ready = [1u64 for p in rest if p.ready].len()
+    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: r.set.clone() }, class: "node") { v =>
+        draw_kind(POD, "pods", mut v)
+        v.span(class: "name") { v => v.text("${rest.len()} ${if some.is_empty() { "pods" } else { "more pods" }}") }
+        v.span(class: "marks") { v =>
+            let health: Health = if ready == rest.len() { .Ready } else { .Rolling }
+            draw_icon(health.icon(), mut v)
+            v.span { v => v.text(if ready == rest.len() { "All ready" } else { "$ready ready" }) }
         }
     }
 }
@@ -182,6 +212,17 @@ priv fn draw_details(s: State, a: App, item: str, mut v: web.View<Msg>) {
                     draw_change(a, r, mut v)
                     v.h3 { v => v.text("Images") }
                     for i in r.images { draw_image(s, "", i, "", mut v) }
+                    if r.pods.is_empty() { return }
+                    v.h3 { v => v.text("Pods") }
+                    v.ul(class: "list", role: "list") { v =>
+                        v.each(r.pods, { p => p.name.clone() }) { p, v =>
+                            v.li { v =>
+                                draw_icon(p.health().icon(), mut v)
+                                v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: p.name.clone() }) { v => v.text(p.name) }
+                                v.span(class: "soft") { v => v.text(p.says()) }
+                            }
+                        }
+                    }
                     return
                 }
                 for p in r.pods { if p.name == item { draw_pod(s, a, r, p, mut v); return } }

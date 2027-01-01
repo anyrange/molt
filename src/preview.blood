@@ -2,7 +2,8 @@
 ///
 ///     ui/build.sh && blood run molt.preview.main
 ///
-/// `-- empty` shows a cluster where nothing follows molt yet.
+/// `-- empty` shows a cluster where nothing follows molt yet, and `-- strain` one with many pods, a pod
+/// that fits nowhere and a namespace that can't be read.
 namespace molt.preview
 
 priv const PORT: u16 = 8080
@@ -22,7 +23,9 @@ priv struct Fake {
     rollouts: Vec<molt.ui.Rollout> = []
 }
 
-priv fn cluster(now: i64) -> Vec<Fake> {
+priv const LOCKED: str = "payments"
+
+priv fn cluster(now: i64, strain: bool) -> Vec<Fake> {
     let apps: Vec<Fake> = [
         Fake { space: "shop", name: "storefront", images: ["ghcr.io/acme/storefront:main"], replicas: 3, quiet: 0 }
         Fake { space: "shop", name: "checkout-api", images: ["ghcr.io/acme/checkout-migrations:main", "ghcr.io/acme/checkout-api:main"], replicas: 2 }
@@ -31,6 +34,10 @@ priv fn cluster(now: i64) -> Vec<Fake> {
         Fake { space: "tools", name: "docs", images: ["docker.io/acme/docs:latest"], replicas: 1 }
         Fake { space: "tools", name: "load-test", images: ["ghcr.io/acme/load-test:latest"], replicas: 0 }
     ]
+    if strain {
+        apps.push(Fake { space: "shop", name: "thumbnail-workers", images: ["ghcr.io/acme/thumbnails:main"], replicas: 40 })
+        apps.push(Fake { space: "tools", name: "model-training", images: ["ghcr.io/acme/training:latest"], replicas: 1 })
+    }
     for a in mut apps {
         let followed = a.images.clone()
         for n in 0..4u64 {
@@ -90,6 +97,7 @@ priv layer FakeRegistry(started: i64): molt.Registry needs { std.sys.Clock } {
 
 priv layer FakeInventory(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): molt.Inventory needs { std.sys.Clock } {
     fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble } {
+        if space == LOCKED { fail molt.trouble("GET /apis/apps/v1/namespaces/$space/deployments: HTTP 403") }
         let at = now()
         let out: Vec<molt.ui.App> = []
         Shared.with_mutex<Vec<Fake>, ()>(state) { mut apps => for a in apps { if a.space == space { out.push(look_at(a, at)) } } }
@@ -103,11 +111,13 @@ priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
     let age = now - rollouts[0].at
     // The new pods come up one after the other, and each one replaces an old one.
     let up = if age >= START { a.replicas } else { age.to_u64() * a.replicas / START.to_u64() }
-    let crashing = a.name == "search"
+    let crashing = a.name == "search" || a.name == "thumbnail-workers"
+    let homeless = a.name == "model-training"
     for n in 0..a.replicas {
         let bad = crashing && n == 1
-        let status = if bad { "CrashLoopBackOff" } else if n < up { "Running" } else { "ContainerCreating" }
+        let status = if homeless { "Pending" } else if bad { "CrashLoopBackOff" } else if n < up { "Running" } else { "ContainerCreating" }
         rollouts[0].pods.push(pod(rollouts[0], n, status))
+        if homeless { rollouts[0].pods[0].node = ""; rollouts[0].pods[0].unplaced = "0/3 nodes are available: 3 Insufficient nvidia.com/gpu." }
         if n >= up { rollouts[1].pods.push(pod(rollouts[1], n, "Running")) }
     }
     rollouts.truncate(11)
@@ -115,15 +125,15 @@ priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
         space: a.space.clone()
         name: a.name.clone()
         images: rollouts[0].images.clone()
-        health: if a.replicas == 0 { .Stopped } else if crashing { .Failing } else if up < a.replicas { .Rolling } else { .Ready }
-        ready: if crashing { 1 } else { a.replicas }
+        health: if a.replicas == 0 { .Stopped } else if crashing || homeless { .Failing } else if up < a.replicas { .Rolling } else { .Ready }
+        ready: if homeless { 0 } else if crashing { a.replicas - 1 } else { a.replicas }
         wanted: a.replicas
         rollouts
     }
 }
 
 priv fn pod(of: molt.ui.Rollout, n: u64, status: str) -> molt.ui.Pod {
-    let started = status != "ContainerCreating"
+    let started = status != "ContainerCreating" && status != "Pending"
     let ready = status == "Running"
     let restarts: u64 = if started && !ready { 7 } else { 0 }
     let containers = [molt.ui.Container { name: "app-$i", image: of.images[i].image.clone(), digest: if started { of.images[i].digest.clone() } else { "" }, status: status.clone(), ready, restarts } for i in 0..of.images.len()]
@@ -136,9 +146,10 @@ pub fn main() fails { std.sys.IoError } {
         defer std.sys.Signals.close(move stop)?
         let started = now()
         let empty = std.os.args().contains("empty")
-        let state = Shared.new_mutex<Vec<Fake>>(if empty { [] } else { cluster(started) })
+        let strain = std.os.args().contains("strain")
+        let state = Shared.new_mutex<Vec<Fake>>(if empty { [] } else { cluster(started, strain) })
         defer Shared.release_mutex(move state)
-        let watched = molt.Watched { spaces: ["shop", "tools"], interval: 5 }
+        let watched = molt.Watched { spaces: if strain { ["shop", "tools", LOCKED.clone()] } else { ["shop", "tools"] }, interval: 5 }
         let desk = Shared.new_mutex<molt.Desk>(molt.Desk.new(watched))
         defer Shared.release_mutex(move desk)
         provide { std.tasks.PoolTasks, FakeCluster(state), FakeRegistry(started), FakeInventory(state), molt.Checks.Kept(desk) } {
