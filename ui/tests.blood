@@ -47,6 +47,23 @@ test "the page follows the stream, and says when it lost it" {
     assert t.state().link == .Live
 }
 
+priv fn listens(s: State) -> bool {
+    let sub = web.Subs.new<Msg>()
+    listen(s, mut sub)
+    sub.has_timer("tick")
+}
+
+test "a page that nobody sees holds no connection, and catches up once it is seen" {
+    let t = web.TestApp.new(app(), Props { board: board("before") })?
+    assert listens(t.state())
+    t.emit_visible(false)
+    assert !listens(t.state())
+    t.emit_visible(true)
+    assert listens(t.state())
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(board("after")) })
+    assert t.render_html().contains("after")
+}
+
 test "what the cluster says can't become markup" {
     let evil = "<img src=x onerror=alert(1)>\"'"
     let tagged = Tagged { image: evil.clone(), digest: evil.clone() }

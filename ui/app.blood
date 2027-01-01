@@ -47,6 +47,9 @@ pub struct State {
     pub quiet: u64 = 0
     /// Names the connection. A new number opens a new one.
     pub attempt: u64 = 0
+    /// Whether nobody can see the page: its tab is in the background, or the browser only keeps it
+    /// for the Back button.
+    pub hidden: bool = false
     pub picks: Vec<Pick> = []
     pub query: str = ""
     /// Whether a phone shows the filters, for which it has little room.
@@ -62,6 +65,7 @@ pub struct State {
 pub enum Msg {
     Heard(web.StreamEvent)
     Tick
+    Seen(bool)
     Went(Route)
     Picked(Pick, bool)
     Searched(str)
@@ -87,13 +91,18 @@ pub fn app() -> web.App<State, Msg, Props> {
 
 pub fn init(move p: Props) -> State {
     let drawer = item_of(p.route)
-    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, picks: [], query: "", filtering: false, drawer, copying: "", copied: .None }
+    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks: [], query: "", filtering: false, drawer, copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.route<Route, Msg> { move r => .Went(move r) }
-    sub.events("live-${s.attempt}", LIVE, events: [BOARD.clone(), TIME.clone()]) { move e => .Heard(move e) }
-    sub.every("tick", std.time.seconds(TICK.to_i64()), .Tick)
+    sub.visible { on => .Seen(on) }
+    // A browser opens only six connections to one address. Pages that nobody sees would use them
+    // up, and the next one would never load. A new connection starts with the whole board.
+    if !s.hidden {
+        sub.events("live-${s.attempt}", LIVE, events: [BOARD.clone(), TIME.clone()]) { move e => .Heard(move e) }
+        sub.every("tick", std.time.seconds(TICK.to_i64()), .Tick)
+    }
     if s.route is .All { sub.shortcut("/", .Find) }
     sub.clipboard("copy") { done => .Copied(done) }
     if !s.copying.is_empty() { sub.after("copied-${s.copying}", std.time.seconds(2), .Forget) }
@@ -109,6 +118,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.quiet += TICK
             if s.quiet >= TOO_QUIET { s.link = .Lost; s.quiet = 0; s.attempt += 1 }
         }
+        .Seen(on) => { s.hidden = !on; s.quiet = 0 }
         .Went(route) => went(mut s, move route, mut c)
         .Picked(pick, on) => {
             s.picks = [p.clone() for p in s.picks if p != pick]
