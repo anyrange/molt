@@ -1,5 +1,4 @@
 *
 !package.blood
 !package.lock
-!scripts/install-toolchain.sh
 !src

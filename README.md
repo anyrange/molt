@@ -15,15 +15,15 @@ molt polls container registries and restarts Kubernetes Deployments when the dig
 No image is published yet. Build it from a clone and load it onto your cluster:
 
 ```sh
-docker build -t molt:0.1.0 .
-docker save molt:0.1.0 | sudo k3s ctr images import -   # on a K3s node; otherwise push it to your registry
+podman build -t molt:0.1.0 .
+podman save molt:0.1.0 | sudo k3s ctr images import -   # on a K3s node; otherwise push it to your registry
 ```
 
 Write `values.yaml` (see [chart/README.md](chart/README.md) for all values):
 
 ```yaml
 image:
-  repository: docker.io/library/molt
+  repository: localhost/molt
 namespaces:               # must already exist
   - name: my-app
     pullSecrets: [ghcr]   # only for private images
@@ -78,13 +78,3 @@ To roll back, point the Deployment at a fixed tag or move the tag back.
 - Deployments only.
 - No semver policies, webhooks, notifications, or UI.
 - Registries must use HTTPS with TLS 1.3 and a publicly trusted certificate.
-- Blood is pre-alpha.
-
-## Build and test
-
-```sh
-scripts/install-toolchain.sh                 # pinned Blood compiler, into .toolchain/0.0.30
-export PATH="$PWD/.toolchain/0.0.30:$PATH"
-blood test
-tests/e2e/run.sh molt:0.1.0                  # throwaway K3s in Docker
-```
