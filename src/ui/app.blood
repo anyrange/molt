@@ -93,6 +93,8 @@ pub enum Msg {
     Forget
     Closed
     Shut
+    Leave
+    Left
 }
 
 priv const TICK: u64 = 5
@@ -118,10 +120,11 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     // A browser opens only six connections to one address. Pages that nobody sees would use them
     // up, and the next one would never load. A new connection starts with the whole board.
     if !s.hidden {
-        sub.events("live-${s.attempt}", LIVE, events: [BOARD.clone(), TIME.clone()]) { move e => .Heard(move e) }
+        sub.events("live-${s.attempt}", LIVE, events: [BOARD.clone(), TIME.clone(), OUT.clone()]) { move e => .Heard(move e) }
         sub.every("tick", std.time.seconds(TICK.to_i64()), .Tick)
     }
     if owner(s.route) is .None { sub.shortcut("/", .Find) }
+    sub.responses { _, move _ => .Left }
     sub.clipboard("copy") { done => .Copied(done) }
     if !s.copying.is_empty() { sub.after("copied-${s.copying}", std.time.seconds(2), .Forget) }
     if s.route is .Item { .. } { sub.shortcut("Escape", .Closed, prevent: false) }
@@ -130,7 +133,14 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
 
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     match move msg {
-        .Heard(event) => heard(mut s, move event)
+        .Heard(event) => {
+            // molt draws the login in place of any page.
+            if event is .Event { name, .. } { if name == OUT { c.reload(); return } }
+            heard(mut s, move event)
+        }
+        .Leave => { let _ = c.fetch(web.Request.post("/logout")) }
+        // All its pages also hear of it through their streams. This one may have lost that.
+        .Left => c.reload()
         .Tick => {
             s.board.now += TICK.to_i64()
             s.quiet += TICK

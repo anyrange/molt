@@ -24,11 +24,15 @@ priv const TAGS: [Tag; 3] = [.Current, .Failed, .Unchecked]
 priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
         v.link("/", class: "brand", label: "molt, all applications") { v => v.strong { v => v.text("molt") }; if !s.board.version.is_empty() { v.span { v => v.text("v${s.board.version}") } } }
-        if s.board.apps.is_empty() { return }
         let here: Option<App> = .None
         for a in s.board.apps { if owner(s.route) == .Some(Route.One { space: a.space.clone(), name: a.name.clone() }) { here = .Some(a.clone()) } }
-        draw_filters(s, here, mut v)
+        if !s.board.apps.is_empty() { draw_filters(s, here, mut v) }
+        draw_leave(mut v)
     }
+}
+
+priv fn draw_leave(mut v: web.View<Msg>) {
+    v.form("leave", "/logout", { move _ => .Leave }) { v => v.submit("Log out") }
 }
 
 /// For the list, or for the tree of the Deployment on the page. Both start with the same ones.

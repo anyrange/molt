@@ -1,4 +1,4 @@
-namespace molt
+namespace molt.page
 
 priv const APP: str = r#"{"metadata":{"name":"app","namespace":"n","uid":"d","generation":3,"annotations":{"molt/policy":"force","molt/deployed":"a:1@sha256:new","deployment.kubernetes.io/revision":"4"}},
     "spec":{"replicas":2,"template":{"spec":{"containers":[{"image":"a:1","imagePullPolicy":"Always"},{"image":"side:1","imagePullPolicy":"IfNotPresent"}]}}},
@@ -10,7 +10,7 @@ priv fn set(revision: u64, notes: str) -> str {
 }
 priv fn by_molt(at: str, digest: str) -> str { "\"molt/restarted-at\":\"$at\",\"molt/deployed\":\"a:1@$digest\"" }
 
-priv fn read(deployment: str, sets: Vec<str>, pods: Vec<str>) -> Vec<ui.App> fails { std.json.Bad } {
+priv fn read(deployment: str, sets: Vec<str>, pods: Vec<str>) -> Vec<molt.ui.App> fails { std.json.Bad } {
     let all = [std.json.decode<PodItem>(p)? for p in pods]
     apps_of([std.json.decode<RunningDeployment>(deployment)?], [std.json.decode<ReplicaSet>(s)? for s in sets], all, Traffic {})
 }
@@ -27,7 +27,7 @@ test "rollouts come from ReplicaSets, and only molt's own have its name on them"
     assert apps.len() == 1
     let a = apps[0]
     assert a.space == "n" && a.name == "app" && a.ready == 2 && a.wanted == 2 && a.health == .Ready
-    assert a.images == [ui.Tagged { image: "a:1", digest: "sha256:new" }]
+    assert a.images == [molt.ui.Tagged { image: "a:1", digest: "sha256:new" }]
     assert [r.revision for r in a.rollouts] == [4, 3, 2, 1]
     assert [r.by_molt for r in a.rollouts] == [true, false, true, false]
     assert [r.at for r in a.rollouts] == [120, 3, 60, 1]
@@ -38,7 +38,7 @@ test "only followed Deployments show" {
     assert read(APP.replace("molt/policy", "other/policy"), [], [])?.is_empty()
 }
 
-priv fn pod(status: str) -> ui.Pod fails { std.json.Bad } {
+priv fn pod(status: str) -> molt.ui.Pod fails { std.json.Bad } {
     pod_of(std.json.decode<PodItem>("{\"metadata\":{\"name\":\"p\"},\"status\":$status}")?)
 }
 
@@ -61,16 +61,16 @@ test "pods say where they run and what, but not what their containers printed" {
                 {"name":"app","ready":true,"imageID":"docker.io/library/a@sha256:abc","state":{"running":{"startedAt":"1970-01-01T00:01:10Z"}}}]}}"#)?)
     assert p.at == 60 && p.node == "n1" && p.unplaced == ""
     assert p.containers == [
-        ui.Container { name: "init", image: "i:1", status: "Completed", ready: true }
-        ui.Container { name: "app", image: "a:1", digest: "sha256:abc", status: "Running", ready: true }
-        ui.Container { name: "side", image: "s:1", status: "RunContainerError", restarts: 3 }
+        molt.ui.Container { name: "init", image: "i:1", status: "Completed", ready: true }
+        molt.ui.Container { name: "app", image: "a:1", digest: "sha256:abc", status: "Running", ready: true }
+        molt.ui.Container { name: "side", image: "s:1", status: "RunContainerError", restarts: 3 }
     ]
     assert !std.json.encode(p).contains("hunter2")
     assert pod(r#"{"phase":"Pending","conditions":[{"reason":"Unschedulable","message":"0/1 nodes are available"}]}"#)?.unplaced == "0/1 nodes are available"
 }
 
 /// The Deployment's health with a part of it replaced.
-priv fn health(from: str, to: str) -> ui.Health fails { std.json.Bad } { read(APP.replace(from, to), [set(4, "")], [])?[0].health }
+priv fn health(from: str, to: str) -> molt.ui.Health fails { std.json.Bad } { read(APP.replace(from, to), [set(4, "")], [])?[0].health }
 
 test "health of a Deployment" {
     assert health("\"replicas\":2,\"template\"", "\"replicas\":0,\"template\"")? == .Stopped
@@ -98,11 +98,11 @@ test "only what leads to the Deployment's pods shows as its traffic" {
     let unrelated = std.json.decode<IngressItem>(r#"{"metadata":{"name":"none"},"spec":{"rules":[{"host":"b.example","http":{"paths":[{"path":"/","backend":{"service":{"name":"other"}}}]}}]}}"#)?
     let route = std.json.decode<HttpRoute>(r#"{"metadata":{"name":"gate"},"spec":{"hostnames":["c.example"],"rules":[{"backendRefs":[{"name":"web","port":80},{"name":"web","namespace":"elsewhere"}]}]}}"#)?
     let a = apps_of([app], [], [], Traffic { services, ingresses: [ingress, fallback, unrelated], routes: [route] })[0].clone()
-    assert a.services == [ui.Service { name: "web", reach: "ClusterIP", ports: [80, 443] }]
+    assert a.services == [molt.ui.Service { name: "web", reach: "ClusterIP", ports: [80, 443] }]
     assert a.entries == [
-        ui.Entry { name: "gate", kind: "HTTPRoute", ways: [ui.Way { host: "c.example", path: "/", service: "web" }] }
-        ui.Entry { name: "rest", kind: "Ingress", ways: [ui.Way { service: "web" }] }
-        ui.Entry { name: "site", kind: "Ingress", ways: [ui.Way { host: "a.example", path: "/", service: "web" }] }
+        molt.ui.Entry { name: "gate", kind: "HTTPRoute", ways: [molt.ui.Way { host: "c.example", path: "/", service: "web" }] }
+        molt.ui.Entry { name: "rest", kind: "Ingress", ways: [molt.ui.Way { service: "web" }] }
+        molt.ui.Entry { name: "site", kind: "Ingress", ways: [molt.ui.Way { host: "a.example", path: "/", service: "web" }] }
     ]
     assert !std.json.encode(a).contains("hidden")
 }

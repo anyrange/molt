@@ -129,4 +129,6 @@ pub const LIVE: str = "/live"
 pub const BOARD: str = "board"
 /// Only the time, every [[BEAT]] seconds. Without it a dead connection would look like a quiet one.
 pub const TIME: str = "time"
+/// The login is over.
+pub const OUT: str = "out"
 pub const BEAT: u64 = 15

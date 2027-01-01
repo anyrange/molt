@@ -14,18 +14,29 @@ RUN set -eu; version=0.0.30; \
   ln -s /opt/blood/blood /usr/local/bin/blood
 WORKDIR /build
 COPY workspace.blood package.blood package.lock ./
-COPY ui/package.blood ui/
+COPY src/page/package.blood src/page/
+COPY src/ui/package.blood src/ui/
 RUN blood pkg fetch
 COPY src src
-COPY ui ui
-RUN ui/build.sh /ui
 # Blood builds for CPUs with AVX2 unless told otherwise. This runs on any x86-64.
 ENV BLOOD_CPU=generic
 RUN blood build --release --frozen -o /molt
 
+# The same with the page.
+FROM build AS build-ui
+RUN src/ui/build.sh /ui
+RUN blood build molt.page.main --release --frozen -o /molt-ui
+
 # AWS-LC needs glibc. This image has that, public certificate authorities, and no shell.
-FROM gcr.io/distroless/base-nossl-debian13@sha256:aab9cf53da97798026be648b5437aedac7ea65ef03cdc43b2a5f362e07f4f603
-COPY --from=build /molt /molt
-COPY --from=build /ui /ui
+FROM gcr.io/distroless/base-nossl-debian13@sha256:aab9cf53da97798026be648b5437aedac7ea65ef03cdc43b2a5f362e07f4f603 AS base
 USER 65532:65532
 ENTRYPOINT ["/molt"]
+
+# With `--target ui`. Its tags end with -ui.
+FROM base AS ui
+COPY --from=build-ui /molt-ui /molt
+COPY --from=build-ui /ui /ui
+
+# The default: no page, and nothing that listens.
+FROM base
+COPY --from=build /molt /molt

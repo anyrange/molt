@@ -1,13 +1,13 @@
 /// Runs the real poll and page against a made-up cluster, for working on the page:
 ///
-///     ui/build.sh && blood run molt.preview.main
+///     src/ui/build.sh && blood run molt.page.preview.main
 ///
-/// `-- empty` shows a cluster where nothing follows molt yet, and `-- strain` one with many pods, a pod
+/// Log in as `admin` with the password `preview`. `-- empty` shows a cluster where nothing follows molt yet, and `-- strain` one with many pods, a pod
 /// that fits nowhere and a namespace that can't be read.
 ///
 /// `-- real URL TOKEN_FILE NAMESPACE...` reads a real Kubernetes API instead. It changes nothing there
 /// and reads no pull secrets, so images that need a login can't be checked.
-namespace molt.preview
+namespace molt.page.preview
 
 priv const PORT: u16 = 8080
 /// Seconds between pushes of new images, and how long their pods take to start.
@@ -94,7 +94,7 @@ priv layer FakeRegistry(started: i64): molt.Registry needs { std.sys.Clock } {
         let text = "${image.registry}/${image.repo}:${image.tag}"
         if image.repo.ends_with("scheduler") { fail molt.trouble("GET https://${image.registry}/token?service=registry&scope=repository%3Adata-platform%2Frecommendations%2Fscheduler%3Apull: HTTP 401") }
         let pushes = if image.repo.ends_with("storefront") { (now() - started) / PUSH } else { 0 }
-        molt.preview.digest(text, 3 + pushes)
+        molt.page.preview.digest(text, 3 + pushes)
     }
 }
 
@@ -113,7 +113,7 @@ priv layer ReadOnly(move base: str, move token_path: str): molt.Cluster needs { 
     }
 }
 
-priv layer FakeInventory(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): molt.Inventory needs { std.sys.Clock } {
+priv layer FakeInventory(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): molt.page.Inventory needs { std.sys.Clock } {
     fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble } {
         if space == LOCKED { fail molt.trouble("GET /apis/apps/v1/namespaces/$space/deployments: HTTP 403") }
         let at = now()
@@ -176,17 +176,21 @@ pub fn main() fails { std.sys.IoError } {
             return
         }
         let watched = molt.Watched { spaces: real.spaces.clone(), interval: 60 }
-        let desk = Shared.new_mutex<molt.Desk>(molt.Desk.new(watched))
+        let desk = Shared.new_mutex<molt.page.Desk>(molt.page.Desk.new(watched))
         defer Shared.release_mutex(move desk)
+        let door = Shared.new_mutex<molt.page.Door>(door())
+        defer Shared.release_mutex(move door)
         // Plain HTTP, for a proxy to the API on this machine.
         let config = http.ClientReactorConfig { allow_private_ips: true, allow_http: true }
         provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), molt.Registry.Live } {
-            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.Checks.Kept(desk) } {
-                molt.run_with_page(watched, PORT + 1, "ui/dist", desk, stop)?
+            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.page.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.page.Kept(desk) } {
+                molt.page.run_with_page(watched, PORT + 1, "src/ui/dist", desk, door, stop)?
             }
         }
     }
 }
+
+priv fn door() -> molt.page.Door { molt.page.Door.new("admin", std.Redacted.new("preview")) }
 
 priv struct Real { base: str, token_path: str, spaces: Vec<str> }
 
@@ -206,9 +210,11 @@ priv fn pretend(empty: bool, strain: bool, stop: std.sys.SignalWatcher) needs { 
     let state = Shared.new_mutex<Vec<Fake>>(if empty { [] } else { cluster(started, strain) })
     defer Shared.release_mutex(move state)
     let watched = molt.Watched { spaces: if strain { ["shop", "tools", LOCKED.clone()] } else { ["shop", "tools"] }, interval: 5 }
-    let desk = Shared.new_mutex<molt.Desk>(molt.Desk.new(watched))
+    let desk = Shared.new_mutex<molt.page.Desk>(molt.page.Desk.new(watched))
     defer Shared.release_mutex(move desk)
-    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), molt.Checks.Kept(desk) } {
-        molt.run_with_page(watched, PORT, "ui/dist", desk, stop)?
+    let door = Shared.new_mutex<molt.page.Door>(door())
+    defer Shared.release_mutex(move door)
+    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), molt.page.Kept(desk) } {
+        molt.page.run_with_page(watched, PORT, "src/ui/dist", desk, door, stop)?
     }
 }

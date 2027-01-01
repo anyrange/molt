@@ -1,0 +1,113 @@
+/// The only page without WebAssembly: a plain form, drawn by molt alone.
+namespace molt.ui
+
+pub struct Login {
+    /// The address to open after it.
+    pub to: str = "/"
+    pub user: str = ""
+    pub problem: str = ""
+}
+
+pub fn draw_login(l: Login, mut v: web.View<()>) {
+    v.div(class: "backdrop", decorative: true) { v => draw_backdrop(mut v) }
+    v.main(class: "login") { v =>
+        v.div(class: "ask") { v =>
+            v.el("h1") { v => v.text("Log in to molt") }
+            v.form("login", "/login", { move _ => () }) { v =>
+                if !l.problem.is_empty() { v.p(class: "problem", role: "alert") { v => v.text(l.problem) } }
+                v.input("username", "Username", autocomplete: "username", value: l.user, required: true, autofocus: l.user.is_empty())
+                v.input("password", "Password", kind: .Password, autocomplete: "current-password", required: true, autofocus: !l.user.is_empty())
+                v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "to"); v.attr("value", l.to) }
+                v.submit("Log in")
+            }
+        }
+        v.p(class: "foot") { v => v.text("The password is in a Secret in molt's namespace") }
+    }
+}
+
+/// What molt does, as a change to a Deployment: it notes the new digest and replaces the pods.
+priv const CHANGE: str = r#" apiVersion: apps/v1
+ kind: Deployment
+ metadata:
+   name: app
+   annotations:
+     molt/policy: force
+-    molt/deployed: registry.example/app:latest@sha256:73aaf090f3d85aa34ee199857f03fa3a
++    molt/deployed: registry.example/app:latest@sha256:b8f1c42e07d9563ab1c09e5d7f2a6840
+ spec:
+   replicas: 3
+   selector:
+     matchLabels:
+       app: app
+   strategy:
+     type: RollingUpdate
+     rollingUpdate:
+       maxSurge: 1
+       maxUnavailable: 0
+   template:
+     metadata:
+       labels:
+         app: app
+       annotations:
+-        molt/restarted-at: "2026-11-03T09:12:44Z"
++        molt/restarted-at: "2026-11-05T16:40:08Z"
+     spec:
+       imagePullSecrets:
+         - name: registry
+       containers:
+         - name: app
+           image: registry.example/app:latest
+           imagePullPolicy: Always
+           ports:
+             - containerPort: 8080
+           readinessProbe:
+             httpGet:
+               path: /healthz
+               port: 8080
+           resources:
+             requests:
+               cpu: 50m
+               memory: 64Mi
+ ---
+ apiVersion: v1
+ kind: Service
+ metadata:
+   name: app
+ spec:
+   selector:
+     app: app
+   ports:
+     - port: 80
+       targetPort: 8080
+ ---
+ apiVersion: networking.k8s.io/v1
+ kind: Ingress
+ metadata:
+   name: app
+ spec:
+   rules:
+     - host: app.example
+       http:
+         paths:
+           - path: /
+             pathType: Prefix
+             backend:
+               service:
+                 name: app
+                 port:
+                   number: 80"#
+
+priv fn draw_backdrop(mut v: web.View<()>) {
+    let (old, new) = (0u64, 0u64)
+    for line in CHANGE.split("\n") {
+        let sign = line[0..1].clone()
+        if sign != "+" { old += 1 }
+        if sign != "-" { new += 1 }
+        let number = if sign == "-" { "$old" } else { "$new" }
+        v.div(class: match sign { "+" => "line added", "-" => "line removed", _ => "line" }) { v =>
+            v.span { v => v.text(number) }
+            v.span { v => v.text(sign) }
+            v.span { v => v.text(line[1..line.len()]) }
+        }
+    }
+}

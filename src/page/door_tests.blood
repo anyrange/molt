@@ -1,0 +1,43 @@
+namespace molt.page
+
+priv fn door() -> Door { Door.new("admin", std.Redacted.new("right")) }
+
+test "only the right name and password get in, for a day" {
+    let d = door()
+    assert d.enter("admin", "wrong", "t1", 0) == .Wrong && d.enter("other", "right", "t1", 0) == .Wrong && d.enter("admin", "", "t1", 0) == .Wrong
+    assert !d.knows("t1", 0) && !d.knows("", 0)
+    assert d.enter("admin", "right", "t2", 10) == .Welcome
+    assert d.knows("t2", 10) && d.knows("t2", 9 + DAY) && !d.knows("t2", 10 + DAY)
+}
+
+test "guessing is slow, and doesn't end a login" {
+    let d = door()
+    assert d.enter("admin", "right", "mine", 0) == .Welcome
+    for _ in 0..MISSES { assert d.enter("admin", "wrong", "t", 100) == .Wrong }
+    assert d.enter("admin", "right", "t", 101) == .Wait && d.enter("admin", "right", "t", 99 + MINUTE) == .Wait
+    assert d.knows("mine", 101)
+    assert d.enter("admin", "right", "t", 101 + MINUTE) == .Welcome
+}
+
+test "the end of a login ends its streams, and no others" {
+    let (one, two, three) = (http.ConnId { slot: 1, gen: 1 }, http.ConnId { slot: 2, gen: 1 }, http.ConnId { slot: 3, gen: 1 })
+    let d = door()
+    for token in ["a", "b"] { assert d.enter("admin", "right", token, 0) == .Welcome }
+    assert d.follow("a", one, 1) && d.follow("a", two, 1) && d.follow("b", three, 1) && !d.follow("c", three, 1)
+    d.unfollow(two)
+    assert d.ended(1).is_empty()
+    d.leave("a")
+    assert d.ended(2) == [one] && d.ended(2).is_empty()
+    assert !d.knows("a", 2) && d.knows("b", 2)
+    assert d.ended(DAY) == [three] && !d.follow("b", three, DAY)
+}
+
+test "too many logins end the oldest" {
+    let d = door()
+    for n in 0..SESSIONS + 1 { assert d.enter("admin", "right", "t$n", 0) == .Welcome }
+    assert !d.knows("t0", 1) && d.knows("t1", 1)
+}
+
+test "each port has its own cookie" {
+    assert cookie_name("localhost:8080") == "molt-8080" && cookie_name("[::1]:9") == "molt-9" && cookie_name("localhost") == "molt-80" && cookie_name("[::1]") == "molt-80"
+}

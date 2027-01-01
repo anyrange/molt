@@ -1,0 +1,91 @@
+/// Who may see the page. There is one user, whose password comes with molt's settings.
+namespace molt.page
+
+/// How long a login lasts, in seconds. One also ends when molt restarts.
+priv const DAY: i64 = 86_400
+/// After this many wrong passwords within a minute, nobody gets in until the minute is over.
+priv const MISSES: u64 = 5
+priv const MINUTE: i64 = 60
+/// More logins than this end the oldest one.
+priv const SESSIONS: u64 = 50
+
+priv struct Session {
+    token: str
+    until: i64
+    /// Its open streams.
+    conns: Vec<http.ConnId> = []
+}
+
+pub struct Door {
+    priv user: str
+    priv password: std.Redacted<str>
+    priv sessions: Vec<Session>
+    priv misses: Vec<i64>
+    /// Streams of logins that ended, for [[Door.ended]].
+    priv left: Vec<http.ConnId>
+}
+
+pub fn Door.new(user: str, move password: std.Redacted<str>) -> Door {
+    Door { user: user.clone(), password: move password, sessions: [], misses: [], left: [] }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Welcome, Wrong, Wait }
+
+/// With the right name and password, `token` is a login from now on. Nobody must be able to guess it.
+pub fn Door.enter(mut d: Door, user: str, password: str, token: str, at: i64) -> Answer {
+    d.misses = [m for m in d.misses if m > at - MINUTE]
+    if d.misses.len() >= MISSES { return .Wait }
+    // Always compares both, so that the time it takes tells nothing about the name.
+    let named = std.crypto.ct_eq(std.bytes.of_str(user), std.bytes.of_str(d.user))
+    let known = d.password.eq_str(password)
+    if !(named && known) { d.misses.push(at); return .Wrong }
+    if d.sessions.len() >= SESSIONS { let oldest = d.sessions[0].token.clone(); d.leave(oldest) }
+    d.sessions.push(Session { token: token.clone(), until: at + DAY })
+    .Welcome
+}
+
+pub fn Door.knows(d: Door, token: str, at: i64) -> bool {
+    for s in d.sessions { if s.token == token && at < s.until { return true } }
+    false
+}
+
+/// Notes a stream that belongs to a login, or is false if there is no such login.
+pub fn Door.follow(mut d: Door, token: str, conn: http.ConnId, at: i64) -> bool {
+    for s in mut d.sessions { if s.token == token && at < s.until { s.conns.push(conn); return true } }
+    false
+}
+pub fn Door.unfollow(mut d: Door, conn: http.ConnId) {
+    for s in mut d.sessions { s.conns = [c for c in s.conns if c != conn] }
+}
+
+pub fn Door.leave(mut d: Door, token: str) { d.close { s => s.token == token } }
+
+/// The streams to end now: of logins that are too old, or that someone ended.
+pub fn Door.ended(mut d: Door, at: i64) -> Vec<http.ConnId> {
+    d.close { s => at >= s.until }
+    let out = d.left.clone()
+    d.left = []
+    out
+}
+
+priv fn Door.close(mut d: Door, over: Session -> bool) {
+    let kept: Vec<Session> = []
+    for s in d.sessions {
+        if over(s) { for c in s.conns { d.left.push(c) } } else { kept.push(Session { token: s.token.clone(), until: s.until, conns: s.conns.clone() }) }
+    }
+    d.sessions = move kept
+}
+
+priv fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.hex_str(std.sys.Random.bytes(32)?) }
+
+/// Browsers send a cookie to all ports of a host, and a port-forward to another molt is just that.
+priv fn cookie_name(host: str) -> str {
+    let port = if (try host.rfind(":")) is .Ok(colon) { host[colon + 1..host.len()].clone() } else { "" }
+    "molt-${std.num.parse_u64(port) ?? 80}"
+}
+
+/// Whether a form comes from molt's own page. Other programs than browsers send no `Origin`.
+priv fn from_here(origin: Option<str>, host: str) -> bool {
+    match origin { .None => true, .Some(o) => o == "http://$host" || o == "https://$host" }
+}

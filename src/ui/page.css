@@ -93,6 +93,31 @@ legend { margin: 0 12px 4px; }
 .number { color: var(--soft); }
 .more { display: none; }
 
+.side form { flex: none; margin-top: auto; padding: 8px 0 16px; }
+.side form button { display: block; width: 100%; min-height: 32px; padding: 0 12px; text-align: left; font: inherit; color: var(--soft); background: none; border: 0; border-radius: 6px; cursor: pointer; }
+.side form button:hover { background: color-mix(in oklab, var(--fill) 50%, var(--base)); color: var(--ink); }
+
+/* The login. Behind it is what molt does, dimmed, and cut off where the window ends. */
+
+.backdrop { position: fixed; inset: 0; overflow: clip; padding-top: 8px; font: 13px/20px var(--mono); white-space: pre; color: color-mix(in oklab, var(--soft) 62%, var(--base)); user-select: none; }
+.line { display: grid; grid-template-columns: 44px 12px max-content; gap: 14px; }
+.line > :first-child { text-align: right; opacity: .8; }
+.added { color: color-mix(in oklab, var(--good) 80%, var(--base)); background: color-mix(in oklab, var(--good) 11%, var(--base)); }
+.removed { color: color-mix(in oklab, var(--bad) 80%, var(--base)); background: color-mix(in oklab, var(--bad) 11%, var(--base)); }
+.login { position: relative; z-index: 1; width: min(344px, 100% - 32px); min-height: 0; margin: auto; background: var(--card); border-radius: 16px; box-shadow: 0 0 0 1px var(--line), 0 24px 60px light-dark(rgb(0 0 0 / .14), rgb(0 0 0 / .5)); }
+.page:has(.login), body:has(> .login) { display: grid; min-height: 100dvh; }
+.login::after { content: none; }
+.ask { display: grid; gap: 20px; padding: 28px 28px 28px; background: var(--ground); border-radius: 16px; box-shadow: 0 1px 0 var(--line); }
+.login h1 { font-size: 18px; font-weight: 600; text-align: center; }
+.login form { display: grid; gap: 14px; }
+.login label { display: grid; gap: 6px; color: var(--soft); }
+.login input { width: 100%; height: 40px; padding: 0 12px; font: inherit; font-size: 16px; color: var(--ink); background: var(--card); border: 1px solid var(--edge); border-radius: 8px; }
+.login input:focus-visible { outline: 2px solid var(--ink); outline-offset: -1px; }
+.login button { height: 40px; margin-top: 6px; font: inherit; font-weight: 500; color: var(--ground); background: var(--ink); border: 0; border-radius: 8px; cursor: pointer; }
+.login button:hover { background: color-mix(in oklab, var(--ink) 88%, var(--ground)); }
+.problem { color: var(--bad); text-align: center; }
+.foot { padding: 11px 20px 12px; font-size: 13px; line-height: 18px; text-align: center; color: var(--soft); }
+
 /* The same on all pages */
 
 .top { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; min-height: 60px; padding: 12px var(--gap); position: sticky; z-index: 1; top: var(--frame); background: var(--ground); border-radius: var(--round) var(--round) 0 0; }
@@ -293,6 +318,9 @@ a.node:hover { background: var(--fill); }
   .more { display: block; order: 2; min-height: 40px; padding: 0 12px; background: var(--card); border: 0; }
   .picks { display: none; order: 3; flex-basis: 100%; padding: 8px 0; margin-inline: -12px; }
   .picks.open { display: block; }
+  .side form { display: none; order: 4; flex-basis: 100%; margin: 0 -12px; padding: 0 0 8px; }
+  .picks.open + form { display: block; }
+  .side form button { min-height: 44px; }
   .picks label, .picks summary { min-height: 44px; }
   .top .search { order: 1; flex: 1 1 100%; }
   .search input { width: 100%; height: 44px; font-size: 16px; }
