@@ -1,7 +1,7 @@
 # molt Helm chart
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.1.0/molt-0.1.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.1.1/molt-0.1.1.tgz \
   -n molt --create-namespace -f values.yaml
 ```
 

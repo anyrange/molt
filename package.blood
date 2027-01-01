@@ -1,7 +1,7 @@
 /// A small Kubernetes image updater.
 Package {
     name: "molt"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     entry: "molt.main"
     toolchain: "0.0.30"
