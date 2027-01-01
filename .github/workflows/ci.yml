@@ -17,26 +17,33 @@ jobs:
       packages: write # the image
     steps:
       - uses: actions/checkout@v5
+      - name: Install QEMU, which builds for arm64
+        run: sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends qemu-user-static
       - run: helm lint chart --set 'namespaces[0].name=test'
       - name: Test
         # The default run tries only 8 random sequences, so the second one tries more.
         run: |
-          podman build --target build -t molt-build .
+          buildah build --layers --target build -t molt-build .
           podman run --rm molt-build sh -ec '
             blood check
             blood test
             blood test -k "any sequence" --seeds 0:3000'
       - name: Build
-        run: podman build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t molt .
-      - name: The image starts
-        run: podman run --rm molt 2>&1 | tee /dev/stderr | grep -q "MOLT_NAMESPACES is empty"
+        run: |
+          buildah build --layers --platform linux/amd64,linux/arm64 --manifest molt \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
+      - name: The images start
+        run: |
+          for arch in amd64 arm64; do
+            podman run --rm --platform "linux/$arch" localhost/molt 2>&1 | tee /dev/stderr | grep -q "MOLT_NAMESPACES is empty"
+          done
       - name: Publish
         if: github.ref_type == 'tag'
         run: |
           version="${GITHUB_REF_NAME#v}"
           for file in package.blood src/main.blood chart/Chart.yaml; do grep -qF "$version" "$file"; done
-          echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          podman push molt "ghcr.io/$GITHUB_REPOSITORY:$version"
+          echo "$GH_TOKEN" | buildah login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          buildah manifest push --all molt "docker://ghcr.io/$GITHUB_REPOSITORY:$version"
           helm package chart
           gh release create "$GITHUB_REF_NAME" "molt-$version.tgz" --verify-tag --generate-notes
         env:
