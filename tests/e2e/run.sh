@@ -217,7 +217,10 @@ h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.host=molt.exa
 k -n molt rollout status deploy/molt --timeout=60s >/dev/null
 [ "$(k -n molt get ingress molt -o jsonpath='{.spec.rules[0].host}')" = molt.example ] || fail "there is no Ingress"
 ip="$(k -n molt get service molt -o jsonpath='{.spec.clusterIP}')"
-inside() { docker exec "$id-k3s" wget -S -T 3 -O /dev/null --header "Host: $1" "http://$ip:8080/" 2>&1 | grep -q "HTTP/1.1 $2"; }
+inside() { # HOST STATUS, from outside molt's pod; wget fails on both
+  local said; said="$(docker exec "$id-k3s" wget -S -T 3 -O /dev/null --header "Host: $1" "http://$ip:8080/" 2>&1 || true)"
+  grep -q "HTTP/1.1 $2" <<<"$said"
+}
 until_ok 15 inside molt.example 401
 inside evil.example 403 || fail "another name is answered"
 h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.host= >/dev/null
