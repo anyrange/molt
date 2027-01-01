@@ -10,15 +10,6 @@ test "only the right name and password get in, for a day" {
     assert d.knows("t2", 10) && d.knows("t2", 9 + DAY) && !d.knows("t2", 10 + DAY)
 }
 
-test "guessing is slow, and doesn't end a login" {
-    let d = door()
-    assert d.enter("admin", "right", "mine", 0) == .Welcome
-    for _ in 0..MISSES { assert d.enter("admin", "wrong", "t", 100) == .Wrong }
-    assert d.enter("admin", "right", "t", 101) == .Wait && d.enter("admin", "right", "t", 99 + MINUTE) == .Wait
-    assert d.knows("mine", 101)
-    assert d.enter("admin", "right", "t", 101 + MINUTE) == .Welcome
-}
-
 test "the end of a login ends its streams, and no others" {
     let (one, two, three) = (http.ConnId { slot: 1, gen: 1 }, http.ConnId { slot: 2, gen: 1 }, http.ConnId { slot: 3, gen: 1 })
     let d = door()

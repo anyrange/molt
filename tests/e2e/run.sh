@@ -211,6 +211,21 @@ expect yes list services -n private
 expect yes list ingresses.networking.k8s.io -n private
 for no in "get pods -n private" "list pods -n outside" "list secrets -n private" "watch pods -n private" "create pods/exec -n private"; do expect no $no; done
 
+say "With a host, the page also has that name, and no other"
+! k -n molt get ingress -o name | grep . || fail "there is an Ingress"
+h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.host=molt.example >/dev/null
+k -n molt rollout status deploy/molt --timeout=60s >/dev/null
+[ "$(k -n molt get ingress molt -o jsonpath='{.spec.rules[0].host}')" = molt.example ] || fail "there is no Ingress"
+ip="$(k -n molt get service molt -o jsonpath='{.spec.clusterIP}')"
+inside() { docker exec "$id-k3s" wget -S -T 3 -O /dev/null --header "Host: $1" "http://$ip:8080/" 2>&1 | grep -q "HTTP/1.1 $2"; }
+until_ok 15 inside molt.example 401
+inside evil.example 403 || fail "another name is answered"
+h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.host= >/dev/null
+k -n molt rollout status deploy/molt --timeout=60s >/dev/null
+forward
+until_ok 15 answers 401
+[ "$(log_in "$secret")" = 303 ] || fail "the password is refused"
+
 say "The page shows a rollout and a registry error while they happen"
 curl -sN -b "$work/cookies" "$page/live" > "$work/live" &
 shown() { grep -q "$1" "$work/live"; }

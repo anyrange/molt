@@ -184,7 +184,7 @@ pub fn main() fails { std.sys.IoError } {
         let config = http.ClientReactorConfig { allow_private_ips: true, allow_http: true }
         provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), molt.Registry.Live } {
             provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.page.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.page.Kept(desk) } {
-                molt.page.run_with_page(watched, PORT + 1, "src/ui/dist", desk, door, stop)?
+                molt.page.run_with_page(watched, PORT + 1, "", "src/ui/dist", desk, door, stop)?
             }
         }
     }
@@ -215,6 +215,6 @@ priv fn pretend(empty: bool, strain: bool, stop: std.sys.SignalWatcher) needs { 
     let door = Shared.new_mutex<molt.page.Door>(door())
     defer Shared.release_mutex(move door)
     provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), molt.page.Kept(desk) } {
-        molt.page.run_with_page(watched, PORT, "src/ui/dist", desk, door, stop)?
+        molt.page.run_with_page(watched, PORT, "", "src/ui/dist", desk, door, stop)?
     }
 }

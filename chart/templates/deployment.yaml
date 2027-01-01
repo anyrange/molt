@@ -48,6 +48,10 @@ spec:
             {{- if .Values.ui.enabled }}
             - name: MOLT_UI_PORT
               value: "8080"
+            {{- with .Values.ui.host }}
+            - name: MOLT_UI_HOST
+              value: {{ . | quote }}
+            {{- end }}
             - name: MOLT_UI_USER
               value: {{ .Values.ui.username | quote }}
             - name: MOLT_UI_PASSWORD

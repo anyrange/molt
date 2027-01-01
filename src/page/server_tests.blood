@@ -41,7 +41,7 @@ test "a namespace that can't be read keeps its last known Deployments" {
 
 test "only names of this machine are answered" {
     for host in ["localhost", "localhost:8080", "LOCALHOST:1", "127.0.0.1:8080", "[::1]:8080", "[::1]"] { assert is_local(host) }
-    for host in ["", "evil.example", "evil.example:8080", "localhost.evil.example", "127.0.0.1.evil.example", "localhost@evil.example", "molt.molt.svc:8080", "10.0.0.1:8080", "[::2]:8080"] { assert !is_local(host) }
+    for host in ["", "evil.example", "evil.example:8080", "localhost.evil.example", "molt.example", "127.0.0.1.evil.example", "localhost@evil.example", "molt.molt.svc:8080", "10.0.0.1:8080", "[::2]:8080"] { assert !is_local(host) }
 }
 
 priv fn get(server: http.TestServer, path: str, host: str, cookie: str = "") -> http.TestRes needs { http.Exchange } {
@@ -61,7 +61,7 @@ test "the page's routes" {
     defer Shared.release_mutex(move desk)
     let door = Shared.new_mutex<Door>(Door.new("admin", std.Redacted.new("a b&c")))
     defer Shared.release_mutex(move door)
-    provide { std.sys.Host, http.SseHub.Memory(.{}), Page(desk, door, "src/ui") } {
+    provide { std.sys.Host, http.SseHub.Memory(.{}), Page(desk, door, "molt.example", "src/ui") } {
         let server = http.TestServer.new()?
         // Without a login, no page tells more than which one was asked for.
         for path in PATHS {
@@ -98,6 +98,17 @@ test "the page's routes" {
             assert refused.status == 403 && !refused.body_text()?.contains("storefront")
         }
         for path in ["/live", "/assets/page.css", "/login", "/nothing"] { assert get(server, path, "evil.example", mine).status == 403 }
+
+        // Under the public name only as HTTPS, which also goes for the cookie.
+        assert !set.contains("Secure")
+        for origin in ["https://molt.example", "http://molt.example", "https://evil.example"] {
+            let public = server.call(http.TestReq.post("/login").host("molt.example").header("Origin", origin).header("Content-Type", "application/x-www-form-urlencoded").body_text("username=admin&password=a+b%26c"))
+            assert if origin == "https://molt.example" { public.status == 303 && (public.header("Set-Cookie") ?? "").contains("; Secure") } else { public.status == 403 }
+        }
+        assert get(server, "/", "Molt.Example:443").status == 401 && get(server, "/", "molt.example.evil.example", mine).status == 403
+        // Strangers get no stream to hold open, only the word to log in.
+        let stranger = get(server, "/live", "molt.example")
+        assert stranger.status == 200 && stranger.header("Content-Type") == .Some("text/event-stream") && stranger.body_text()? == "event: out\ndata: -\n\n"
 
         let out = server.call(http.TestReq.post("/logout").host("localhost").header("Cookie", mine))
         assert out.status == 303 && (out.header("Set-Cookie") ?? "").contains("Max-Age=0")
