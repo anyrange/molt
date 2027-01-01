@@ -107,8 +107,8 @@ priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
     for n in 0..a.replicas {
         let bad = crashing && n == 1
         let status = if bad { "CrashLoopBackOff" } else if n < up { "Running" } else { "ContainerCreating" }
-        rollouts[0].pods.push(molt.ui.Pod { name: "${rollouts[0].set}-x$n", status, ready: n < up && !bad, restarts: if bad { 7 } else { 0 } })
-        if n >= up { rollouts[1].pods.push(molt.ui.Pod { name: "${rollouts[1].set}-x$n", status: "Running", ready: true }) }
+        rollouts[0].pods.push(pod(rollouts[0], n, status))
+        if n >= up { rollouts[1].pods.push(pod(rollouts[1], n, "Running")) }
     }
     rollouts.truncate(11)
     molt.ui.App {
@@ -120,6 +120,14 @@ priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
         wanted: a.replicas
         rollouts
     }
+}
+
+priv fn pod(of: molt.ui.Rollout, n: u64, status: str) -> molt.ui.Pod {
+    let started = status != "ContainerCreating"
+    let ready = status == "Running"
+    let restarts: u64 = if started && !ready { 7 } else { 0 }
+    let containers = [molt.ui.Container { name: "app-$i", image: of.images[i].image.clone(), digest: if started { of.images[i].digest.clone() } else { "" }, status: status.clone(), ready, restarts } for i in 0..of.images.len()]
+    molt.ui.Pod { name: "${of.set}-${short("pod $n", of.revision)[0..5]}", status: status.clone(), ready, restarts, at: of.at, node: "worker-${n + 1}", containers }
 }
 
 pub fn main() fails { std.sys.IoError } {

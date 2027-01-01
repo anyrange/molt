@@ -198,6 +198,9 @@ until_ok 45 runs public 1.37
 new="$(saved public)"; new="${new#*@}"
 [ "$before" != "$(saved public)" ] || fail "the saved digest is the same"
 until_ok 15 shown "\"revision\":5,\"at\":[0-9]*,\"by_molt\":true,\"images\":\[{\"image\":\"$host/public/app:latest\",\"digest\":\"$new\""
+# What the new pod says that it runs, and not only what molt asked for.
+until_ok 15 shown "\"digest\":\"$new\",\"status\":\"Running\""
+[ "$(code "$page/apps/public/app/app")" = 200 ] || fail "a box of the tree has no page"
 mode error
 until_ok 45 shown "manifests/latest: HTTP 503"
 mode ok

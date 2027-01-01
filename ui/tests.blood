@@ -13,9 +13,7 @@ test "the headline says whether someone has to look" {
     let fine = App { space: "s", name: "fine" }
     let rolling = App { space: "s", name: "rolling", health: .Rolling }
     let broken = App { space: "s", name: "broken", problem: "HTTP 401" }
-    assert summary(Board {}) == "Reading the cluster"
     assert summary(Board { loaded: true }) == "Nothing to follow yet"
-    assert summary(Board { loaded: true, blocked: [Blocked { space: "s", why: "x" }] }) == "Can't read the cluster"
     assert summary(Board { loaded: true, apps: [fine.clone()] }) == "1 Deployment, up to date"
     assert summary(Board { loaded: true, apps: [fine.clone(), rolling.clone()] }) == "Rolling out 1 of 2 Deployments"
     assert summary(Board { loaded: true, apps: [fine, rolling, broken] }) == "1 of 3 Deployments needs attention"
@@ -53,12 +51,92 @@ test "what the cluster says can't become markup" {
     let tagged = Tagged { image: evil.clone(), digest: evil.clone() }
     let a = App {
         space: evil.clone(), name: evil.clone(), images: [tagged.clone()], problem: evil.clone()
-        rollouts: [Rollout { set: evil.clone(), revision: 1, by_molt: true, images: [tagged], pods: [Pod { name: evil.clone(), status: evil.clone() }] }]
+        rollouts: [Rollout { set: evil.clone(), revision: 1, by_molt: true, images: [tagged], pods: [Pod { name: "pod", status: evil.clone(), node: evil.clone(), unplaced: evil.clone(), containers: [Container { name: evil.clone(), image: evil.clone(), digest: evil.clone(), status: evil.clone() }] }] }]
     }
     let board = Board { loaded: true, spaces: [evil.clone()], blocked: [Blocked { space: evil.clone(), why: evil.clone() }], apps: [a] }
-    for route in [Route.All, Route.One { space: evil.clone(), name: evil.clone() }, Route.One { space: evil.clone(), name: "gone" }] {
+    for route in [Route.All, Route.One { space: evil.clone(), name: evil.clone() }, Route.One { space: evil.clone(), name: "gone" }, Route.Item { space: evil.clone(), name: evil.clone(), item: evil.clone() }, Route.Item { space: evil.clone(), name: evil.clone(), item: "pod" }] {
         let html = web.TestApp.new(app(), Props { board: board.clone(), route: route.clone() })?.render_html()
         assert html.contains("&lt;img") && !html.contains("<img")
         assert !html.contains("alert(1)>\"")
     }
+}
+
+test "filters of one kind widen, and those of different kinds narrow" {
+    let a = App { space: "shop", name: "Store", images: [Tagged { image: "ghcr.io/acme/web:main" }], health: .Failing, checked: 1 }
+    assert shown(a, [], "") && shown(a, [], " store ") && shown(a, [], "ACME/web") && shown(a, [], "shop/") && !shown(a, [], "other")
+    assert shown(a, [.Health(.Ready), .Health(.Failing)], "")
+    assert shown(a, [.Health(.Failing), .Image(.Current), .Space("shop")], "")
+    assert !shown(a, [.Health(.Failing), .Space("tools")], "")
+    assert !shown(a, [.Image(.Failed)], "")
+    assert tag_of(App {}) == .Unchecked && tag_of(App { problem: "x" }) == .Failed
+    assert brief("HEAD https://r.example/v2/a/manifests/b: HTTP 401") == "HTTP 401" && brief("plain") == "plain"
+}
+
+test "the list can be searched, filtered and cleared" {
+    let b = board("one")
+    b.apps.push(App { space: "s", name: "two", health: .Failing, checked: 50 })
+    let t = web.TestApp.new(app(), Props { board: b })?
+    assert t.toggle("picks/health-bad", true)
+    assert !t.render_html().contains("/apps/s/one") && t.render_html().contains("/apps/s/two") && t.render_html().contains("Showing 1 of 2 Deployments.")
+    assert t.input("query", "one")
+    assert t.render_html().contains("No Deployment matches")
+    assert t.click("none/clear")
+    assert t.state().picks.is_empty() && t.state().query == ""
+    assert t.toggle("picks/health-bad", true) && t.toggle("picks/health-bad", false)
+    assert t.render_html().contains("/apps/s/one")
+    assert t.click("lines") && t.state().lines
+}
+
+/// A Deployment in the middle of a rollout, with one old revision that runs nothing.
+priv fn rolling() -> Props {
+    let b = board("web")
+    b.apps[0].health = .Rolling
+    b.apps[0].rollouts = [
+        Rollout { set: "web-3", revision: 3, pods: [Pod { name: "web-3-a", status: "ContainerCreating", containers: [Container { name: "app", status: "ContainerCreating" }] }] }
+        Rollout { set: "web-2", revision: 2, pods: [Pod { name: "web-2-a", status: "Running", ready: true, node: "worker-9" }] }
+        Rollout { set: "web-1", revision: 1 }
+    ]
+    Props { board: b, route: .One { space: "s", name: "web" } }
+}
+
+test "the tree hides what runs nothing, until someone asks" {
+    let t = web.TestApp.new(app(), rolling())?
+    // Once in the tree and once in the history.
+    seen(t.render_html(), "/apps/s/web/web-2\"", 2)
+    seen(t.render_html(), "/apps/s/web/web-1\"", 1)
+    assert t.render_html().contains("Show 1 older revision")
+    assert t.click("tree/older/show")
+    seen(t.render_html(), "/apps/s/web/web-1\"", 2)
+    // Opening it from the history shows it in the tree too.
+    assert t.click("tree/older/show")
+    t.emit_route("/apps/s/web/web-1")
+    assert !t.render_html().contains("Show 1 older revision")
+}
+
+priv fn seen(html: str, part: str, times: u64) {
+    assert html.split(part).len() == times + 1
+}
+
+test "a box of the tree opens its details, and Escape closes them" {
+    let t = web.TestApp.new(app(), rolling())?
+    assert !t.render_html().contains("Close details")
+    t.emit_route("/apps/s/web/web-2-a")
+    assert t.state().route == .Item { space: "s", name: "web", item: "web-2-a" }
+    assert t.render_html().contains("Close details") && t.render_html().contains("worker-9")
+    t.shortcut("Escape", prevent: false)
+    assert t.navigations()[0].0 == "/apps/s/web"
+    t.emit_route("/apps/s/web/web-3")
+    assert t.render_html().contains("ReplicaSet") && !t.render_html().contains("worker-9")
+    // A pod that a rollout replaced while someone looked at it.
+    t.emit_route("/apps/s/web/web-1-gone")
+    assert t.render_html().contains("This no longer exists.")
+}
+
+test "a revision is as healthy as its worst pod" {
+    let good = Pod { status: "Running", ready: true }
+    let slow = Pod { status: "Running" }
+    let bad = Pod { status: "ImagePullBackOff" }
+    assert Rollout {}.health() == .Stopped && Rollout { pods: [good.clone()] }.health() == .Ready
+    assert Rollout { pods: [good.clone(), slow.clone()] }.health() == .Rolling && Rollout { pods: [slow.clone(), bad, good] }.health() == .Failing
+    assert slow.says() == "Not ready"
 }

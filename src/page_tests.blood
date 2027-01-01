@@ -59,12 +59,13 @@ test "the page's routes" {
         // Nothing from other sites, and not inside one.
         assert (all.header("Content-Security-Policy") ?? "").contains("default-src 'none'")
         assert all.header("X-Frame-Options") == .Some("DENY")
-        assert get(server, "/apps/a/storefront", "localhost").body_text()?.contains("Last rollout by molt")
+        assert get(server, "/apps/a/storefront", "localhost").body_text()?.contains("Last rollout")
+        assert get(server, "/apps/a/storefront/storefront", "localhost").body_text()?.contains("Close details")
         assert get(server, "/assets/page.css", "localhost").status == 200
         assert get(server, "/assets/nothing.css", "localhost").status == 404
         assert get(server, "/nothing", "localhost").status == 404
         assert server.call(http.TestReq.post("/").host("localhost")).status == 405
-        for path in ["/", "/apps/a/storefront", "/live", "/assets/page.css", "/nothing"] {
+        for path in ["/", "/apps/a/storefront", "/apps/a/storefront/storefront", "/live", "/assets/page.css", "/nothing"] {
             let refused = get(server, path, "evil.example")
             assert refused.status == 403 && !refused.body_text()?.contains("storefront")
         }

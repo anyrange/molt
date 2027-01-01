@@ -12,6 +12,29 @@ pub struct Pod {
     pub status: str = ""
     pub ready: bool = false
     pub restarts: u64 = 0
+    /// When it was made.
+    pub at: i64 = 0
+    /// The machine it runs on, or `""` while it has none.
+    pub node: str = ""
+    /// Why Kubernetes finds no machine for it, or `""`.
+    pub unplaced: str = ""
+    pub containers: Vec<Container> = []
+}
+
+/// Whether it needs more than time to become ready.
+pub fn Pod.broken(p: Pod) -> bool {
+    !p.ready && (p.status.ends_with("BackOff") || p.status.starts_with("Err") || p.status.ends_with("Error"))
+}
+
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Container {
+    pub name: str = ""
+    pub image: str = ""
+    /// What it really runs, or `""` until it has started.
+    pub digest: str = ""
+    pub status: str = ""
+    pub ready: bool = false
+    pub restarts: u64 = 0
 }
 
 /// A ReplicaSet: what one change to the Deployment's pods created.

@@ -53,6 +53,22 @@ test "pods say what is wrong, as kubectl does" {
     assert pod(r#"{"phase":"Failed","reason":"Evicted"}"#)?.status == "Evicted"
 }
 
+test "pods say where they run and what, but not what their containers printed" {
+    let p = pod_of(std.json.decode<PodItem>(r#"{"metadata":{"name":"p","creationTimestamp":"1970-01-01T00:01:00Z"},
+        "spec":{"nodeName":"n1","initContainers":[{"name":"init","image":"i:1"}],"containers":[{"name":"app","image":"a:1","args":["hunter2"],"env":[{"name":"PASSWORD","value":"hunter2"}]},{"name":"side","image":"s:1"}]},
+        "status":{"phase":"Running","initContainerStatuses":[{"name":"init","ready":true,"state":{"terminated":{"reason":"Completed","message":"hunter2"}}}],
+            "containerStatuses":[{"name":"side","ready":false,"restartCount":3,"state":{"waiting":{"reason":"RunContainerError","message":"hunter2"}}},
+                {"name":"app","ready":true,"imageID":"docker.io/library/a@sha256:abc","state":{"running":{"startedAt":"1970-01-01T00:01:10Z"}}}]}}"#)?)
+    assert p.at == 60 && p.node == "n1" && p.unplaced == ""
+    assert p.containers == [
+        ui.Container { name: "init", image: "i:1", status: "Completed", ready: true }
+        ui.Container { name: "app", image: "a:1", digest: "sha256:abc", status: "Running", ready: true }
+        ui.Container { name: "side", image: "s:1", status: "RunContainerError", restarts: 3 }
+    ]
+    assert !std.json.encode(p).contains("hunter2")
+    assert pod(r#"{"phase":"Pending","conditions":[{"reason":"Unschedulable","message":"0/1 nodes are available"}]}"#)?.unplaced == "0/1 nodes are available"
+}
+
 /// The Deployment's health with a part of it replaced.
 priv fn health(from: str, to: str) -> ui.Health fails { std.json.Bad } { read(APP.replace(from, to), [set(4, "")], [])?[0].health }
 

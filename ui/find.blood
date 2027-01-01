@@ -1,0 +1,53 @@
+/// What the filters, the search and the headline make of a board.
+namespace molt.ui
+
+/// How the last check of a Deployment's images went.
+@derive(Copy, Eq, Show, web.Wire)
+pub enum Tag { Current, Failed, Unchecked }
+
+/// A ticked filter.
+@derive(Eq, Show, web.Wire)
+pub enum Pick { Health(Health), Image(Tag), Space(str) }
+
+pub fn tag_of(a: App) -> Tag {
+    if !a.problem.is_empty() { .Failed } else if a.checked == 0 { .Unchecked } else { .Current }
+}
+
+pub fn fits(a: App, p: Pick) -> bool {
+    match p { .Health(h) => a.health == h, .Image(t) => tag_of(a) == t, .Space(space) => a.space == space }
+}
+
+/// A Deployment must fit one pick of each kind that has any.
+pub fn shown(a: App, picks: Vec<Pick>, query: str) -> bool {
+    for p in picks {
+        let any = false
+        for other in picks { if alike(p, other) && fits(a, other) { any = true } }
+        if !any { return false }
+    }
+    let text = "${a.space}/${a.name}"
+    for i in a.images { text.push(" ${i.image}") }
+    std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(query.trim()))
+}
+
+priv fn alike(a: Pick, b: Pick) -> bool {
+    match (a, b) { (.Health(_), .Health(_)) | (.Image(_), .Image(_)) | (.Space(_), .Space(_)) => true, _ => false }
+}
+
+/// Whether someone has to look.
+pub fn summary(b: Board) -> str {
+    if b.apps.is_empty() { return "Nothing to follow yet" }
+    let all = b.apps.len()
+    let bad = [1u64 for a in b.apps if !a.problem.is_empty() || a.health == .Failing].len()
+    let rolling = [1u64 for a in b.apps if a.health == .Rolling].len()
+    if bad > 0 { return "$bad of ${count(all, "Deployment")} ${if bad == 1 { "needs" } else { "need" }} attention" }
+    if rolling > 0 { return "Rolling out $rolling of ${count(all, "Deployment")}" }
+    if all == 1 { "1 Deployment, up to date" } else { "$all Deployments, all up to date" }
+}
+
+/// The end of a problem, which says what went wrong. The rest says where.
+pub fn brief(problem: str) -> str {
+    let parts = problem.split(": ")
+    let last = ""
+    for p in parts { last = p.clone() }
+    last
+}

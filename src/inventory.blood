@@ -49,7 +49,7 @@ priv struct RunningSpec { replicas: u64 = 1, template: NotedTemplate = NotedTemp
 @std.Json(rename_all: "camelCase")
 priv struct RunningStatus { observed_generation: i64 = 0, replicas: u64 = 0, updated_replicas: u64 = 0, ready_replicas: u64 = 0, conditions: Vec<Condition> = [] }
 @derive(std.Json)
-priv struct Condition { reason: str = "" }
+priv struct Condition { reason: str = "", message: str = "" }
 @derive(std.Json)
 priv struct RunningDeployment { metadata: Owned = Owned {}, spec: RunningSpec = RunningSpec {}, status: RunningStatus = RunningStatus {} }
 
@@ -61,15 +61,20 @@ priv struct ReplicaSet { metadata: Owned = Owned {}, spec: ReplicaSetSpec = Repl
 @derive(std.Json)
 priv struct Reason { reason: str = "" }
 @derive(std.Json)
-priv struct ContainerState { waiting: Option<Reason> = .None, terminated: Option<Reason> = .None }
+priv struct ContainerState { running: Option<Reason> = .None, waiting: Option<Reason> = .None, terminated: Option<Reason> = .None }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct ContainerStatus { ready: bool = false, restart_count: u64 = 0, state: ContainerState = ContainerState {} }
+priv struct ContainerStatus { name: str = "", @std.Json(rename: "imageID") image_id: str = "", ready: bool = false, restart_count: u64 = 0, state: ContainerState = ContainerState {} }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct PodStatus { phase: str = "", reason: str = "", container_statuses: Vec<ContainerStatus> = [], init_container_statuses: Vec<ContainerStatus> = [] }
+priv struct PodStatus { phase: str = "", reason: str = "", conditions: Vec<Condition> = [], container_statuses: Vec<ContainerStatus> = [], init_container_statuses: Vec<ContainerStatus> = [] }
 @derive(std.Json)
-priv struct PodItem { metadata: Owned = Owned {}, status: PodStatus = PodStatus {} }
+@std.Json(rename_all: "camelCase")
+priv struct Placed { node_name: str = "", containers: Vec<Named> = [], init_containers: Vec<Named> = [] }
+@derive(std.Json)
+priv struct Named { name: str = "", image: str = "" }
+@derive(std.Json)
+priv struct PodItem { metadata: Owned = Owned {}, spec: Placed = Placed {}, status: PodStatus = PodStatus {} }
 
 priv fn apps_of(deployments: Vec<RunningDeployment>, sets: Vec<ReplicaSet>, pods: Vec<PodItem>) -> Vec<ui.App> {
     let out: Vec<ui.App> = []
@@ -155,7 +160,25 @@ priv fn pod_of(p: PodItem) -> ui.Pod {
     // Until the init containers are done, the others only say that they wait.
     for c in s.init_container_statuses { if !c.ready { if stuck(c) is .Some(why) { status = why } } }
     if !p.metadata.deletion_timestamp.is_empty() { status = "Terminating" }
-    ui.Pod { name: p.metadata.name.clone(), status, ready, restarts }
+    // Other messages can hold parts of a command line or what the app printed, so they stay out.
+    let unplaced = ""
+    for c in s.conditions { if c.reason == "Unschedulable" { unplaced = c.message.clone() } }
+    let containers = [container_of(c, s.init_container_statuses) for c in p.spec.init_containers]
+    for c in p.spec.containers { containers.push(container_of(c, s.container_statuses)) }
+    ui.Pod { name: p.metadata.name.clone(), status, ready, restarts, at: seconds(p.metadata.creation_timestamp), node: p.spec.node_name.clone(), unplaced, containers }
+}
+
+priv fn container_of(c: Named, all: Vec<ContainerStatus>) -> ui.Container {
+    let out = ui.Container { name: c.name.clone(), image: c.image.clone(), status: "Waiting" }
+    for s in all {
+        if s.name != c.name { continue }
+        out.ready = s.ready
+        out.restarts = s.restart_count
+        if (try s.image_id.find("@")) is .Ok(at) { out.digest = s.image_id[at + 1..s.image_id.len()].clone() }
+        if s.state.running is .Some(_) { out.status = "Running" }
+        if stuck(s) is .Some(why) { out.status = why }
+    }
+    out
 }
 
 priv fn stuck(c: ContainerStatus) -> Option<str> {
@@ -173,7 +196,7 @@ priv fn health_of(d: RunningDeployment, rollouts: Vec<ui.Rollout>) -> ui.Health 
         if c.reason == "ProgressDeadlineExceeded" { return .Failing }
         if c.reason == "NewReplicaSetAvailable" { arrived = true }
     }
-    for r in rollouts { for p in r.pods { if !p.ready && (p.status.ends_with("BackOff") || p.status.starts_with("Err") || p.status.ends_with("Error")) { return .Failing } } }
+    for r in rollouts { for p in r.pods { if p.broken() { return .Failing } } }
     if s.observed_generation < d.metadata.generation || s.updated_replicas < d.spec.replicas || s.replicas > s.updated_replicas { return .Rolling }
     if s.ready_replicas < d.spec.replicas { return if arrived { .Failing } else { .Rolling } }
     .Ready
