@@ -1,0 +1,139 @@
+namespace molt
+
+/// Turns molt on for a Deployment.
+pub const POLICY: str = "molt/policy"
+/// What molt last deployed: `image@digest`, separated by spaces.
+pub const DEPLOYED: str = "molt/deployed"
+/// On the pods. A new value makes Kubernetes replace them.
+pub const RESTARTED: str = "molt/restarted-at"
+
+/// Talks to the Kubernetes API at `base`, with the pod's own service account.
+pub layer Cluster.Live(move base: str, move token_path: str): Cluster needs { http.Client, std.sys.Fs } {
+    fn deployments(space: str) -> Vec<Deployment> fails { Trouble } {
+        let list = decoded<DeploymentList>(call(token_path, http.ClientRequest.get("$base/apis/apps/v1/namespaces/$space/deployments"))?)?
+        let out: Vec<Deployment> = []
+        for item in list.items { if read_deployment(item) is .Some(d) { out.push(d) } }
+        out
+    }
+    fn logins(space: str, secret: str) -> Vec<Login> fails { Trouble } {
+        let found = decoded<Secret>(call(token_path, http.ClientRequest.get("$base/api/v1/namespaces/$space/secrets/$secret"))?)?
+        read_logins(found) catch { Trouble { why } => fail trouble("secret $space/$secret: $why") }
+    }
+    fn save(d: Deployment, deployed: str, restart: Option<str>) fails { Trouble } {
+        let request = http.ClientRequest.patch("$base/apis/apps/v1/namespaces/${d.space}/deployments/${d.name}?fieldManager=molt")
+            .with_json_body(patch(d, deployed, restart))
+        let request = request.with_header("Content-Type", "application/merge-patch+json") catch { _ => fail trouble("can't make the request") }
+        let _ = call(token_path, request)?
+    }
+}
+
+/// Reads the token each time, as Kubernetes replaces it about every hour.
+priv fn call(token_path: str, move unsigned: http.ClientRequest) -> http.ClientResponse needs { http.Client, std.sys.Fs } fails { Trouble } {
+    let token = std.sys.Fs.read_text(token_path) catch { _ => fail trouble("can't read the service account token") }
+    let request = unsigned.with_bearer(token.trim()) catch { _ => fail trouble("the service account token isn't valid") }
+    try { http.Client.execute(request)?.filter_status_ok()? } catch { e => fail trouble(e.describe()) }
+}
+priv fn decoded<T: std.Json>(answer: http.ClientResponse) -> T fails { Trouble } {
+    answer.json<T>() catch { e => fail trouble(e.describe()) }
+}
+
+// The parts of Kubernetes objects that molt reads. Kubernetes leaves out what is empty.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Meta { name: str = "", r#namespace: str = "", resource_version: str = "", annotations: Map<str, str> = Map.new() }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Container { image: str = "", image_pull_policy: str = "" }
+@derive(std.Json)
+priv struct SecretRef { name: str = "" }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PodSpec { containers: Vec<Container> = [], init_containers: Vec<Container> = [], image_pull_secrets: Vec<SecretRef> = [] }
+@derive(std.Json)
+priv struct PodTemplate { spec: PodSpec }
+@derive(std.Json)
+priv struct DeploymentSpec { template: PodTemplate }
+@derive(std.Json)
+priv struct DeploymentItem { metadata: Meta, spec: DeploymentSpec }
+@derive(std.Json)
+priv struct DeploymentList { items: Vec<DeploymentItem> = [] }
+
+priv fn read_deployment(item: DeploymentItem) -> Option<Deployment> {
+    let .Some(policy) = item.metadata.annotations.lookup(POLICY) else { return .None }
+    let pod = item.spec.template.spec
+    let images: Vec<str> = []
+    for list in [pod.init_containers.clone(), pod.containers.clone()] {
+        for c in list {
+            // With another pull policy, a restarted pod could keep the old image.
+            if c.image_pull_policy == "Always" && !images.contains(c.image) { images.push(c.image.clone()) }
+        }
+    }
+    .Some(Deployment {
+        space: item.metadata.r#namespace.clone()
+        name: item.metadata.name.clone()
+        version: item.metadata.resource_version.clone()
+        policy
+        deployed: item.metadata.annotations.lookup(DEPLOYED) ?? ""
+        images
+        pull_secrets: [s.name.clone() for s in pod.image_pull_secrets]
+    })
+}
+
+@derive(std.Json)
+priv struct SecretData { @std.Json(rename: ".dockerconfigjson") config: str = "" }
+@derive(std.Json)
+priv struct Secret { data: SecretData = SecretData {} }
+@derive(std.Json)
+priv struct DockerLogin { username: str = "", password: str = "", auth: str = "" }
+@derive(std.Json)
+priv struct DockerConfig { auths: Map<str, DockerLogin> = Map.new() }
+
+priv fn unbase64(text: str) -> str fails { std.Malformed } {
+    std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?)?
+}
+
+priv fn read_logins(secret: Secret) -> Vec<Login> fails { Trouble } {
+    if secret.data.config.is_empty() { fail trouble("it isn't a pull secret (kubernetes.io/dockerconfigjson)") }
+    let config = try { std.json.decode<DockerConfig>(unbase64(secret.data.config)?)? } catch { std.Malformed | std.json.Bad => fail trouble("it can't be read") }
+    let out: Vec<Login> = []
+    for entry in move config.auths.entries() {
+        let (scope, login) = move entry
+        let user = login.username.clone()
+        let password = login.password.clone()
+        if !login.auth.is_empty() {
+            let pair = unbase64(login.auth) catch { _ => fail trouble("the login for $scope can't be read") }
+            let colon = pair.find(":") catch { _ => fail trouble("the login for $scope can't be read") }
+            user = pair[0..colon].clone()
+            password = pair[colon + 1..pair.len()].clone()
+        }
+        out.push(Login { scope, user, password: std.Redacted.new(move password) })
+    }
+    out
+}
+
+// What molt writes.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PatchMeta { resource_version: str, annotations: Map<str, str> }
+@derive(std.Json)
+priv struct PodMeta { annotations: Map<str, str> }
+@derive(std.Json)
+priv struct PatchTemplate { metadata: PodMeta }
+@derive(std.Json)
+priv struct PatchSpec { template: PatchTemplate }
+@derive(std.Json)
+priv struct Patch { metadata: PatchMeta, @std.Json(omit_empty) spec: Option<PatchSpec> }
+
+priv fn patch(d: Deployment, deployed: str, restart: Option<str>) -> str {
+    let mine = Map.new<str, str>()
+    mine.insert(DEPLOYED.clone(), deployed.clone())
+    let spec: Option<PatchSpec> = .None
+    if restart is .Some(at) {
+        let pods = Map.new<str, str>()
+        pods.insert(RESTARTED.clone(), at.clone())
+        spec = .Some(PatchSpec { template: PatchTemplate { metadata: PodMeta { annotations: pods } } })
+    }
+    std.json.encode(Patch { metadata: PatchMeta { resource_version: d.version.clone(), annotations: mine }, spec })
+}

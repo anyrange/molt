@@ -1,0 +1,35 @@
+/// What to do about a Deployment. Nothing here talks to the outside.
+namespace molt
+
+/// The tag's digest as the registry reports it now.
+@derive(Eq, Show)
+pub struct Found { pub image: str, pub digest: str }
+
+@derive(Eq, Show)
+pub enum Plan {
+    Nothing
+    /// Save what is deployed, without a rollout.
+    Adopt { deployed: str }
+    /// Save what is deployed and restart the pods, in one write.
+    RollOut { deployed: str }
+}
+
+/// Compares what the registry has with `deployed`, which an earlier plan saved on the Deployment.
+///
+/// Only an image with a saved digest can cause a rollout. A new image, or one that someone just
+/// changed in the spec, was pulled when its pods started, so its digest is only saved.
+pub fn plan(deployed: str, found: Vec<Found>) -> Plan {
+    if found.is_empty() { return .Nothing }
+    let saved = Map.new<str, str>()
+    for entry in deployed.split(" ") {
+        let parts = entry.split("@")
+        if parts.len() == 2 { saved.insert(parts[0].clone(), parts[1].clone()) }
+    }
+    let changed = false
+    for f in found {
+        if saved.lookup(f.image) is .Some(digest) { if digest != f.digest { changed = true } }
+    }
+    let now = std.text.join(["${f.image}@${f.digest}" for f in found], " ")
+    if changed { return .RollOut { deployed: now } }
+    if now == deployed { .Nothing } else { .Adopt { deployed: now } }
+}

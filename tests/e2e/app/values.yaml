@@ -1,0 +1,6 @@
+image: ""
+policy: force
+pullSecrets: []
+replicas: 1
+# Changes the pods, as an ordinary deploy does.
+note: one

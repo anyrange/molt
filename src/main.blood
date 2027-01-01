@@ -1,0 +1,76 @@
+namespace molt
+
+pub const VERSION: str = "0.1.0"
+priv const ACCOUNT: str = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+/// Writes events to standard error, a line for each.
+priv layer Log.Stderr: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= std.log.Level.Info.severity() }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sys.Stdio.eprintln("${level.as_str()}: $msg")
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// Trusts only the cluster's own authority. Blood's HTTP client has no option for this.
+priv layer ClusterRoots(move pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(pem)
+        std.sys.RootSource.Pem { bytes }
+    }
+}
+
+priv struct Settings { spaces: Vec<str>, interval_ns: u64, api: str, ca: str }
+
+priv fn settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let spaces = [s.trim().clone() for s in (std.sys.Env.var("MOLT_NAMESPACES") ?? "").split(",") if !s.trim().is_empty()]
+    if spaces.is_empty() { fail trouble("MOLT_NAMESPACES is empty: name the namespaces to watch, separated by commas") }
+    let text = std.sys.Env.var("MOLT_INTERVAL") ?? "60"
+    let seconds = std.num.parse_u64(text) ?? 0
+    if seconds == 0 || seconds > 86_400 { fail trouble("MOLT_INTERVAL is `$text`: it must be 1 to 86400 seconds") }
+    // By address, so that the Kubernetes API doesn't depend on the cluster's DNS.
+    let .Some(host) = std.sys.Env.var("KUBERNETES_SERVICE_HOST") else { fail trouble("not in a Kubernetes pod") }
+    let port = std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? "443"
+    let ca = std.sys.Fs.read_text("$ACCOUNT/ca.crt") catch { _ => fail trouble("can't read $ACCOUNT/ca.crt: the pod needs a service account token") }
+    Settings { spaces, interval_ns: seconds * 1_000_000_000, api: "https://${if host.contains(":") { "[$host]" } else { host }}:$port", ca }
+}
+
+/// Retries within a few seconds. What still fails is tried again at the next poll.
+priv fn retries() -> http.RetryConfig { http.RetryConfig.backoff(.{ attempts: 4, base_ms: 500, max_delay_ms: 5_000, max_retry_after_ms: 10_000, deadline_ms: .Some(60_000) }) }
+
+priv fn run(settings: Settings, stop: std.sys.SignalWatcher) needs { Cluster, Registry, std.sys.Clock, std.sys.Signals, std.Log } fails { std.sys.IoError } {
+    std.Log.info("molt $VERSION watches ${std.text.join(settings.spaces, ", ")} every ${settings.interval_ns / 1_000_000_000} s")
+    let notes = Notes.new()
+    while true {
+        poll(settings.spaces, mut notes)
+        if std.sys.Signals.wait(stop, .Some(settings.interval_ns))? is .Some { return }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Log.Stderr } {
+        try {
+            let settings = settings()?
+            // Before other threads start, so that they don't take the signals. As a container's first
+            // process, molt wouldn't stop on SIGTERM by itself.
+            let stop = std.sys.Signals.open([.Term, .Int])?
+            defer std.sys.Signals.close(move stop)?
+            // Pod networks and registries at home have private addresses.
+            let config = http.ClientReactorConfig { allow_private_ips: true }
+            // Two clients, as the cluster's authority has no say about registries, nor the other way around.
+            provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), http.Client.Retry(retries()), Registry.Live } {
+                provide { ClusterRoots(settings.ca.clone()), tls.awslc.Live, http.Client.Reactor(config), http.Client.Retry(retries()), Cluster.Live(settings.api.clone(), "$ACCOUNT/token") } {
+                    run(settings, stop)?
+                }
+            }
+            0
+        } catch {
+            Trouble { why } => { std.Log.error(why); 1 }
+            std.sys.IoError { path, kind } => { std.Log.error("$path: $kind"); 1 }
+        }
+    }
+}

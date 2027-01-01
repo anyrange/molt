@@ -1,0 +1,50 @@
+namespace molt
+
+/// What was last said about each Deployment, so that a lasting problem is logged once.
+pub struct Notes { priv said: Map<str, str> }
+pub fn Notes.new() -> Notes { Notes { said: Map.new() } }
+
+priv fn Notes.problem(mut notes: Notes, about: str, why: str) needs { std.Log } {
+    if notes.said.lookup(about) == .Some(why.clone()) { return }
+    std.Log.warn("$about: $why")
+    notes.said.insert(about.clone(), why.clone())
+}
+priv fn Notes.fine(mut notes: Notes, about: str) needs { std.Log } {
+    if notes.said.remove(about) is .Some { std.Log.info("$about: working again") }
+}
+
+/// Looks at every Deployment once. A problem with one doesn't stop the others.
+pub fn poll(spaces: Vec<str>, mut notes: Notes) needs { Cluster, Registry, std.sys.Clock, std.Log } {
+    for space in spaces {
+        let all = Cluster.deployments(space) catch { Trouble { why } => { notes.problem(space, why); continue } }
+        notes.fine(space)
+        for d in all {
+            let about = "${d.space}/${d.name}"
+            update(d) catch { Trouble { why } => { notes.problem(about, why); continue } }
+            notes.fine(about)
+        }
+    }
+}
+
+/// Any failure ends this before the write, so a Deployment rolls out only when every digest is known.
+priv fn update(d: Deployment) needs { Cluster, Registry, std.sys.Clock, std.Log } fails { Trouble } {
+    if d.policy != "force" { fail trouble("unknown policy `${d.policy}`, only `force` is supported") }
+    let images: Vec<(str, Image)> = []
+    for text in d.images { if Image.parse(text) is .Some(image) { images.push((text.clone(), image)) } }
+    if images.is_empty() { fail trouble("no image to follow: it needs a tag, and `imagePullPolicy: Always`") }
+    let logins: Vec<Login> = []
+    for secret in d.pull_secrets { for login in move Cluster.logins(d.space, secret)? { logins.push(login) } }
+    let found: Vec<Found> = []
+    for pair in images { found.push(Found { image: pair.0.clone(), digest: Registry.digest(pair.1, logins)? }) }
+    match plan(d.deployed, found) {
+        .Nothing => ()
+        .Adopt { deployed } => {
+            Cluster.save(d, deployed, .None)?
+            std.Log.info("${d.space}/${d.name}: following $deployed")
+        }
+        .RollOut { deployed } => {
+            Cluster.save(d, deployed, .Some(std.time.format_rfc3339(std.sys.Clock.wall())))?
+            std.Log.info("${d.space}/${d.name}: rolling out $deployed")
+        }
+    }
+}

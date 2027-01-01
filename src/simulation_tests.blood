@@ -1,0 +1,178 @@
+/// Runs the real poll against a cluster and registry in memory, through random sequences of pushes,
+/// edits, restarts and failures. `blood test` shrinks a failing sequence and prints a token that
+/// replays it. `--seeds 0:5000` tries more of them.
+namespace molt
+
+priv const IMAGES: [str; 3] = ["r.io/app:a", "r.io/app:b", "r.io/sidecar:a"]
+
+@derive(Copy, Eq, Show)
+priv enum Write { Works, Refused, Lost, Raced }
+
+priv struct SimDeployment {
+    images: Vec<u64>
+    on: bool = true
+    version: u64 = 1
+    annotation: str = ""
+    /// What the last write said, kept apart from the annotation, which a user can remove.
+    saved: str = ""
+    rollouts: u64 = 0
+}
+
+priv struct Sim {
+    /// The digest of each image, as a number.
+    tags: Vec<u64> = [1, 2, 3]
+    next: u64 = 4
+    /// How often a tag has moved, so how many rollouts a Deployment can have at most.
+    moves: u64 = 0
+    deployments: Vec<SimDeployment> = []
+    // What goes wrong in this poll.
+    list_fails: bool = false
+    secret_fails: bool = false
+    /// Which of the poll's digest requests fail, as bits.
+    digest_fails: u64 = 0
+    write: Write = .Works
+    // What happened in this poll.
+    requests: u64 = 0
+    failed: bool = false
+    writes: u64 = 0
+    broken: Vec<str> = []
+}
+
+
+priv fn digest_text(n: u64) -> str { "sha256:$n" }
+
+/// What `image` is at in an annotation, or `""`.
+priv fn digest_in(text: str, image: str) -> str {
+    for entry in text.split(" ") { if entry.starts_with("$image@") { return entry[image.len() + 1..entry.len()].clone() } }
+    ""
+}
+
+priv layer SimCluster(state: std.sync.Shared<std.sync.Mutex<Sim>>): Cluster {
+    fn deployments(_space: str) -> Vec<Deployment> fails { Trouble } {
+        let out: Vec<Deployment> = []
+        let fails = false
+        Shared.with_mutex<Sim, ()>(state) { mut s =>
+            fails = s.list_fails
+            for i in 0..s.deployments.len() {
+                let d = s.deployments[i]
+                if d.on { out.push(Deployment { space: "n", name: "$i", version: "${d.version}", policy: "force", deployed: d.annotation.clone(), images: [IMAGES[n].clone() for n in d.images], pull_secrets: ["ghcr"] }) }
+            }
+        }
+        if fails { fail trouble("list") }
+        out
+    }
+    /// The first thing that the poll asks about each Deployment.
+    fn logins(_space: str, _secret: str) -> Vec<Login> fails { Trouble } {
+        let fails = false
+        Shared.with_mutex<Sim, ()>(state) { mut s => s.failed = s.secret_fails; fails = s.secret_fails }
+        if fails { fail trouble("secret") }
+        []
+    }
+    fn save(d: Deployment, deployed: str, restart: Option<str>) fails { Trouble } {
+        let refused = false
+        Shared.with_mutex<Sim, ()>(state) { mut s =>
+            let i = std.num.parse_u64(d.name) ?? 0
+            s.writes += 1
+            if s.failed { s.broken.push("wrote after a failure") }
+            if !s.deployments[i].on { s.broken.push("wrote to a Deployment that is off") }
+            if s.write == .Raced { s.deployments[i].version += 1 }
+            if s.write == .Refused || d.version != "${s.deployments[i].version}" { refused = true }
+            else {
+                if restart is .Some {
+                    let changed = false
+                    for n in s.deployments[i].images {
+                        let before = digest_in(s.deployments[i].saved, IMAGES[n])
+                        if before != "" && before != digest_in(deployed, IMAGES[n]) { changed = true }
+                    }
+                    if !changed { s.broken.push("rolled out the same digests twice") }
+                    s.deployments[i].rollouts += 1
+                    if s.deployments[i].rollouts > s.moves { s.broken.push("more rollouts than pushes") }
+                }
+                else {
+                    for n in s.deployments[i].images {
+                        let before = digest_in(d.deployed, IMAGES[n])
+                        if before != "" && before != digest_in(deployed, IMAGES[n]) { s.broken.push("saved a new digest without a rollout") }
+                    }
+                }
+                s.deployments[i].version += 1
+                s.deployments[i].annotation = deployed.clone()
+                s.deployments[i].saved = deployed.clone()
+                // The write arrived, but its answer didn't.
+                if s.write == .Lost { refused = true }
+            }
+        }
+        if refused { fail trouble("write") }
+    }
+}
+
+priv layer SimRegistry(state: std.sync.Shared<std.sync.Mutex<Sim>>): Registry {
+    fn digest(image: Image, _logins: Vec<Login>) -> str fails { Trouble } {
+        let out: Option<str> = .None
+        Shared.with_mutex<Sim, ()>(state) { mut s =>
+            let fails = (s.digest_fails >> s.requests) & 1 == 1
+            s.requests += 1
+            if fails { s.failed = true }
+            else {
+                for n in 0..IMAGES.len() { if Image.parse(IMAGES[n]) == .Some(Image { registry: image.registry.clone(), repo: image.repo.clone(), tag: image.tag.clone() }) { out = .Some(digest_text(s.tags[n])) } }
+            }
+        }
+        out ?? fail trouble("registry")
+    }
+}
+
+/// Points a tag at a digest.
+priv fn Sim.move_tag(mut s: Sim, n: u64, digest: u64) {
+    if s.tags[n] == digest { return }
+    s.tags[n] = digest
+    s.moves += 1
+}
+
+test "any sequence of events" (seed: u64, mut t: std.Tape) {
+    let state = Shared.new_mutex<Sim>(Sim { deployments: [SimDeployment { images: [0] }, SimDeployment { images: [0, 2] }] })
+    provide { std.sys.Clock.Fixed, std.Log.Null, SimCluster(state), SimRegistry(state) } {
+        let notes = Notes.new()
+        for _ in 0..t.pick(30) {
+            let what = t.pick(12)
+            let n = t.pick(3)
+            let i = t.pick(2)
+            let faults = t.pick(64)
+            let write = t.pick(8)
+            t.show("event", "$what image=$n deployment=$i faults=$faults write=$write")
+            Shared.with_mutex<Sim, ()>(state) { mut s =>
+                s.requests = 0
+                s.list_fails = false
+                s.secret_fails = false
+                s.digest_fails = 0
+                s.write = .Works
+                match what {
+                    0 => { s.move_tag(n, s.next); s.next += 1 }
+                    // Back to an old digest, as when undoing a bad release.
+                    1 => s.move_tag(n, 1 + faults % (s.next - 1))
+                    // A user deploys another tag, which restarts the pods.
+                    2 => { let first = s.deployments[i].images[0]; s.deployments[i].images[0] = if first == 0 { 1 } else { 0 }; s.deployments[i].version += 1 }
+                    3 => { s.deployments[i].on = !s.deployments[i].on; s.deployments[i].version += 1 }
+                    4 => { s.deployments[i].annotation = ""; s.deployments[i].version += 1 }
+                    5 => s.list_fails = true
+                    6 => s.secret_fails = true
+                    7 | 8 => s.digest_fails = faults
+                    9 | 10 => s.write = if write < 3 { .Refused } else if write < 6 { .Lost } else { .Raced }
+                    _ => ()
+                }
+            }
+            if what == 11 && write == 0 { notes = Notes.new() }
+            if what >= 5 { poll(["n"], mut notes) }
+            Shared.with_mutex<Sim, ()>(state) { mut s => assert s.broken == [] }
+        }
+        // Without failures, one poll catches up and the next one has nothing to do.
+        Shared.with_mutex<Sim, ()>(state) { mut s => s.list_fails = false; s.secret_fails = false; s.digest_fails = 0; s.write = .Works }
+        poll(["n"], mut notes)
+        Shared.with_mutex<Sim, ()>(state) { mut s => s.writes = 0 }
+        poll(["n"], mut notes)
+        Shared.with_mutex<Sim, ()>(state) { mut s =>
+            assert s.broken == []
+            assert s.writes == 0
+            for d in s.deployments { if d.on { for n in d.images { assert digest_in(d.annotation, IMAGES[n]) == digest_text(s.tags[n]) } } }
+        }
+    }
+    Shared.release_mutex(move state)
+}

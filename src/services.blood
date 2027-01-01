@@ -1,0 +1,43 @@
+/// Everything molt asks of the outside, besides the clock and the log.
+namespace molt
+
+/// Why something couldn't be done, for the log.
+@derive(Eq, Show)
+pub struct Trouble { pub why: str }
+
+pub fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+/// A username and password from a pull secret, for one registry or a path in it.
+pub struct Login {
+    pub scope: str
+    pub user: str
+    pub password: std.Redacted<str>
+}
+
+/// A Deployment that has molt's policy annotation.
+pub struct Deployment {
+    pub space: str
+    pub name: str
+    /// Kubernetes refuses a write that names an older version than the current one.
+    pub version: str
+    pub policy: str
+    /// What [[plan]] saved last, or `""`.
+    pub deployed: str
+    /// Images that Kubernetes pulls again whenever a pod starts.
+    pub images: Vec<str>
+    pub pull_secrets: Vec<str>
+}
+
+pub shareable service Registry {
+    /// The digest that the image's tag points to now.
+    fn digest(image: Image, logins: Vec<Login>) -> str fails { Trouble }
+}
+
+pub shareable service Cluster {
+    /// The Deployments of a namespace that have a policy annotation.
+    fn deployments(space: str) -> Vec<Deployment> fails { Trouble }
+    fn logins(space: str, secret: str) -> Vec<Login> fails { Trouble }
+    /// Saves what is deployed, and with `restart` also replaces the pods. Fails without a change if
+    /// the Deployment isn't at `d.version` any more.
+    fn save(d: Deployment, deployed: str, restart: Option<str>) fails { Trouble }
+}

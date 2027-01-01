@@ -1,0 +1,40 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo ln -s "$(scripts/install-toolchain.sh)" /usr/local/bin/blood
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      # The default run tries only 8 random sequences.
+      - run: blood test -k "any sequence" --seeds 0:3000
+      - run: helm lint chart --set 'namespaces[0].name=test'
+
+  # Pushing the tag v1.2.3 publishes ghcr.io/anyrange/molt:1.2.3.
+  image:
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          for file in package.blood src/main.blood chart/Chart.yaml; do grep -qF "${GITHUB_REF_NAME#v}" "$file"; done
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --push --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "ghcr.io/$GITHUB_REPOSITORY:${GITHUB_REF_NAME#v}" .
+        env:
+          GH_TOKEN: ${{ github.token }}

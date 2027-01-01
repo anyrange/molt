@@ -1,0 +1,113 @@
+namespace molt
+
+/// Registries choose the digest by what the client accepts, so this lists the same types as
+/// container runtimes do. Indexes come first: their digest covers every platform.
+priv const MANIFESTS: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+/// Asks registries that speak the OCI distribution API, as all common ones do.
+pub layer Registry.Live: Registry needs { http.Client } {
+    fn digest(image: Image, logins: Vec<Login>) -> str fails { Trouble } {
+        let url = "https://${image.host()}/v2/${image.repo}/manifests/${image.tag}"
+        let login = login_for(image, logins)
+        let answer = ask(url, .None)?
+        if answer.status == 401 {
+            let wanted = Challenge.parse(answer.header("www-authenticate") ?? "")
+            answer = ask(url, .Some(authorize(wanted, image, login)?))?
+        }
+        let answer = answer.filter_status_ok() catch { e => fail trouble(e.describe()) }
+        let digest = answer.header("docker-content-digest") ?? ""
+        if !is_digest(digest) { fail trouble("$url: the registry sent no valid digest") }
+        digest
+    }
+}
+
+/// A `HEAD` request, which Docker Hub doesn't count towards its pull limit.
+priv fn ask(url: str, authorization: Option<str>) -> http.ClientResponse needs { http.Client } fails { Trouble } {
+    let request = http.ClientRequest.head(url).with_header("Accept", MANIFESTS) catch { _ => fail trouble("$url: can't make the request") }
+    let request = authorized(move request, authorization)?
+    http.Client.execute(request) catch { e => fail trouble(e.describe()) }
+}
+
+priv fn authorized(move request: http.ClientRequest, authorization: Option<str>) -> http.ClientRequest fails { Trouble } {
+    let .Some(value) = authorization else { return request }
+    let url = request.url.clone()
+    request.with_header("Authorization", value) catch { _ => fail trouble("$url: the credentials can't be sent") }
+}
+
+/// How a registry wants to be asked, from its `WWW-Authenticate` header.
+@derive(Eq, Show)
+pub enum Challenge {
+    Basic
+    /// Wants a token from `realm`.
+    Bearer { realm: str, service: str, scope: str }
+    Unknown
+}
+
+pub fn Challenge.parse(header: str) -> Challenge {
+    let scheme = std.text.ascii_lower_str(header.split(" ")[0])
+    if scheme == "basic" { return .Basic }
+    if scheme != "bearer" { return .Unknown }
+    let realm = param(header, "realm")
+    if realm.is_empty() { return .Unknown }
+    .Bearer { realm, service: param(header, "service"), scope: param(header, "scope") }
+}
+
+/// `b` from `a="b"`. Values hold no escaped quotes in practice.
+priv fn param(header: str, name: str) -> str {
+    let parts = header.split("$name=\"")
+    if parts.len() < 2 { return "" }
+    parts[1].split("\"")[0].clone()
+}
+
+@derive(std.Json)
+priv struct Token { token: str = "", access_token: str = "" }
+
+/// The `Authorization` header that answers a challenge.
+priv fn authorize(wanted: Challenge, image: Image, login: Option<str>) -> str needs { http.Client } fails { Trouble } {
+    match wanted {
+        .Basic => login.clone() ?? fail trouble("${image.registry} needs a login, and no pull secret has one for it")
+        .Bearer { realm, service, scope } => {
+            let url = "$realm${if realm.contains("?") { "&" } else { "?" }}service="
+            std.url.encode_component(mut url, service)
+            url.push("&scope=")
+            std.url.encode_component(mut url, if scope.is_empty() { "repository:${image.repo}:pull" } else { scope.clone() })
+            let request = authorized(http.ClientRequest.get(url), login)?
+            let token = try { http.Client.execute(request)?.filter_status_ok()?.json<Token>()? } catch { e => fail trouble(e.describe()) }
+            let value = if token.token.is_empty() { token.access_token } else { token.token }
+            if value.is_empty() { fail trouble("$url: the registry sent no token") }
+            "Bearer $value"
+        }
+        .Unknown => fail trouble("${image.registry} wants a login of a kind that isn't supported")
+    }
+}
+
+/// The `Authorization` header of the login with the longest scope that covers the image.
+pub fn login_for(image: Image, logins: Vec<Login>) -> Option<str> {
+    let best: Option<str> = .None
+    let longest = 0
+    for login in logins {
+        let scope = normal_scope(login.scope)
+        if !"${image.registry}/${image.repo}/".starts_with("$scope/") || scope.len() <= longest { continue }
+        longest = scope.len()
+        best = .Some("Basic ${std.enc.base64_str(std.bytes.of_str("${login.user}:${login.password.expose()}"), .Standard)}")
+    }
+    best
+}
+
+/// Pull secrets name a registry as `ghcr.io`, `https://ghcr.io`, or for Docker Hub
+/// `https://index.docker.io/v1/`.
+priv fn normal_scope(scope: str) -> str {
+    let out = scope.clone()
+    for prefix in ["https://", "http://"] { if out.starts_with(prefix) { out = out[prefix.len()..out.len()].clone() } }
+    for suffix in ["/", "/v1", "/v2"] { if out.ends_with(suffix) { out = out[0..out.len() - suffix.len()].clone() } }
+    if out == "index.docker.io" || out == "registry-1.docker.io" { "docker.io" } else { out }
+}
+
+priv fn is_digest(text: str) -> bool {
+    if text.len() != 71 || !text.starts_with("sha256:") { return false }
+    for i in 7..71 {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}

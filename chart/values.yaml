@@ -1,0 +1,23 @@
+image:
+  repository: ghcr.io/anyrange/molt
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+# Names of secrets in molt's own namespace, for pulling molt itself.
+imagePullSecrets: []
+
+# The namespaces to watch, which must exist already. molt gets no access to others, and can read
+# only the secrets named here.
+namespaces: []
+# - name: my-app
+#   pullSecrets: [ghcr]
+
+# Seconds between polls.
+interval: 60
+
+resources:
+  requests:
+    cpu: 5m
+    memory: 16Mi
+  limits:
+    memory: 64Mi

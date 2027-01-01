@@ -1,0 +1,38 @@
+namespace molt
+
+/// An image that follows a tag, such as `ghcr.io/owner/app:latest`.
+@derive(Eq, Show)
+pub struct Image {
+    /// The registry as image references name it, so `docker.io` for Docker Hub.
+    pub registry: str
+    pub repo: str
+    pub tag: str
+}
+
+/// Reads a reference the way container runtimes do. `.None` if it is malformed or pinned to a
+/// digest, as a pinned image never changes.
+pub fn Image.parse(text: str) -> Option<Image> {
+    if text.is_empty() || text.contains("@") { return .None }
+    let registry = "docker.io"
+    let rest = text.clone()
+    if (try text.find("/")) is .Ok(slash) {
+        let first = text[0..slash].clone()
+        // Without a dot, a port or `localhost`, the first part is a Docker Hub account.
+        if first.contains(".") || first.contains(":") || first == "localhost" {
+            registry = first
+            rest = text[slash + 1..text.len()].clone()
+        }
+    }
+    let parts = rest.split(":")
+    if parts.len() > 2 { return .None }
+    let repo = parts[0].clone()
+    let tag = if parts.len() == 2 { parts[1].clone() } else { "latest" }
+    if repo.is_empty() || tag.is_empty() { return .None }
+    if registry == "docker.io" && !repo.contains("/") { repo = "library/$repo" }
+    .Some(Image { registry, repo, tag })
+}
+
+/// The host that serves the registry's API.
+pub fn Image.host(image: Image) -> str {
+    if image.registry == "docker.io" { "registry-1.docker.io" } else { image.registry.clone() }
+}

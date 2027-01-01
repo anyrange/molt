@@ -1,0 +1,77 @@
+namespace molt
+
+test "image references read as container runtimes read them" {
+    let cases: Vec<(str, str)> = [
+        ("nginx", "docker.io library/nginx latest")
+        ("owner/app:v1", "docker.io owner/app v1")
+        ("ghcr.io/owner/app", "ghcr.io owner/app latest")
+        ("localhost/app:dev", "localhost app dev")
+        ("registry.lan:5000/a/b/c:x", "registry.lan:5000 a/b/c x")
+        ("ghcr.io/owner/app@sha256:00", "none")
+        ("ghcr.io/owner/app:v1@sha256:00", "none")
+        ("ghcr.io/owner/app:", "none")
+        ("", "none")
+    ]
+    for c in cases {
+        let got = if Image.parse(c.0) is .Some(i) { "${i.registry} ${i.repo} ${i.tag}" } else { "none" }
+        assert got == c.1
+    }
+}
+
+test "only a changed digest of a known image rolls out" {
+    let found: Vec<Found> = [Found { image: "a:1", digest: "sha256:x" }, Found { image: "b:1", digest: "sha256:y" }]
+    let now = "a:1@sha256:x b:1@sha256:y"
+    assert plan(now, found) == .Nothing
+    assert plan("", found) == .Adopt { deployed: now.clone() }
+    assert plan("not ours", found) == .Adopt { deployed: now.clone() }
+    // Someone changed the spec from `a:0` to `a:1`, which already restarted the pods.
+    assert plan("a:0@sha256:w b:1@sha256:y", found) == .Adopt { deployed: now.clone() }
+    assert plan("a:1@sha256:w b:1@sha256:y", found) == .RollOut { deployed: now.clone() }
+    assert plan(now, []) == .Nothing
+}
+
+test "registry challenges" {
+    assert Challenge.parse("Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\",scope=\"repository:o/a:pull\"") == .Bearer { realm: "https://ghcr.io/token", service: "ghcr.io", scope: "repository:o/a:pull" }
+    assert Challenge.parse("Basic realm=\"Registry\"") == .Basic
+    assert Challenge.parse("Bearer") == .Unknown
+    assert Challenge.parse("") == .Unknown
+}
+
+priv fn basic(pair: str) -> Option<str> { .Some("Basic ${std.enc.base64_str(std.bytes.of_str(pair), .Standard)}") }
+priv fn login(scope: str, user: str) -> Login { Login { scope: scope.clone(), user: user.clone(), password: std.Redacted.new("p") } }
+
+test "a login is only for the registry and path it names" {
+    let .Some(app) = Image.parse("ghcr.io/owner/app") else { assert false; return }
+    let .Some(hub) = Image.parse("owner/app") else { assert false; return }
+    let logins: Vec<Login> = [login("https://ghcr.io", "all"), login("ghcr.io/owner", "owner"), login("ghcr.io/own", "other"), login("https://index.docker.io/v1/", "hub")]
+    assert login_for(app, logins) == basic("owner:p")
+    assert login_for(hub, logins) == basic("hub:p")
+    assert login_for(app, [login("ghcr.io.evil.example", "x"), login("hcr.io", "x"), login("", "x")]) is .None
+}
+
+test "pull secrets" {
+    let config = r#"{"auths":{"ghcr.io":{"auth":"dTpwOnE="},"quay.io":{"username":"n","password":"s"}}}"#
+    let secret = std.json.decode<Secret>("{\"type\":\"kubernetes.io/dockerconfigjson\",\"data\":{\".dockerconfigjson\":\"${std.enc.base64_str(std.bytes.of_str(config), .Standard)}\"}}")?
+    let logins = read_logins(secret)?
+    assert logins.len() == 2
+    assert logins[0].scope == "ghcr.io" && logins[0].user == "u" && logins[0].password.expose() == "p:q"
+    assert logins[1].user == "n" && logins[1].password.expose() == "s"
+    assert (try read_logins(std.json.decode<Secret>("{\"data\":{\"token\":\"eA==\"}}")?)) is .Err
+}
+
+test "Deployments" {
+    let list = std.json.decode<DeploymentList>(r#"{"kind":"DeploymentList","metadata":{"resourceVersion":"9"},"items":[
+        {"metadata":{"name":"off","namespace":"n","resourceVersion":"1"},"spec":{"template":{"spec":{"containers":[{"image":"a"}]}}}},
+        {"metadata":{"name":"on","namespace":"n","resourceVersion":"2","annotations":{"molt/policy":"force"}},
+         "spec":{"replicas":1,"template":{"metadata":{},"spec":{"imagePullSecrets":[{"name":"ghcr"}],
+          "initContainers":[{"name":"i","image":"a:1","imagePullPolicy":"Always"}],
+          "containers":[{"name":"c","image":"b:1","imagePullPolicy":"Always"},{"name":"d","image":"a:1","imagePullPolicy":"Always"},{"name":"e","image":"c:1","imagePullPolicy":"IfNotPresent"}]}}}}
+    ]}"#)?
+    assert read_deployment(list.items[0]) is .None
+    let .Some(d) = read_deployment(list.items[1]) else { assert false; return }
+    assert d.space == "n" && d.name == "on" && d.policy == "force" && d.deployed == ""
+    assert d.images == ["a:1", "b:1"]
+    assert d.pull_secrets == ["ghcr"]
+    assert patch(d, "x", .None) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}}}"#
+    assert patch(d, "x", .Some("t")) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}},"spec":{"template":{"metadata":{"annotations":{"molt/restarted-at":"t"}}}}}"#
+}
