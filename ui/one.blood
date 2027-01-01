@@ -1,153 +1,164 @@
-/// The page of one Deployment: its tree, its history, and the details of one box of the tree.
+/// The page of one Deployment: what is wrong, what runs, what ran before, and the details of one part.
 namespace molt.ui
 
 priv fn details_id() -> web.Id { web.Id.root().child("details") }
 
-/// The Deployments to switch between.
-priv fn draw_others(s: State, mut v: web.View<Msg>) {
-    v.nav(key: "others", class: "others", label: "Deployments") { v =>
-        v.each(s.board.spaces, { x => x.clone() }) { space, v =>
-            let here = [a.clone() for a in s.board.apps if a.space == space]
-            if here.is_empty() { return }
-            v.h2 { v => v.text(space) }
-            v.ul(role: "list") { v =>
-                v.each(here, { a => a.name.clone() }) { a, v =>
-                    let to = Route.One { space: a.space.clone(), name: a.name.clone() }
-                    v.li { v =>
-                        v.link_to(to) { v =>
-                            if owner(s.route) == .Some(to.clone()) { v.aria(.Current("page")) }
-                            draw_icon(a.health.icon(), mut v)
-                            v.span(class: "text") { v => v.text(a.name) }
-                            v.span(class: "hidden") { v => v.text(", ${a.health.label()}") }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 priv fn draw_one(s: State, space: str, name: str, item: str, mut v: web.View<Msg>) {
-    v.header(class: "top") { v =>
-        v.nav(class: "trail", label: "Breadcrumbs") { v => v.ol { v => v.li { v => v.link("/") { v => v.text("Deployments") } }; v.li { v => v.text(space) } } }
-        v.el("h1", key: "heading", tab: .Skip) { v => v.text(name) }
-        draw_link(s.link, mut v)
-    }
-    for a in s.board.apps {
-        if a.space != space || a.name != name { continue }
-        draw_strip(a, s.board, mut v)
-        v.div(class: "split") { v =>
-            v.div(class: "body") { v =>
-                draw_lost(s.link, mut v)
-                if !a.problem.is_empty() {
-                    v.div(key: "problem", class: "notice") { v =>
-                        v.strong { v => v.text("molt can't update this Deployment.") }
-                        v.text(" The running pods are left alone, and molt tries again at each check. Failing since ")
-                        draw_time(a.problem_since, s.board.now, mut v)
-                        v.pre { v => v.code { v => v.text(a.problem) } }
-                    }
+    let b = s.board
+    v.div(class: "split") { v =>
+        v.div(class: "body") { v =>
+            draw_lost(s.link, mut v)
+            v.nav(key: "trail", class: "trail", label: "Breadcrumbs") { v => v.ol { v => v.li { v => v.link("/") { v => v.text("Overview") } }; v.li { v => v.text(space) } } }
+            for a in b.apps {
+                if a.space != space || a.name != name { continue }
+                v.header(class: "title") { v =>
+                    v.el("h1", key: "heading", tab: .Skip) { v => v.text(name) }
+                    draw_status(status_of(a), mut v)
                 }
-                draw_tree(a, item, s.older, s.board.now, mut v)
-                draw_history(a, s.board.now, mut v)
+                v.section(key: "now", class: "card", label: "What runs now") { v =>
+                    draw_flow(s, a, item, mut v)
+                    draw_troubles(s, a, mut v)
+                }
+                draw_history(a, b.now, mut v)
+                return
             }
-            if !item.is_empty() { draw_details(a, item, s.board.now, mut v) }
+            v.header(class: "title") { v => v.el("h1", key: "heading", tab: .Skip) { v => v.text(name) } }
+            if !b.loaded { draw_loading(mut v); return }
+            v.p(class: "soft") { v => v.text("molt follows no Deployment with this name in $space. It may be gone, or no longer have the molt/policy annotation.") }
         }
-        return
-    }
-    v.div(class: "body") { v =>
-        draw_lost(s.link, mut v)
-        if !s.board.loaded { draw_loading(mut v); return }
-        v.p(class: "lead") { v => v.text("molt follows no Deployment with this name in $space. It may be gone, or no longer have the molt/policy annotation.") }
+        if !item.is_empty() { for a in b.apps { if a.space == space && a.name == name { draw_details(s, a, item, mut v) } } }
     }
 }
 
-priv fn draw_strip(a: App, b: Board, mut v: web.View<Msg>) {
-    v.dl(class: "strip") { v =>
-        fact("Health", mut v) { v =>
-            v.p(class: "state big") { v => v.class(a.health.class()); draw_state(a.health.icon(), a.health.label(), mut v) }
-            v.p { v =>
-                v.text(if a.health == .Rolling && !a.rollouts.is_empty() {
-                    "${ready_in(a.rollouts[0])} of ${a.wanted} new pods are ready"
-                } else { pods_ready(a) })
+priv fn draw_troubles(s: State, a: App, mut v: web.View<Msg>) {
+    if pod_trouble(a) is .Some(t) {
+        v.div(key: "pods-trouble", class: "trouble") { v =>
+            draw_icon(Status.Broken.icon(), mut v)
+            v.div { v =>
+                v.h2 { v => v.text(t.text) }
+                if t.pod.is_empty() { return }
+                v.p(class: "soft") { v =>
+                    v.text("In ")
+                    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: t.pod.clone() }) { v => v.text(t.pod) }
+                    v.text(". To see why, run:")
+                }
+                draw_command(s, t.command, mut v)
             }
         }
-        fact("Image", mut v) { v =>
-            let t = tag_of(a)
-            v.p(class: "state big") { v => v.class(t.class()); draw_state(t.icon(), t.label(), mut v) }
-            v.p { v => for i in a.images { v.code { v => v.text(i.image) } } }
-        }
-        fact("Last rollout", mut v) { v =>
-            if a.rollouts.is_empty() { v.p(class: "big") { v => v.text("None yet") }; return }
-            let r = a.rollouts[0]
-            v.p(class: "big") { v => draw_time(r.at, b.now, mut v) }
-            v.p { v => v.text("Revision ${r.revision}, ${if r.by_molt { "by molt" } else { "from outside molt" }}") }
-        }
-        fact("Last check", mut v) { v =>
-            v.p(class: "big") { v => if a.checked == 0 { v.text("Not yet") } else { draw_time(a.checked, b.now, mut v) } }
-            v.p { v => v.text("Every ${span(b.interval.to_i64())}") }
+    }
+    if check_trouble(a) is .Some(text) {
+        v.div(key: "check-trouble", class: "trouble") { v =>
+            draw_icon(Status.Blind.icon(), mut v)
+            v.div { v =>
+                v.h2 { v => v.text(text) }
+                v.p(class: "soft") { v =>
+                    v.text("New images can't roll out, and the running pods are left alone. Failing since ")
+                    draw_time(a.problem_since, s.board.now, mut v)
+                    v.text("; molt tries again every ${span(s.board.interval.to_i64())}.")
+                }
+                v.details(key: "full") { v => v.summary { v => v.text("Full error") }; v.pre { v => v.code { v => v.text(a.problem) } } }
+            }
         }
     }
 }
 
-// The tree
+priv fn draw_command(s: State, command: str, mut v: web.View<Msg>) {
+    v.div(class: "command") { v => v.code { v => v.text(command) }; draw_copy(s, command, "command", mut v) }
+}
 
-/// The revisions that have something to show. The others only add boxes.
-priv fn draw_tree(a: App, item: str, older: bool, now: i64, mut v: web.View<Msg>) {
-    let sets: Vec<Rollout> = []
-    for i in 0..a.rollouts.len() {
-        let r = a.rollouts[i]
-        if older || i == 0 || !r.pods.is_empty() || r.set == item { sets.push(r.clone()) }
-    }
-    let rest = a.rollouts.len() - sets.len()
-    v.section(key: "tree", class: "tree", label: "Resources") { v =>
-        v.ul(role: "list") { v =>
-            v.li { v =>
-                draw_node(a, item, a.name, DEPLOY, "deploy", a.health.icon(), a.health.label(), mut v)
-                if a.rollouts.is_empty() { return }
-                v.ul(role: "list") { v =>
-                    v.each(sets, { r => r.set.clone() }) { r, v =>
-                        v.li { v =>
-                            draw_node(a, item, r.set, SET, "rs", r.health().icon(), "Revision ${r.revision}, ${age(r.at, now)}", mut v)
-                            if r.pods.is_empty() { return }
-                            v.ul(role: "list") { v =>
-                                v.each(r.pods, { p => p.name.clone() }) { p, v =>
-                                    let text = if p.ready { "${p.status}, ${age(p.at, now)}" } else { p.says() }
-                                    v.li { v => draw_node(a, item, p.name, POD, "pod", p.health().icon(), text, mut v) }
-                                }
-                            }
-                        }
-                    }
-                    if rest > 0 || older {
-                        v.li(key: "older") { v =>
-                            v.button("show", if older { "Hide older revisions" } else { "Show ${count(rest, "older revision")}" }, .Older, class: "node")
+// What feeds what: the images, the Deployment, and the revisions with their pods
+
+priv fn draw_flow(s: State, a: App, item: str, mut v: web.View<Msg>) {
+    v.div(class: "flow") { v =>
+        if !a.images.is_empty() {
+            v.ul(class: "from", role: "list", label: "Images") { v =>
+                v.each(a.images, { i => i.image.clone() }) { i, v =>
+                    v.li { v =>
+                        v.div(class: "box source") { v =>
+                            if check_trouble(a) is .Some(_) { v.class("warn") }
+                            draw_icon(IMAGE, mut v)
+                            v.p(title: i.image) { v => v.text(short_image(i.image)) }
+                            if !i.digest.is_empty() { v.p(class: "soft") { v => v.code { v => v.text(short(i.digest)) }; draw_copy(s, "${i.image}@${i.digest}", "image with digest", mut v) } }
                         }
                     }
                 }
             }
         }
+        draw_hub(a, s.board.now, mut v)
+        // Only the revisions with pods, and the newest. The history has the others.
+        let sets: Vec<Rollout> = []
+        for i in 0..a.rollouts.len() { if i == 0 || !a.rollouts[i].pods.is_empty() { sets.push(a.rollouts[i].clone()) } }
+        if sets.is_empty() { return }
+        v.ul(class: "to", role: "list", label: "Revisions") { v =>
+            v.each(sets, { r => r.set.clone() }) { r, v => v.li { v => draw_set(a, r, r.set == sets[0].set, item, s.board.now, mut v) } }
+        }
     }
 }
 
-priv fn draw_node(a: App, item: str, name: str, kind: Icon, what: str, state: Icon, text: str, mut v: web.View<Msg>) {
-    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: name.clone() }, class: "node", title: name) { v =>
-        if name == item { v.aria(.Current("true")) }
-        v.span(class: "kind") { v => draw_icon(kind, mut v); v.text(what) }
-        // All names in a tree start with that of the Deployment, and the ends tell them apart.
-        v.span(class: "name") { v => v.text(name.replace("${a.name}-", "")) }
-        v.span(class: "state") { v => draw_state(state, text, mut v) }
+priv fn draw_hub(a: App, now: i64, mut v: web.View<Msg>) {
+    let status = status_of(a)
+    v.div(class: "box hub") { v =>
+        v.class(status.class())
+        v.div(class: "cap") { v => draw_icon(APP, mut v); v.strong(class: "text", title: a.name) { v => v.text(a.name) } }
+        v.dl(class: "stats") { v =>
+            let restarts: u64 = 0
+            for r in a.rollouts { for p in r.pods { restarts += p.restarts } }
+            fact("pods ready", mut v) { v => v.text("${a.ready} of ${a.wanted}") }
+            fact(if restarts == 1 { "restart" } else { "restarts" }, mut v) { v => v.text("$restarts") }
+        }
+        if status == .Rolling && !a.rollouts.is_empty() {
+            let new = ready_in(a.rollouts[0])
+            v.div(key: "replaced", class: "replaced") { v =>
+                v.p { v => v.text("$new of ${a.wanted} replaced") }
+                v.el("progress", label: "Pods replaced") { v => v.attr("max", "${a.wanted}"); v.attr("value", "$new") }
+            }
+        }
+        v.dl(class: "lines") { v =>
+            fact("Last rollout", mut v) { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
+            fact("Last check", mut v) { v => if a.checked == 0 { v.text("Starts soon") } else { draw_time(a.checked, now, mut v) } }
+            fact("Newer image", mut v) { v => v.text(if !a.problem.is_empty() { "Not known" } else if a.checked == 0 { "Not checked yet" } else { "None" }) }
+        }
+    }
+}
+
+priv fn draw_set(a: App, r: Rollout, newest: bool, item: str, now: i64, mut v: web.View<Msg>) {
+    v.div(class: "box set") { v =>
+        v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: r.set.clone() }, class: "cap") { v =>
+            if r.set == item { v.aria(.Current("true")) }
+            v.strong(class: "text") { v => v.text("Revision ${r.revision}") }
+            v.span(class: "pill") { v => if newest { v.class("live") }; v.text(if newest { "Current" } else { "Being replaced" }) }
+        }
+        if r.pods.is_empty() { v.p(class: "soft none") { v => v.text(if a.wanted == 0 { "Scaled to zero, so no pods" } else { "No pods yet" }) }; return }
+        v.ul(role: "list", label: "Pods") { v =>
+            v.each(r.pods, { p => p.name.clone() }) { p, v =>
+                v.li { v =>
+                    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: p.name.clone() }, class: "pod", title: p.name) { v =>
+                        if p.name == item { v.aria(.Current("true")) }
+                        draw_icon(p.status_of().icon(), mut v)
+                        v.code { v => v.text(p.name.replace("${r.set}-", "")) }
+                        v.span(class: "text") { v => v.text(p.says()) }
+                        v.span(class: "soft") { v => v.text(age(p.at, now)) }
+                    }
+                }
+            }
+        }
     }
 }
 
 priv fn draw_history(a: App, now: i64, mut v: web.View<Msg>) {
-    v.section(key: "history", class: "history") { v =>
+    if a.rollouts.is_empty() { return }
+    v.section(key: "history", class: "card") { v =>
         v.h2 { v => v.text("History") }
-        if a.rollouts.is_empty() { v.p(class: "lead") { v => v.text("No rollouts yet.") }; return }
         v.ol(role: "list") { v =>
             v.each(a.rollouts, { r => r.set.clone() }) { r, v =>
-                v.li { v =>
-                    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: r.set.clone() }) { v => v.text("Revision ${r.revision}") }
-                    v.span { v => v.text(r.cause()) }
-                    v.span(class: "digest") { v => for i in r.images { v.code(title: i.image) { v => v.text(digest_text(i.digest)) } } }
+                v.li(class: "event") { v =>
+                    if r.set == a.rollouts[0].set { v.class("now") }
+                    v.p { v =>
+                        v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: r.set.clone() }) { v => v.text("Revision ${r.revision}") }
+                        v.text(" ${r.cause()}")
+                        if r.set == a.rollouts[0].set { v.span(class: "pill live") { v => v.text("Current") } }
+                    }
+                    v.span(class: "digests") { v => for d in digests(r.images) { v.code { v => v.text(d) } } }
                     draw_time(r.at, now, mut v)
                 }
             }
@@ -157,81 +168,78 @@ priv fn draw_history(a: App, now: i64, mut v: web.View<Msg>) {
 
 // The details
 
-priv fn draw_details(a: App, item: str, now: i64, mut v: web.View<Msg>) {
+priv fn draw_details(s: State, a: App, item: str, mut v: web.View<Msg>) {
+    let now = s.board.now
     v.aside(class: "panel", label: "Details") { v =>
         v.div { v =>
-            if item == a.name {
-                draw_head(a, DEPLOY, "Deployment", item, mut v)
-                v.dl { v =>
-                    fact("Health", mut v) { v => v.text(a.health.label()) }
-                    fact("Pods", mut v) { v => v.text("${a.ready} of ${a.wanted} ready") }
-                    fact("Namespace", mut v) { v => v.text(a.space) }
-                }
-                draw_images("Images that molt follows", a.images, mut v)
-                return
-            }
             for r in a.rollouts {
                 if r.set == item {
-                    draw_head(a, SET, "ReplicaSet", item, mut v)
+                    draw_head(a, "Revision ${r.revision}", item, r.status_of(), if r.pods.is_empty() { "Replaced" } else { "${ready_in(r)} of ${count(r.pods.len(), "pod")} ready" }, mut v)
                     v.dl { v =>
-                        fact("Revision", mut v) { v => v.text("${r.revision}") }
                         fact("Cause", mut v) { v => v.text(r.cause()) }
                         fact("Rolled out", mut v) { v => draw_time(r.at, now, mut v) }
-                        fact("Pods", mut v) { v => v.text(if r.pods.is_empty() { "None" } else { "${ready_in(r)} of ${r.pods.len()} ready" }) }
-                        fact("Owner", mut v) { v => draw_item(a, a.name, mut v) }
+                        fact("ReplicaSet", mut v) { v => v.text(r.set) }
                     }
-                    draw_images("Images", r.images, mut v)
+                    draw_change(a, r, mut v)
+                    v.h3 { v => v.text("Images") }
+                    for i in r.images { draw_image(s, "", i, "", mut v) }
                     return
                 }
-                for p in r.pods { if p.name == item { draw_pod(a, r, p, now, mut v); return } }
+                for p in r.pods { if p.name == item { draw_pod(s, a, r, p, mut v); return } }
             }
-            draw_head(a, POD, "Gone", item, mut v)
-            v.p(class: "lead") { v => v.text("This no longer exists. Each rollout replaces the pods, and Kubernetes drops the oldest revisions.") }
+            draw_head(a, "Gone", item, .Off, "No longer exists", mut v)
+            v.p(class: "soft") { v => v.text("Each rollout replaces the pods, and Kubernetes drops the oldest revisions.") }
         }
     }
 }
 
-priv fn draw_pod(a: App, r: Rollout, p: Pod, now: i64, mut v: web.View<Msg>) {
-    draw_head(a, POD, "Pod", p.name, mut v)
+priv fn draw_pod(s: State, a: App, r: Rollout, p: Pod, mut v: web.View<Msg>) {
+    draw_head(a, "Pod", p.name, p.status_of(), p.says(), mut v)
+    if !p.unplaced.is_empty() { v.p(key: "unplaced") { v => v.text(p.unplaced) } }
     v.dl { v =>
-        fact("Status", mut v) { v => v.text(p.says()) }
-        if !p.unplaced.is_empty() { fact("Reason", mut v) { v => v.text(p.unplaced) } }
-        fact("Created", mut v) { v => draw_time(p.at, now, mut v) }
+        fact("Revision", mut v) { v => v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: r.set.clone() }) { v => v.text("${r.revision}") } }
+        fact("Created", mut v) { v => draw_time(p.at, s.board.now, mut v) }
         fact("Node", mut v) { v => v.text(if p.node.is_empty() { "None yet" } else { p.node.clone() }) }
         fact("Restarts", mut v) { v => v.text("${p.restarts}") }
-        fact("Owner", mut v) { v => draw_item(a, r.set, mut v) }
     }
-    v.h3 { v => v.text("Containers") }
+    v.h3 { v => v.text(if p.containers.len() == 1 { "Container" } else { "Containers" }) }
     v.each(p.containers, { c => "container-${c.name}" }) { c, v =>
-        v.div(class: "card") { v =>
-            v.h4 { v => v.text(c.name) }
-            v.p { v => v.text("${c.status}${if c.restarts == 0 { "" } else { ", ${count(c.restarts, "restart")}" }}") }
-            v.p { v => v.code { v => v.text(c.image) } }
-            v.p(class: "small") { v => v.text("Running digest") }
-            v.p(class: "digest") { v => if c.digest.is_empty() { v.text("Known once it has started") } else { v.code { v => v.text(c.digest) } } }
-        }
+        draw_image(s, c.name, Tagged { image: c.image.clone(), digest: c.digest.clone() }, if c.restarts == 0 { c.status.clone() } else { "${c.status}, ${count(c.restarts, "restart")}" }, mut v)
     }
+    v.h3 { v => v.text("Logs") }
+    draw_command(s, "kubectl -n ${a.space} logs ${p.name}${if p.containers.len() > 1 { " --all-containers" } else { "" }}", mut v)
 }
 
-priv fn draw_head(a: App, kind: Icon, what: str, name: str, mut v: web.View<Msg>) {
+priv fn draw_head(a: App, what: str, name: str, status: Status, text: str, mut v: web.View<Msg>) {
     v.div(class: "head") { v =>
-        draw_icon(kind, mut v)
-        v.div { v => v.p { v => v.text(what) }; v.el("h2", key: "details", tab: .Skip) { v => v.text(name) } }
+        v.p(class: "soft") { v => v.text(what) }
         v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }, class: "close", label: "Close details") { v => draw_icon(CLOSE, mut v) }
+        v.el("h2", key: "details", tab: .Skip) { v => v.text(name) }
+        v.p(class: "status") { v => v.class(status.class()); draw_icon(status.icon(), mut v); v.text(text) }
     }
 }
 
-priv fn draw_item(a: App, item: str, mut v: web.View<Msg>) {
-    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: item.clone() }) { v => v.text(item) }
+/// What a rollout replaced, where molt knows both sides.
+priv fn draw_change(a: App, r: Rollout, mut v: web.View<Msg>) {
+    for n in 0..a.rollouts.len() {
+        if a.rollouts[n].set != r.set || n + 1 == a.rollouts.len() { continue }
+        for new in r.images {
+            for old in a.rollouts[n + 1].images {
+                if old.image != new.image || old.digest == new.digest || old.digest.is_empty() || new.digest.is_empty() { continue }
+                v.div(class: "change") { v =>
+                    v.p(class: "soft") { v => v.text("Before and after, ${short_image(new.image)}") }
+                    v.p { v => v.code(class: "soft") { v => v.text(short(old.digest)) }; draw_icon(ARROW, mut v); v.code { v => v.text(short(new.digest)) } }
+                }
+            }
+        }
+    }
 }
 
-priv fn draw_images(title: str, images: Vec<Tagged>, mut v: web.View<Msg>) {
-    v.h3 { v => v.text(title) }
-    for i in images {
-        v.div(class: "card") { v =>
-            v.p { v => v.code { v => v.text(i.image) } }
-            v.p(class: "small") { v => v.text("Digest") }
-            v.p(class: "digest") { v => if i.digest.is_empty() { v.text("Not recorded") } else { v.code { v => v.text(i.digest) } } }
-        }
+priv fn draw_image(s: State, name: str, i: Tagged, status: str, mut v: web.View<Msg>) {
+    v.div(class: "image") { v =>
+        if !name.is_empty() { v.p { v => v.strong { v => v.text(name) }; v.span(class: "soft") { v => v.text(" $status") } } }
+        v.p { v => v.code { v => v.text(i.image) } }
+        v.p(class: "soft") { v => if i.digest.is_empty() { v.text("Digest not known") } else { v.code { v => v.text(i.digest) } } }
+        if !i.digest.is_empty() { draw_copy(s, "${i.image}@${i.digest}", "image with digest", mut v) }
     }
 }

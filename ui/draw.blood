@@ -3,148 +3,162 @@ namespace molt.ui
 priv fn heading_id() -> web.Id { web.Id.root().child("heading") }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    v.div(class: "side") { v =>
-        v.link("/", class: "brand", label: "molt, all Deployments") { v => v.text("molt") }
-        if s.route is .All { draw_filters(s, mut v) } else { draw_others(s, mut v) }
-    }
+    draw_side(s, mut v)
     v.main { v =>
         match s.route {
             .All => draw_all(s, mut v)
             .One { space, name } => draw_one(s, space, name, "", mut v)
             .Item { space, name, item } => draw_one(s, space, name, item, mut v)
         }
+        // For screen readers, which don't say when a button changes its text.
+        v.p(class: "hidden", role: "status") { v => v.text(outcome(s)) }
     }
 }
 
 // The same on all pages
 
-priv fn draw_link(link: Link, mut v: web.View<Msg>) {
-    let (class, text) = match link { .Live => ("live", "Live"), .Connecting => ("wait", "Connecting"), .Lost => ("lost", "Disconnected") }
+priv fn draw_side(s: State, mut v: web.View<Msg>) {
+    v.div(class: "side") { v =>
+        // On a phone the search only makes sense above the list.
+        if s.route is .All { v.class("home") }
+        v.link("/", class: "brand", label: "molt, overview") { v => draw_icon(MARK, mut v); v.text("molt") }
+        v.el("search", class: "search") { v =>
+            draw_icon(SEARCH, mut v)
+            v.field("query", "Search Deployments", s.query, kind: .Search, placeholder: "Search", autocomplete: "off", attrs: [("spellcheck", "false"), ("autocapitalize", "none"), ("aria-keyshortcuts", "/")]) { move text => .Searched(move text) }
+            v.el("kbd", decorative: true) { v => v.text("/") }
+        }
+        v.nav(class: "nav", label: "Deployments") { v =>
+            v.link("/") { v => if s.route is .All { v.aria(.Current("page")) }; draw_icon(HOME, mut v); v.span(class: "text") { v => v.text("Overview") } }
+            v.each(s.board.spaces, { x => x.clone() }) { space, v =>
+                let here = [a.clone() for a in s.board.apps if a.space == space && matches(a, s.query)]
+                if here.is_empty() { return }
+                v.h2 { v => v.text(space) }
+                v.ul(role: "list") { v => v.each(here, { a => a.name.clone() }) { a, v => draw_place(s, a, mut v) } }
+            }
+        }
+        draw_link(s, mut v)
+    }
+}
+
+priv fn draw_place(s: State, a: App, mut v: web.View<Msg>) {
+    let to = Route.One { space: a.space.clone(), name: a.name.clone() }
+    v.li { v =>
+        v.link_to(to, title: a.name) { v =>
+            if owner(s.route) == .Some(to.clone()) { v.aria(.Current("page")) }
+            draw_icon(status_of(a).icon(), mut v)
+            v.span(class: "text") { v => v.text(a.name) }
+            v.span(class: "hidden") { v => v.text(", ${status_of(a).label()}") }
+        }
+    }
+}
+
+priv fn draw_link(s: State, mut v: web.View<Msg>) {
+    let (class, text) = match s.link { .Live => ("live", "Live"), .Connecting => ("wait", "Connecting"), .Lost => ("lost", "Disconnected") }
     v.p(class: "link", role: "status") { v => v.class(class); v.text(text) }
 }
 
 priv fn draw_lost(link: Link, mut v: web.View<Msg>) {
     if link != .Lost { return }
-    v.div(key: "lost", class: "notice", role: "alert") { v =>
-        v.strong { v => v.text("No connection to molt.") }
-        v.text(" This is what it last said. The page keeps trying; check that your port-forward still runs.")
+    v.div(key: "lost", class: "notice bad", role: "alert") { v =>
+        v.h2 { v => v.text("No connection to molt") }
+        v.p { v => v.text("This is what it last said. The page keeps trying; check that your port-forward still runs.") }
     }
 }
 
 priv fn draw_loading(mut v: web.View<Msg>) {
-    v.p(class: "lead") { v => v.text("Reading the cluster. This takes a moment after molt starts.") }
-    v.div(class: "apps", decorative: true) { v => for _ in 0..3 { v.div(class: "ghost") { _ => () } } }
+    v.p(class: "soft") { v => v.text("Reading the cluster. This takes a moment after molt starts.") }
+    v.div(class: "card ghost", decorative: true) { _ => () }
 }
 
-// All Deployments
-
-priv fn draw_filters(s: State, mut v: web.View<Msg>) {
-    v.button_with("filters", .Filtering, class: "more") { v => v.aria(.Expanded(s.filtering)); v.text("Filters") }
-    v.el("search", key: "picks", class: if s.filtering { "picks open" } else { "picks" }, label: "Filters") { v =>
-        draw_group("Health", mut v) { v => for h in HEALTHS { draw_pick(s, .Health(h), mut v) } }
-        draw_group("Image", mut v) { v =>
-            for t in TAGS {
-                // Only for a moment after molt starts.
-                if t == .Unchecked && ![tag_of(a) for a in s.board.apps].contains(t) && !s.picks.contains(.Image(t)) { continue }
-                draw_pick(s, .Image(t), mut v)
-            }
-        }
-        draw_group("Namespace", mut v) { v => for space in s.board.spaces { draw_pick(s, .Space(space.clone()), mut v) } }
-    }
-}
-
-priv fn draw_group(name: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
-    v.el("fieldset") { v => v.el("legend") { v => v.text(name) }; body(mut v) }
-}
-
-priv fn draw_pick(s: State, p: Pick, mut v: web.View<Msg>) {
-    let (key, text) = match p { .Health(h) => ("health-${h.class()}", h.label()), .Image(t) => ("image-${t.class()}", t.label()), .Space(space) => ("in-$space", space.clone()) }
-    v.label { v =>
-        v.checkbox(key, "", s.picks.contains(p)) { on => .Picked(p.clone(), on) }
-        match p { .Health(h) => draw_icon(h.icon(), mut v), .Image(t) => draw_icon(t.icon(), mut v), .Space(_) => () }
-        v.span(class: "text") { v => v.text(text) }
-        v.span(class: "count") { v => v.text("${[1u64 for a in s.board.apps if fits(a, p)].len()}") }
-    }
-}
+// The overview
 
 priv fn draw_all(s: State, mut v: web.View<Msg>) {
     let b = s.board
-    v.header(class: "top") { v =>
-        v.el("h1", key: "heading", tab: .Skip) { v => v.text("Deployments") }
-        v.field("query", "Search by name or image", s.query, kind: .Search, placeholder: "Search by name or image", autocomplete: "off", attrs: [("spellcheck", "false"), ("autocapitalize", "none")]) { move text => .Searched(move text) }
-        v.div(class: "switch", role: "group", label: "Layout") { v =>
-            v.button_with("tiles", .Lines(false)) { v => v.aria(.Pressed(!s.lines)); v.text("Tiles") }
-            v.button_with("lines", .Lines(true)) { v => v.aria(.Pressed(s.lines)); v.text("List") }
-        }
-        draw_link(s.link, mut v)
-    }
     v.div(class: "body") { v =>
         draw_lost(s.link, mut v)
+        v.header(class: "title") { v =>
+            v.el("h1", key: "heading", tab: .Skip) { v => v.text(if b.loaded && b.blocked.is_empty() { summary(b) } else { "Deployments" }) }
+            if b.loaded && !b.apps.is_empty() {
+                let last: i64 = 0
+                for a in b.apps { last = std.num.max(last, a.checked) }
+                v.p(class: "soft") { v =>
+                    v.text("molt looks for new images every ${span(b.interval.to_i64())}")
+                    if last != 0 { v.text(", last "); draw_time(last, b.now, mut v) }
+                }
+            }
+        }
         if !b.loaded { draw_loading(mut v); return }
         v.each(b.blocked, { x => "blocked-${x.space}" }) { stuck, v =>
-            v.div(class: "notice") { v =>
-                v.strong { v => v.text("Can't read namespace ${stuck.space}.") }
-                v.text(" ${stuck.why}")
-            }
+            v.div(class: "notice bad") { v => v.h2 { v => v.text("Can't read namespace ${stuck.space}") }; v.p { v => v.text(stuck.why) } }
         }
         if b.apps.is_empty() {
             if b.blocked.is_empty() { draw_empty(b, mut v) }
             return
         }
-        let apps = [a.clone() for a in b.apps if shown(a, s.picks, s.query)]
-        v.p(class: "lead", role: "status") { v =>
-            v.text(if apps.len() == b.apps.len() { "${summary(b)}. Checks every ${span(b.interval.to_i64())}." } else { "Showing ${apps.len()} of ${count(b.apps.len(), "Deployment")}." })
-        }
+        let apps = [a.clone() for a in b.apps if matches(a, s.query)]
         if apps.is_empty() {
-            v.div(key: "none", class: "empty") { v =>
-                v.p { v => v.text("No Deployment matches the search and filters.") }
-                v.button("clear", "Clear search and filters", .Cleared, class: "plain")
+            v.div(key: "none", class: "card empty") { v =>
+                v.h2 { v => v.text("No Deployment matches “${s.query}”") }
+                v.button("clear", "Clear search", .Cleared, class: "button")
             }
             return
         }
-        draw_bar(apps, mut v)
-        v.ul(key: "apps", class: if s.lines { "apps lines" } else { "apps" }, role: "list") { v =>
-            v.each(apps, { a => "${a.space}/${a.name}" }) { a, v => draw_tile(a, b.now, mut v) }
+        let bad = [a.clone() for a in apps if status_of(a) == .Broken]
+        for a in apps { if status_of(a) == .Blind { bad.push(a.clone()) } }
+        if !bad.is_empty() {
+            v.ul(key: "bad", class: "card alerts", role: "list", label: "Needs attention") { v =>
+                v.each(bad, { a => "${a.space}/${a.name}" }) { a, v => v.li { v => draw_alert(a, mut v) } }
+            }
+        }
+        v.div(class: "row names", decorative: true) { v => for name in ["Deployment", "Last rollout", "Pods ready"] { v.span { v => v.text(name) } } }
+        v.each(b.spaces, { x => "space-$x" }) { space, v =>
+            let here = [a.clone() for a in apps if a.space == space]
+            if here.is_empty() { return }
+            v.section(class: "card") { v =>
+                v.h2 { v => v.text(space); v.span(class: "pill") { v => v.text(count(here.len(), "app")) } }
+                v.ul(role: "list") { v => v.each(here, { a => a.name.clone() }) { a, v => draw_row(a, b.now, mut v) } }
+            }
         }
     }
 }
 
-/// One piece for each Deployment, with those of the same health side by side.
-priv fn draw_bar(apps: Vec<App>, mut v: web.View<Msg>) {
-    v.div(key: "bar", class: "bar", decorative: true) { v =>
-        for h in HEALTHS { for a in apps { if a.health == h { v.span(class: h.class()) { _ => () } } } }
+priv fn draw_alert(a: App, mut v: web.View<Msg>) {
+    v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }) { v =>
+        draw_icon(status_of(a).icon(), mut v)
+        v.span(class: "text") { v =>
+            v.strong { v => v.text(a.name) }
+            if why(a) is .Some(text) { v.span(class: "why") { v => v.class(status_of(a).class()); v.text(text) } }
+        }
+        draw_icon(ARROW, mut v)
     }
 }
 
-priv fn draw_tile(a: App, now: i64, mut v: web.View<Msg>) {
-    v.li { v =>
-        v.el("article", class: "tile") { v =>
-            v.class(a.health.class())
-            v.h2 { v => v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }) { v => v.text(a.name) } }
-            v.p(class: "sub") { v => v.text("${a.space}, ${pods_ready(a)}") }
-            v.p(class: "state health") { v => v.class(a.health.class()); draw_state(a.health.icon(), a.health.label(), mut v) }
-            v.p(class: "state tag") { v =>
-                let t = tag_of(a)
-                v.class(t.class())
-                draw_state(t.icon(), if t == .Failed { "${t.label()}: ${brief(a.problem)}" } else { t.label() }, mut v)
-            }
-            v.div(class: "ref") { v =>
-                if a.images.is_empty() { v.p { v => v.text("No image to follow") }; return }
-                v.p { v => v.code(title: a.images[0].image) { v => v.text(a.images[0].image) } }
-                let more = a.images.len() - 1
-                v.p(class: "digest") { v => v.code { v => v.text("${digest_text(a.images[0].digest)}${if more == 0 { "" } else { " and ${count(more, "more image")}" }}") } }
-            }
-            v.dl { v =>
-                fact("Last rollout", mut v) { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
-                fact("Last check", mut v) { v => if a.checked == 0 { v.text("Not yet") } else { draw_time(a.checked, now, mut v) } }
+priv fn draw_row(a: App, now: i64, mut v: web.View<Msg>) {
+    let status = status_of(a)
+    v.li(class: "row") { v =>
+        v.div(class: "who") { v =>
+            v.h3 { v => v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }) { v => v.text(a.name) }; if status != .Fine { draw_pill(status, mut v) } }
+            if !a.images.is_empty() {
+                v.p(class: "soft", title: a.images[0].image) { v =>
+                    v.text(short_image(a.images[0].image))
+                    if a.images.len() > 1 { v.text(" + ${a.images.len() - 1} more") }
+                }
             }
         }
+        v.div(class: "last") { v =>
+            if a.rollouts.is_empty() { v.p(class: "soft") { v => v.text("None yet") }; return }
+            let r = a.rollouts[0]
+            let all = digests(r.images)
+            v.p { v => if all.is_empty() { v.text(r.cause()) } else { for d in all { v.code { v => v.text(d) } } } }
+            v.p(class: "soft") { v => draw_time(r.at, now, mut v) }
+        }
+        v.div(class: "count") { v => draw_pods(a, mut v) }
     }
 }
 
 priv fn draw_empty(b: Board, mut v: web.View<Msg>) {
-    v.section(class: "empty") { v =>
-        v.h2 { v => v.text(summary(b)) }
+    v.section(class: "card empty") { v =>
+        v.h2 { v => v.text("Tell molt what to follow") }
         v.p { v => v.text("No Deployment in ${std.text.join(b.spaces, ", ")} asks for updates. Add this annotation to one, and it shows up here within seconds:") }
         v.pre { v => v.code { v => v.text("metadata:\n  annotations:\n    molt/policy: force") } }
     }

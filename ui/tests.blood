@@ -14,8 +14,8 @@ test "the headline says whether someone has to look" {
     let rolling = App { space: "s", name: "rolling", health: .Rolling }
     let broken = App { space: "s", name: "broken", problem: "HTTP 401" }
     assert summary(Board { loaded: true }) == "Nothing to follow yet"
-    assert summary(Board { loaded: true, apps: [fine.clone()] }) == "1 Deployment, up to date"
-    assert summary(Board { loaded: true, apps: [fine.clone(), rolling.clone()] }) == "Rolling out 1 of 2 Deployments"
+    assert summary(Board { loaded: true, apps: [fine.clone()] }) == "Everything is up to date"
+    assert summary(Board { loaded: true, apps: [fine.clone(), rolling.clone()] }) == "1 of 2 Deployments rolling out"
     assert summary(Board { loaded: true, apps: [fine, rolling, broken] }) == "1 of 3 Deployments needs attention"
 }
 
@@ -35,9 +35,9 @@ test "the page follows the stream, and says when it lost it" {
     assert t.state().board.apps[0].name == "after"
 
     t.emit_event("live-0", .Retrying(1))
-    assert t.render_html().contains("No connection to molt.") && t.render_html().contains("after")
+    assert t.render_html().contains("No connection to molt") && t.render_html().contains("after")
     t.emit_event("live-0", .Open)
-    assert !t.render_html().contains("No connection to molt.")
+    assert !t.render_html().contains("No connection to molt")
 
     // A connection that died without a word.
     for _ in 0..8 { t.tick("tick") }
@@ -61,30 +61,68 @@ test "what the cluster says can't become markup" {
     }
 }
 
-test "filters of one kind widen, and those of different kinds narrow" {
-    let a = App { space: "shop", name: "Store", images: [Tagged { image: "ghcr.io/acme/web:main" }], health: .Failing, checked: 1 }
-    assert shown(a, [], "") && shown(a, [], " store ") && shown(a, [], "ACME/web") && shown(a, [], "shop/") && !shown(a, [], "other")
-    assert shown(a, [.Health(.Ready), .Health(.Failing)], "")
-    assert shown(a, [.Health(.Failing), .Image(.Current), .Space("shop")], "")
-    assert !shown(a, [.Health(.Failing), .Space("tools")], "")
-    assert !shown(a, [.Image(.Failed)], "")
-    assert tag_of(App {}) == .Unchecked && tag_of(App { problem: "x" }) == .Failed
-    assert brief("HEAD https://r.example/v2/a/manifests/b: HTTP 401") == "HTTP 401" && brief("plain") == "plain"
+test "broken pods weigh more than a registry that can't be read" {
+    assert status_of(App { problem: "x" }) == .Blind && status_of(App { health: .Failing, problem: "x" }) == .Broken
+    assert why(App { health: .Failing, problem: "x" }) == .Some("Only 0 of 0 pods ready.") && why(App {}) is .None
 }
 
-test "the list can be searched, filtered and cleared" {
+test "trouble shows above the list too" {
+    let b = board("one")
+    b.apps.push(App { space: "s", name: "two", health: .Failing, checked: 50 })
+    let html = web.TestApp.new(app(), Props { board: b })?.render_html()
+    let list = html.split("<main")[1].clone()
+    seen(list, "/apps/s/one\"", 1)
+    seen(list, "/apps/s/two\"", 2)
+}
+
+test "a revision shows what it replaced, where both are known" {
+    let p = rolling()
+    p.route = .Item { space: "s", name: "web", item: "web-3" }
+    p.board.apps[0].rollouts[0].images = [Tagged { image: "web:main", digest: "sha256:new" }]
+    assert !web.TestApp.new(app(), p.clone())?.render_html().contains("Before and after")
+    p.board.apps[0].rollouts[1].images = [Tagged { image: "web:main", digest: "sha256:old" }]
+    assert web.TestApp.new(app(), p)?.render_html().contains("Before and after")
+}
+
+test "the search looks at names, namespaces and images" {
+    let a = App { space: "shop", name: "Store", images: [Tagged { image: "ghcr.io/acme/web:main" }] }
+    assert matches(a, "") && matches(a, " store ") && matches(a, "ACME/web") && matches(a, "shop/") && !matches(a, "other")
+    assert short_image("ghcr.io/acme/web:main") == "acme/web:main" && short_image("localhost:5000/web") == "web"
+    assert short_image("acme/web:main") == "acme/web:main" && short_image("web") == "web"
+
     let b = board("one")
     b.apps.push(App { space: "s", name: "two", health: .Failing, checked: 50 })
     let t = web.TestApp.new(app(), Props { board: b })?
-    assert t.toggle("picks/health-bad", true)
-    assert !t.render_html().contains("/apps/s/one") && t.render_html().contains("/apps/s/two") && t.render_html().contains("Showing 1 of 2 Deployments.")
-    assert t.input("query", "one")
+    assert t.input("query", "two")
+    assert !t.render_html().contains("/apps/s/one") && t.render_html().contains("/apps/s/two")
+    assert t.input("query", "three")
     assert t.render_html().contains("No Deployment matches")
     assert t.click("none/clear")
-    assert t.state().picks.is_empty() && t.state().query == ""
-    assert t.toggle("picks/health-bad", true) && t.toggle("picks/health-bad", false)
-    assert t.render_html().contains("/apps/s/one")
-    assert t.click("lines") && t.state().lines
+    assert t.state().query == "" && t.render_html().contains("/apps/s/one")
+}
+
+priv fn failing(p: Pod) -> App {
+    App { space: "s", name: "web", health: .Failing, wanted: 2, rollouts: [Rollout { set: "web-1", pods: [Pod { name: "slow", status: "Running" }, p.clone()] }] }
+}
+
+test "a failure is explained, with a command that says more" {
+    let crash = Pod { name: "web-1-a", status: "CrashLoopBackOff", restarts: 7, containers: [Container { name: "app", status: "CrashLoopBackOff" }, Container { name: "proxy", status: "Running", ready: true }] }
+    let t = pod_trouble(failing(crash)) ?? Trouble { text: "" }
+    assert t.text == "The app keeps crashing in 1 of 2 pods, after 7 restarts." && t.pod == "web-1-a"
+    assert t.command == "kubectl -n s logs web-1-a -c app --previous"
+    assert (pod_trouble(failing(Pod { name: "p", status: "ErrImagePull" })) ?? Trouble { text: "" }).command == "kubectl -n s describe pod p"
+    // Nothing is broken, but it took too long.
+    let slow = failing(Pod { status: "Running", ready: true })
+    assert (pod_trouble(slow) ?? Trouble { text: "" }).pod == "slow"
+    slow.rollouts = []
+    assert (pod_trouble(slow) ?? Trouble { text: "" }).text == "Only 0 of 2 pods ready."
+    assert pod_trouble(App {}) is .None && check_trouble(App {}) is .None
+}
+
+test "a registry's answer is put in words" {
+    assert (check_trouble(App { problem: "https://r.example/v2/a/manifests/b: HTTP 401" }) ?? "") == "The registry refused molt's login."
+    assert (check_trouble(App { problem: "https://r.example/v2/a/manifests/b: HTTP 503" }) ?? "") == "The registry has a problem of its own."
+    assert (check_trouble(App { problem: "no route to host" }) ?? "") == "molt can't check the registry."
 }
 
 /// A Deployment in the middle of a rollout, with one old revision that runs nothing.
@@ -99,25 +137,17 @@ priv fn rolling() -> Props {
     Props { board: b, route: .One { space: "s", name: "web" } }
 }
 
-test "the tree hides what runs nothing, until someone asks" {
-    let t = web.TestApp.new(app(), rolling())?
-    // Once in the tree and once in the history.
-    seen(t.render_html(), "/apps/s/web/web-2\"", 2)
-    seen(t.render_html(), "/apps/s/web/web-1\"", 1)
-    assert t.render_html().contains("Show 1 older revision")
-    assert t.click("tree/older/show")
-    seen(t.render_html(), "/apps/s/web/web-1\"", 2)
-    // Opening it from the history shows it in the tree too.
-    assert t.click("tree/older/show")
-    t.emit_route("/apps/s/web/web-1")
-    assert !t.render_html().contains("Show 1 older revision")
+test "the graph shows what runs, and the history shows the rest" {
+    let html = web.TestApp.new(app(), rolling())?.render_html()
+    seen(html, "/apps/s/web/web-2\"", 2)
+    seen(html, "/apps/s/web/web-1\"", 1)
 }
 
 priv fn seen(html: str, part: str, times: u64) {
     assert html.split(part).len() == times + 1
 }
 
-test "a box of the tree opens its details, and Escape closes them" {
+test "a part of the graph opens its details, and Escape closes them" {
     let t = web.TestApp.new(app(), rolling())?
     assert !t.render_html().contains("Close details")
     t.emit_route("/apps/s/web/web-2-a")
@@ -129,14 +159,29 @@ test "a box of the tree opens its details, and Escape closes them" {
     assert t.render_html().contains("ReplicaSet") && !t.render_html().contains("worker-9")
     // A pod that a rollout replaced while someone looked at it.
     t.emit_route("/apps/s/web/web-1-gone")
-    assert t.render_html().contains("This no longer exists.")
+    assert t.render_html().contains("No longer exists")
 }
 
 test "a revision is as healthy as its worst pod" {
     let good = Pod { status: "Running", ready: true }
     let slow = Pod { status: "Running" }
     let bad = Pod { status: "ImagePullBackOff" }
-    assert Rollout {}.health() == .Stopped && Rollout { pods: [good.clone()] }.health() == .Ready
-    assert Rollout { pods: [good.clone(), slow.clone()] }.health() == .Rolling && Rollout { pods: [slow.clone(), bad, good] }.health() == .Failing
-    assert slow.says() == "Not ready"
+    assert Rollout {}.status_of() == .Off && Rollout { pods: [good.clone()] }.status_of() == .Fine
+    assert Rollout { pods: [good.clone(), slow.clone()] }.status_of() == .Rolling && Rollout { pods: [slow.clone(), bad, good.clone()] }.status_of() == .Broken
+    assert slow.says() == "Not ready" && good.says() == "Running" && Pod { status: "ContainerCreating" }.says() == "Starting"
+}
+
+test "a copy button says what came of it" {
+    let p = rolling()
+    p.board.apps[0].images = [Tagged { image: "web:main", digest: "sha256:ab" }]
+    let t = web.TestApp.new(app(), p)?
+    assert t.render_html().contains("Copy image with digest")
+    t.send(.Copy("web:main@sha256:ab"))
+    assert !t.render_html().contains("Copied")
+    t.send(.Copied(false))
+    assert t.render_html().contains("Copy failed")
+    t.send(.Copied(true))
+    assert t.render_html().contains("Copied")
+    t.send(.Forget)
+    assert !t.render_html().contains("Copied")
 }

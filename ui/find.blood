@@ -1,53 +1,115 @@
-/// What the filters, the search and the headline make of a board.
+/// What a board means for the people who look at it: how each Deployment does, and why.
 namespace molt.ui
 
-/// How the last check of a Deployment's images went.
-@derive(Copy, Eq, Show, web.Wire)
-pub enum Tag { Current, Failed, Unchecked }
-
-/// A ticked filter.
-@derive(Eq, Show, web.Wire)
-pub enum Pick { Health(Health), Image(Tag), Space(str) }
-
-pub fn tag_of(a: App) -> Tag {
-    if !a.problem.is_empty() { .Failed } else if a.checked == 0 { .Unchecked } else { .Current }
+/// The one thing to know about a Deployment, worst first.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// Its pods have trouble.
+    Broken
+    /// Its pods are fine, but molt can't see whether there is a new image.
+    Blind
+    Rolling
+    Off
+    Fine
 }
 
-pub fn fits(a: App, p: Pick) -> bool {
-    match p { .Health(h) => a.health == h, .Image(t) => tag_of(a) == t, .Space(space) => a.space == space }
-}
-
-/// A Deployment must fit one pick of each kind that has any.
-pub fn shown(a: App, picks: Vec<Pick>, query: str) -> bool {
-    for p in picks {
-        let any = false
-        for other in picks { if alike(p, other) && fits(a, other) { any = true } }
-        if !any { return false }
+pub fn status_of(a: App) -> Status {
+    match a.health {
+        .Failing => .Broken
+        _ if !a.problem.is_empty() => .Blind
+        .Rolling => .Rolling
+        .Stopped => .Off
+        .Ready => .Fine
     }
+}
+
+pub fn Status.label(s: Status) -> str { match s { .Broken => "Unhealthy", .Blind => "Can't check", .Rolling => "Rolling out", .Off => "Scaled to zero", .Fine => "Healthy" } }
+/// Whether someone has to do something.
+pub fn Status.bad(s: Status) -> bool { s == .Broken || s == .Blind }
+
+pub fn matches(a: App, query: str) -> bool {
     let text = "${a.space}/${a.name}"
     for i in a.images { text.push(" ${i.image}") }
     std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(query.trim()))
 }
 
-priv fn alike(a: Pick, b: Pick) -> bool {
-    match (a, b) { (.Health(_), .Health(_)) | (.Image(_), .Image(_)) | (.Space(_), .Space(_)) => true, _ => false }
-}
-
-/// Whether someone has to look.
 pub fn summary(b: Board) -> str {
     if b.apps.is_empty() { return "Nothing to follow yet" }
-    let all = b.apps.len()
-    let bad = [1u64 for a in b.apps if !a.problem.is_empty() || a.health == .Failing].len()
-    let rolling = [1u64 for a in b.apps if a.health == .Rolling].len()
-    if bad > 0 { return "$bad of ${count(all, "Deployment")} ${if bad == 1 { "needs" } else { "need" }} attention" }
-    if rolling > 0 { return "Rolling out $rolling of ${count(all, "Deployment")}" }
-    if all == 1 { "1 Deployment, up to date" } else { "$all Deployments, all up to date" }
+    let bad = [1u64 for a in b.apps if status_of(a).bad()].len()
+    let rolling = [1u64 for a in b.apps if status_of(a) == .Rolling].len()
+    if bad > 0 { return "$bad of ${count(b.apps.len(), "Deployment")} ${if bad == 1 { "needs" } else { "need" }} attention" }
+    if rolling > 0 { return "$rolling of ${count(b.apps.len(), "Deployment")} rolling out" }
+    "Everything is up to date"
 }
 
-/// The end of a problem, which says what went wrong. The rest says where.
-pub fn brief(problem: str) -> str {
-    let parts = problem.split(": ")
-    let last = ""
-    for p in parts { last = p.clone() }
-    last
+/// What is wrong, and where to look next.
+@derive(Eq, Show)
+pub struct Trouble {
+    pub text: str
+    /// The pod to look at, or `""`.
+    pub pod: str = ""
+    /// A command that says more, or `""`.
+    pub command: str = ""
+}
+
+/// Why the pods of a Deployment are unhealthy.
+pub fn pod_trouble(a: App) -> Option<Trouble> {
+    if a.health != .Failing { return .None }
+    // The newest ones first. A pod that only starts slowly matters less than one that can't start.
+    let waiting: Option<Pod> = .None
+    for r in a.rollouts {
+        for p in r.pods {
+            if p.broken() { return .Some(explain(a, r, p)) }
+            if !p.ready && waiting is .None { waiting = .Some(p.clone()) }
+        }
+    }
+    if waiting is .Some(p) { return .Some(explain(a, Rollout {}, p)) }
+    .Some(Trouble { text: "Only ${a.ready} of ${count(a.wanted, "pod")} ready." })
+}
+
+priv fn explain(a: App, r: Rollout, p: Pod) -> Trouble {
+    let same = std.num.max([1u64 for other in r.pods if other.status == p.status && !other.ready].len(), 1)
+    let some = "$same of ${count(std.num.max(a.wanted, same), "pod")}"
+    let command = "kubectl -n ${a.space} describe pod ${p.name}"
+    let text = match p.status {
+        "CrashLoopBackOff" | "Error" => {
+            command = "kubectl -n ${a.space} logs ${p.name}"
+            for c in p.containers { if c.status == p.status && p.containers.len() > 1 { command.push(" -c ${c.name}") } }
+            command.push(" --previous")
+            "The app keeps crashing in $some${if p.restarts == 0 { "" } else { ", after ${count(p.restarts, "restart")}" }}."
+        }
+        "OOMKilled" => "The app ran out of memory in $some."
+        "ImagePullBackOff" | "ErrImagePull" => "Kubernetes can't pull the image for $some."
+        "CreateContainerConfigError" => "A ConfigMap or Secret that the app needs is missing for $some."
+        "Running" => "The app runs but isn't ready in $some."
+        _ if !p.unplaced.is_empty() => "No node has room for $some. ${p.unplaced}"
+        _ => "Not ready: $some, ${p.status}."
+    }
+    Trouble { text, pod: p.name.clone(), command }
+}
+
+/// Why molt can't look for a new image.
+pub fn check_trouble(a: App) -> Option<str> {
+    let p = a.problem
+    if p.is_empty() { return .None }
+    .Some(
+        if p.starts_with("secret ") { "molt can't read the pull secret." }
+        else if p.contains("HTTP 401") || p.contains("HTTP 403") { "The registry refused molt's login." }
+        else if p.contains("HTTP 404") { "The registry has no such image or tag." }
+        else if p.contains("HTTP 429") { "The registry limits how often molt can ask." }
+        else if p.contains("HTTP 5") { "The registry has a problem of its own." }
+        else { "molt can't check the registry." }
+    )
+}
+
+/// The more urgent reason, when there are two.
+pub fn why(a: App) -> Option<str> {
+    if pod_trouble(a) is .Some(t) { return .Some(t.text.clone()) }
+    check_trouble(a)
+}
+
+/// An image without its registry, which seldom tells two apart.
+pub fn short_image(image: str) -> str {
+    let parts = image.split("/")
+    if parts.len() > 1 && (parts[0].contains(".") || parts[0].contains(":") || parts[0] == "localhost") { image[parts[0].len() + 1..image.len()].clone() } else { image.clone() }
 }

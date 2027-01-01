@@ -7,7 +7,7 @@ pub enum Route {
     All
     @web.Route("/apps/{space}/{name}")
     One { space: str, name: str }
-    /// With the details of one box in its tree: the Deployment, a ReplicaSet or a pod, by name.
+    /// With the details of one part of it: a ReplicaSet or a pod, by name.
     @web.Route("/apps/{space}/{name}/{item}")
     Item { space: str, name: str, item: str }
 }
@@ -40,26 +40,23 @@ pub struct State {
     pub quiet: u64 = 0
     /// Names the connection. A new number opens a new one.
     pub attempt: u64 = 0
-    pub picks: Vec<Pick> = []
     pub query: str = ""
-    /// One line for each Deployment instead of a tile.
-    pub lines: bool = false
-    /// Whether the filters are open, where there is no room to always show them.
-    pub filtering: bool = false
-    /// Whether the tree has the revisions without pods too.
-    pub older: bool = false
+    /// What someone just asked to copy, for a moment.
+    pub copying: str = ""
+    /// Whether the browser did it, once it said so.
+    pub copied: Option<bool> = .None
 }
 
 pub enum Msg {
     Heard(web.StreamEvent)
     Tick
     Went(Route)
-    Picked(Pick, bool)
     Searched(str)
     Cleared
-    Lines(bool)
-    Filtering
-    Older
+    Find
+    Copy(str)
+    Copied(bool)
+    Forget
     Closed
 }
 
@@ -72,13 +69,16 @@ pub fn app() -> web.App<State, Msg, Props> {
 }
 
 pub fn init(move p: Props) -> State {
-    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, picks: [], query: "", lines: false, filtering: false, older: false }
+    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, query: "", copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.route<Route, Msg> { move r => .Went(move r) }
     sub.events("live-${s.attempt}", LIVE, events: [BOARD.clone(), TIME.clone()]) { move e => .Heard(move e) }
     sub.every("tick", std.time.seconds(TICK.to_i64()), .Tick)
+    sub.shortcut("/", .Find)
+    sub.clipboard("copy") { done => .Copied(done) }
+    if !s.copying.is_empty() { sub.after("copied-${s.copying}", std.time.seconds(2), .Forget) }
     if s.route is .Item { .. } { sub.shortcut("Escape", .Closed, prevent: false) }
 }
 
@@ -91,20 +91,16 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if s.quiet >= TOO_QUIET { s.link = .Lost; s.quiet = 0; s.attempt += 1 }
         }
         .Went(route) => went(mut s, move route, mut c)
-        .Picked(pick, on) => {
-            s.picks = [p.clone() for p in s.picks if p != pick]
-            if on { s.picks.push(move pick) }
-        }
         .Searched(text) => s.query = move text
         .Cleared => {
-            s.picks = []
             s.query = ""
             // The button that did this is gone now.
             c.focus(heading_id())
         }
-        .Lines(on) => s.lines = on
-        .Filtering => s.filtering = !s.filtering
-        .Older => s.older = !s.older
+        .Find => c.focus_target(.Select("input[type=search]"))
+        .Copy(text) => { c.clipboard_write(text, reply_key: "copy"); s.copying = move text; s.copied = .None }
+        .Copied(done) => s.copied = .Some(done)
+        .Forget => { s.copying = ""; s.copied = .None }
         .Closed => if owner(s.route) is .Some(one) { c.navigate(web.Route.href(one)) }
     }
 }
@@ -122,7 +118,6 @@ priv fn went(mut s: State, move route: Route, mut c: web.Cmds<Msg>) {
             return
         }
     }
-    s.older = false
     // As if the browser had opened a new page.
     c.scroll_to(0.0, 0.0)
     c.focus(heading_id())
