@@ -10,16 +10,6 @@ test "times and digests are short" {
     assert short("") == "" && short("sha256:ab") == "ab" && short("ééééééééé") == "éééééé"
 }
 
-test "the headline says whether someone has to look" {
-    let fine = App { space: "s", name: "fine" }
-    let rolling = App { space: "s", name: "rolling", health: .Rolling }
-    let broken = App { space: "s", name: "broken", problem: "HTTP 401" }
-    assert summary(Board { loaded: true }) == "Nothing to follow yet"
-    assert summary(Board { loaded: true, apps: [fine.clone()] }) == "Everything is up to date"
-    assert summary(Board { loaded: true, apps: [fine.clone(), rolling.clone()] }) == "1 of 2 Deployments rolling out"
-    assert summary(Board { loaded: true, apps: [fine, rolling, broken] }) == "1 of 3 Deployments needs attention"
-}
-
 priv fn board(name: str) -> Board { Board { now: 100, loaded: true, interval: 60, spaces: ["s"], apps: [App { space: "s", name: name.clone(), checked: 50 }] } }
 
 test "the page follows the stream, and says when it lost it" {
@@ -230,7 +220,7 @@ test "a namespace without access says what helps, next to what still works" {
     b.blocked = [Blocked { space: "locked", why: "GET /apis: HTTP 403" }]
     let html = web.TestApp.new(app(), Props { board: b })?.render_html()
     assert html.contains("read namespace locked") && html.contains("listed under “namespaces”")
-    assert html.contains("All that molt can read is up to date") && html.contains("/apps/s/web")
+    assert html.contains("/apps/s/web")
     // Nothing is known about it, so there is no count to filter by.
     assert html.contains("in-s\"") && !html.contains("in-locked")
 }

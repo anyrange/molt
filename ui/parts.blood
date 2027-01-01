@@ -29,7 +29,8 @@ pub fn Tag.class(t: Tag) -> str { match t { .Current => "good", .Failed => "warn
 pub fn Tag.label(t: Tag) -> str { match t { .Current => "Up to date", .Failed => "Can't check", .Unchecked => "Not checked yet" } }
 pub fn Tag.icon(t: Tag) -> Icon {
     match t {
-        .Current => Health.Ready.icon()
+        // The same sign as healthy, without its green: that one stands for health alone.
+        .Current => Icon { class: "idle", path: Health.Ready.icon().path }
         .Failed => Icon { class: "warn", path: "M0 0h16v16H0ZM7 3h2v6.2H7ZM7 10.9h2v2.1H7Z" }
         .Unchecked => Icon { class: "idle", path: "M0 0h16v16H0ZM2 2v12h12V2Z" }
     }

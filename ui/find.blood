@@ -46,15 +46,6 @@ pub fn listed(s: State) -> Vec<App> {
     out
 }
 
-pub fn summary(b: Board) -> str {
-    if b.apps.is_empty() { return "Nothing to follow yet" }
-    let bad = [1u64 for a in b.apps if a.bad()].len()
-    let rolling = [1u64 for a in b.apps if a.health == .Rolling].len()
-    if bad > 0 { return "$bad of ${count(b.apps.len(), "Deployment")} ${if bad == 1 { "needs" } else { "need" }} attention" }
-    if rolling > 0 { return "$rolling of ${count(b.apps.len(), "Deployment")} rolling out" }
-    if b.blocked.is_empty() { "Everything is up to date" } else { "All that molt can read is up to date" }
-}
-
 /// What is wrong, and where to look next.
 @derive(Eq, Show)
 pub struct Trouble {

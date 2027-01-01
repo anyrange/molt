@@ -13,8 +13,8 @@
   --ink: light-dark(#0a0a0a, #fafafa);
   --body: light-dark(#3b3b3b, #cecece);
   --soft: light-dark(#6b6b6b, #a3a3a3);
-  /* Healthy is the normal case: only what is wrong or moving gets a colour. */
-  --good: var(--soft);
+  /* Only for the signs. The words beside a healthy one stay neutral. */
+  --good: #1a9a4b;
   --rolling: #3a81f6;
   --rolling-text: light-dark(#1447e6, #86b4ff);
   --bad: light-dark(#e40014, #ff5a55);
@@ -50,7 +50,8 @@ summary { cursor: pointer; }
 /* A state is a square with its sign cut out. */
 .icon { flex: none; display: block; width: 12px; height: 12px; fill: currentColor; fill-rule: evenodd; }
 .icon.line { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.3; }
-.icon.good, .icon.idle { color: var(--good); }
+.icon.good { color: var(--good); }
+.icon.idle { color: var(--soft); }
 .icon.warn { color: var(--warn); }
 .icon.bad { color: var(--bad); }
 .icon.rolling { color: var(--rolling); animation: wait 0.9s ease-in-out infinite alternate; }
@@ -63,7 +64,7 @@ summary { cursor: pointer; }
 .status.idle { color: var(--soft); }
 /* A block for each pod: full when ready, hollow while it starts, short when it fails. */
 .pods { display: inline-flex; align-items: end; gap: 1px; height: 14px; margin-right: 10px; vertical-align: -2px; }
-.pods span { width: 10px; height: 100%; background: var(--good); }
+.pods span { width: 10px; height: 100%; background: var(--soft); }
 .pods .rolling { background: none; border: 2px solid var(--rolling); }
 .pods .bad { height: 6px; background: var(--bad); }
 
@@ -78,7 +79,7 @@ summary { cursor: pointer; }
 .nav:not(.places) a { min-height: 40px; }
 .nav a:hover, .brand:hover, .picks label:hover { background: var(--fill); }
 .nav [aria-current], .nav [aria-current]:hover { background: var(--ink); color: var(--ground); }
-.nav [aria-current] .icon.good, .nav [aria-current] .icon.idle { color: inherit; }
+.nav [aria-current] .icon.idle { color: inherit; }
 .nav .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav h2, legend { padding: 0; font-size: 13px; line-height: 16px; font-weight: 400; letter-spacing: 0; color: var(--soft); }
 .nav h2 { margin: 16px 16px 4px; }
@@ -94,11 +95,6 @@ legend { margin: 0 16px 4px; }
 .picks .text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .number { color: var(--soft); }
 .more { display: none; }
-.link { position: sticky; bottom: 0; display: flex; align-items: center; gap: 10px; margin-top: auto; padding: 10px 16px; background: var(--ground); border-top: 1px solid var(--line); color: var(--soft); }
-.link::before { content: ""; width: 8px; height: 8px; border: 1px solid currentColor; }
-.link.live::before { background: currentColor; }
-.link.lost { color: var(--bad-text); }
-.link.lost::before { height: 2px; background: currentColor; }
 
 /* The same on all pages */
 
@@ -142,8 +138,7 @@ h1 { flex: 1; font-size: 20px; line-height: 28px; }
 .card h2 { flex: 1; min-width: 0; font-size: 16px; line-height: 24px; }
 .card header .soft { font-size: 14px; }
 .card dl { flex: 1; display: grid; align-content: start; gap: 6px; padding: 14px 16px; }
-.card dl > div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px; }
-.card .both { display: flex; flex-wrap: wrap; gap: 2px 16px; }
+.card dl > div { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; }
 .why { padding: 9px 16px; font-size: 14px; line-height: 18px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .why.bad { color: var(--bad-text); background: color-mix(in oklab, var(--bad) 8%, var(--ground)); }
 .why.warn { color: var(--warn-text); background: color-mix(in oklab, var(--warn) 12%, var(--ground)); }
@@ -269,7 +264,6 @@ a.node:hover { border-color: var(--edge); background: var(--fill); }
   .brand { height: 56px; margin-right: auto; padding: 0; border: 0; }
   .brand:hover { background: none; }
   .nav { display: none; }
-  .link { order: 1; position: static; margin: 0; padding: 0; border: 0; }
   .more { display: block; order: 2; min-height: 40px; padding: 0 12px; background: none; border: 1px solid var(--edge); }
   .picks { display: none; order: 3; flex-basis: 100%; padding: 8px 0; margin-inline: -16px; border-top: 1px solid var(--line); }
   .picks.open { display: block; }
@@ -291,7 +285,7 @@ a.node:hover { border-color: var(--edge); background: var(--fill); }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 @media (forced-colors: active) {
-  .icon, .pods span, .link::before, .event p:first-child::before, .picks input::before { forced-color-adjust: none; }
+  .icon, .pods span, .event p:first-child::before, .picks input::before { forced-color-adjust: none; }
   .card, .node, .sheet { border: 1px solid; }
   .node[aria-current], .nav [aria-current] { outline: 2px solid Highlight; }
 }

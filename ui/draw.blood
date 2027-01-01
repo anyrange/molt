@@ -27,7 +27,6 @@ priv fn draw_side(s: State, mut v: web.View<Msg>) {
             v.link("/") { v => if s.route is .All { v.aria(.Current("page")) }; draw_icon(LIST, mut v); v.span(class: "text") { v => v.text("Applications") } }
         }
         if s.route is .All { if !s.board.apps.is_empty() { draw_filters(s, mut v) } } else { draw_places(s, mut v) }
-        draw_link(s, mut v)
     }
 }
 
@@ -90,11 +89,6 @@ priv fn draw_places(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn draw_link(s: State, mut v: web.View<Msg>) {
-    let (class, text) = match s.link { .Live => ("live", "Live"), .Connecting => ("wait", "Connecting"), .Lost => ("lost", "Disconnected") }
-    v.p(class: "link", role: "status") { v => v.class(class); v.text(text) }
-}
-
 // The same on all pages
 
 priv fn draw_lost(link: Link, mut v: web.View<Msg>) {
@@ -117,7 +111,7 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
     let apps = listed(s)
     let filtered = "Showing ${apps.len()} of ${count(b.apps.len(), "Deployment")}"
     v.header(class: "top") { v =>
-        v.el("h1", key: "heading", tab: .Skip) { v => v.text(if !b.loaded || b.apps.is_empty() && !b.blocked.is_empty() { "Applications" } else if apps.len() == b.apps.len() { summary(b) } else { filtered }) }
+        v.el("h1", key: "heading", tab: .Skip) { v => v.text(if apps.len() == b.apps.len() { "Applications" } else { filtered }) }
         v.p(class: "hidden", role: "status") { v => if apps.len() != b.apps.len() { v.text(filtered) } }
         if !b.loaded || !b.apps.is_empty() {
             v.el("search", class: "search") { v =>
@@ -159,14 +153,15 @@ priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
             v.p(class: "soft") { v => v.text(a.space) }
         }
         v.dl { v =>
-            fact("Status", mut v) { v => v.div(class: "both") { v => draw_health(a.health, mut v); if !a.images.is_empty() { draw_tag(tag_of(a), mut v) } } }
+            fact("Health", mut v) { v => draw_health(a.health, mut v) }
+            fact("Pods", mut v) { v => draw_pods(a, mut v) }
+            if !a.images.is_empty() { fact("Image status", mut v) { v => draw_tag(tag_of(a), mut v) } }
             fact("Image", mut v) { v =>
                 if a.images.is_empty() { v.text("None to follow"); return }
                 v.code { v => draw_path(short_image(a.images[0].image), mut v) }
                 if a.images.len() != 1 { v.text(" and ${a.images.len() - 1} more") }
             }
             if !a.images.is_empty() && !a.images[0].digest.is_empty() { fact("Digest", mut v) { v => v.code { v => v.text(short(a.images[0].digest)) } } }
-            fact("Pods", mut v) { v => draw_pods(a, mut v) }
             fact("Rollout", mut v) { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
         }
         if why(a) is .Some(text) { v.p(key: "why", class: "why") { v => v.class(if a.health == .Failing { "bad" } else { "warn" }); v.text(text) } }
