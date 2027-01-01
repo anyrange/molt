@@ -1,4 +1,7 @@
 *
 !package.blood
 !package.lock
+!workspace.blood
 !src
+!ui
+ui/dist
