@@ -97,26 +97,35 @@ legend { margin: 0 12px 4px; }
 .side form button { display: block; width: 100%; min-height: 32px; padding: 0 12px; text-align: left; font: inherit; color: var(--soft); background: none; border: 0; border-radius: 6px; cursor: pointer; }
 .side form button:hover { background: color-mix(in oklab, var(--fill) 50%, var(--base)); color: var(--ink); }
 
-/* The login. Behind it is what molt does, dimmed, and cut off where the window ends. */
+/* The login, on the same canvas as the tree and in place of its Deployment. */
 
-.backdrop { position: fixed; inset: 0; overflow: clip; padding-top: 8px; font: 13px/20px var(--mono); white-space: pre; color: color-mix(in oklab, var(--soft) 62%, var(--base)); user-select: none; }
-.line { display: grid; grid-template-columns: 44px 12px max-content; gap: 14px; }
-.line > :first-child { text-align: right; opacity: .8; }
-.added { color: color-mix(in oklab, var(--good) 80%, var(--base)); background: color-mix(in oklab, var(--good) 11%, var(--base)); }
-.removed { color: color-mix(in oklab, var(--bad) 80%, var(--base)); background: color-mix(in oklab, var(--bad) 11%, var(--base)); }
-.login { position: relative; z-index: 1; width: min(344px, 100% - 32px); min-height: 0; margin: auto; background: var(--card); border-radius: 16px; box-shadow: 0 0 0 1px var(--line), 0 24px 60px light-dark(rgb(0 0 0 / .14), rgb(0 0 0 / .5)); }
-.page:has(.login), body:has(> .login) { display: grid; min-height: 100dvh; }
+.backdrop { position: fixed; inset: 0; overflow: clip; display: grid; place-content: center; background: radial-gradient(circle, var(--dot) 1px, transparent 1.5px) center / 20px 20px var(--canvas); }
+.backdrop svg { width: 1680px; height: 600px; }
+.wire, .box, .sign { fill: none; stroke: var(--wire); stroke-width: 1; }
+.box { stroke: none; fill: light-dark(#fff, #1a1a1a); }
+.sign { stroke: var(--edge); }
+.bar { fill: var(--fill); }
+.old { stroke-dasharray: 4 4; }
+.old .box { fill: var(--canvas); stroke: var(--wire); }
+.old .sign, .old .bar { opacity: .5; stroke-dasharray: none; }
+/* It fills the window by itself: password managers add elements to the body, which must not move it. */
+.login { position: fixed; inset: 0; z-index: 1; display: grid; min-height: 0; margin: 0; overflow: auto; background: none; border-radius: 0; }
+.ask { position: relative; display: grid; gap: 10px; width: min(320px, 100% - 32px); margin: auto; padding: 28px 24px 24px; background: light-dark(#fff, #1c1c1c); border-radius: 16px; box-shadow: 0 16px 48px light-dark(rgb(0 0 0 / .1), rgb(0 0 0 / .45)); }
 .login::after { content: none; }
-.ask { display: grid; gap: 20px; padding: 28px 28px 28px; background: var(--ground); border-radius: 16px; box-shadow: 0 1px 0 var(--line); }
 .login h1 { font-size: 18px; font-weight: 600; text-align: center; }
-.login form { display: grid; gap: 14px; }
-.login label { display: grid; gap: 6px; color: var(--soft); }
-.login input { width: 100%; height: 40px; padding: 0 12px; font: inherit; font-size: 16px; color: var(--ink); background: var(--card); border: 1px solid var(--edge); border-radius: 8px; }
-.login input:focus-visible { outline: 2px solid var(--ink); outline-offset: -1px; }
-.login button { height: 40px; margin-top: 6px; font: inherit; font-weight: 500; color: var(--ground); background: var(--ink); border: 0; border-radius: 8px; cursor: pointer; }
+.login form { display: grid; gap: 16px; }
+/* One block with a row for each, like the facts on the other pages. */
+.fields { background: light-dark(#f3f3f3, #272727); border-radius: 10px; }
+.fields label { display: grid; grid-template-columns: 92px minmax(0, 1fr); align-items: center; padding-left: 14px; color: var(--soft); cursor: text; }
+.fields label + label { border-top: 1px solid light-dark(#fff, #1c1c1c); }
+.fields input { width: 100%; height: 44px; padding: 0 14px 0 0; font: inherit; font-size: 16px; color: var(--ink); background: none; border: 0; outline: none; }
+.fields label:first-child { border-radius: 10px 10px 0 0; }
+.fields label:last-child { border-radius: 0 0 10px 10px; }
+.fields label:focus-within { outline: 2px solid var(--ink); outline-offset: -2px; color: var(--ink); }
+.fields input:-webkit-autofill { -webkit-text-fill-color: var(--ink); transition: background-color 9999s; }
+.login button { height: 44px; font: inherit; font-weight: 500; color: var(--ground); background: var(--ink); border: 0; border-radius: 10px; cursor: pointer; }
 .login button:hover { background: color-mix(in oklab, var(--ink) 88%, var(--ground)); }
-.problem { color: var(--bad); text-align: center; }
-.foot { padding: 11px 20px 12px; font-size: 13px; line-height: 18px; text-align: center; color: var(--soft); }
+.problem { min-height: 20px; color: var(--bad); text-align: center; }
 
 /* The same on all pages */
 

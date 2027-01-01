@@ -9,105 +9,53 @@ pub struct Login {
 }
 
 pub fn draw_login(l: Login, mut v: web.View<()>) {
-    v.div(class: "backdrop", decorative: true) { v => draw_backdrop(mut v) }
     v.main(class: "login") { v =>
+        draw_backdrop(mut v)
         v.div(class: "ask") { v =>
             v.el("h1") { v => v.text("Log in to molt") }
+            // Its line is always there, so that nothing moves when it says something.
+            v.p(class: "problem", role: if l.problem.is_empty() { "" } else { "alert" }) { v => v.text(l.problem) }
             v.form("login", "/login", { move _ => () }) { v =>
-                if !l.problem.is_empty() { v.p(class: "problem", role: "alert") { v => v.text(l.problem) } }
-                v.input("username", "Username", autocomplete: "username", value: l.user, required: true, autofocus: l.user.is_empty())
-                v.input("password", "Password", kind: .Password, autocomplete: "current-password", required: true, autofocus: !l.user.is_empty())
+                v.div(class: "fields") { v =>
+                    v.input("username", "Username", autocomplete: "username", value: l.user, required: true, autofocus: l.user.is_empty())
+                    v.input("password", "Password", kind: .Password, autocomplete: "current-password", required: true, autofocus: !l.user.is_empty())
+                }
                 v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "to"); v.attr("value", l.to) }
                 v.submit("Log in")
             }
         }
-        v.p(class: "foot") { v => v.text("The password is in a Secret in molt's namespace") }
     }
 }
 
-/// What molt does, as a change to a Deployment: it notes the new digest and replaces the pods.
-priv const CHANGE: str = r#" apiVersion: apps/v1
- kind: Deployment
- metadata:
-   name: app
-   annotations:
-     molt/policy: force
--    molt/deployed: registry.example/app:latest@sha256:73aaf090f3d85aa34ee199857f03fa3a
-+    molt/deployed: registry.example/app:latest@sha256:b8f1c42e07d9563ab1c09e5d7f2a6840
- spec:
-   replicas: 3
-   selector:
-     matchLabels:
-       app: app
-   strategy:
-     type: RollingUpdate
-     rollingUpdate:
-       maxSurge: 1
-       maxUnavailable: 0
-   template:
-     metadata:
-       labels:
-         app: app
-       annotations:
--        molt/restarted-at: "2026-11-03T09:12:44Z"
-+        molt/restarted-at: "2026-11-05T16:40:08Z"
-     spec:
-       imagePullSecrets:
-         - name: registry
-       containers:
-         - name: app
-           image: registry.example/app:latest
-           imagePullPolicy: Always
-           ports:
-             - containerPort: 8080
-           readinessProbe:
-             httpGet:
-               path: /healthz
-               port: 8080
-           resources:
-             requests:
-               cpu: 50m
-               memory: 64Mi
- ---
- apiVersion: v1
- kind: Service
- metadata:
-   name: app
- spec:
-   selector:
-     app: app
-   ports:
-     - port: 80
-       targetPort: 8080
- ---
- apiVersion: networking.k8s.io/v1
- kind: Ingress
- metadata:
-   name: app
- spec:
-   rules:
-     - host: app.example
-       http:
-         paths:
-           - path: /
-             pathType: Prefix
-             backend:
-               service:
-                 name: app
-                 port:
-                   number: 80"#
-
+/// The canvas of the tree, where the login stands in for the Deployment: what leads to it on the left,
+/// and on the right its pods, with the old ones about to go. No names, as nobody has logged in yet.
 priv fn draw_backdrop(mut v: web.View<()>) {
-    let (old, new) = (0u64, 0u64)
-    for line in CHANGE.split("\n") {
-        let sign = line[0..1].clone()
-        if sign != "+" { old += 1 }
-        if sign != "-" { new += 1 }
-        let number = if sign == "-" { "$old" } else { "$new" }
-        v.div(class: match sign { "+" => "line added", "-" => "line removed", _ => "line" }) { v =>
-            v.span { v => v.text(number) }
-            v.span { v => v.text(sign) }
-            v.span { v => v.text(line[1..line.len()]) }
+    v.div(class: "backdrop", decorative: true) { v =>
+        v.el("svg") { v =>
+            v.attr("viewBox", "0 0 1680 600")
+            v.el("path", class: "wire") { v => v.attr("d", "M282 300H362M574 300H680M1000 300H1052V181H1106M1052 300V419H1106M1318 181H1358V95H1398M1358 181H1398M1358 181V267H1398") }
+            v.el("path", class: "wire old") { v => v.attr("d", "M1318 419H1398") }
+            for n in NODES {
+                v.el("g", class: if n.old { "old" } else { "new" }) { v =>
+                    v.attr("transform", "translate(${n.x} ${n.y})")
+                    v.el("rect", class: "box") { v => v.attr("width", "212"); v.attr("height", "58"); v.attr("rx", "8") }
+                    v.el("path", class: "sign") { v => v.attr("d", n.icon.path); v.attr("transform", "translate(15 19) scale(1.25)") }
+                    v.el("rect", class: "bar") { v => v.attr("x", "52"); v.attr("y", "18"); v.attr("width", "${n.long}"); v.attr("height", "7"); v.attr("rx", "3.5") }
+                    v.el("rect", class: "bar") { v => v.attr("x", "52"); v.attr("y", "34"); v.attr("width", "${n.long / 2}"); v.attr("height", "7"); v.attr("rx", "3.5") }
+                }
+            }
         }
     }
 }
+
+priv struct Spot { icon: Icon, x: u64, y: u64, long: u64, old: bool = false }
+priv const NODES: [Spot; 8] = [
+    Spot { icon: ENTRY, x: 70, y: 271, long: 104 }
+    Spot { icon: SERVICE, x: 362, y: 271, long: 84 }
+    Spot { icon: SET, x: 1106, y: 152, long: 112 }
+    Spot { icon: POD, x: 1398, y: 66, long: 132 }
+    Spot { icon: POD, x: 1398, y: 152, long: 132 }
+    Spot { icon: POD, x: 1398, y: 238, long: 132 }
+    Spot { icon: SET, x: 1106, y: 390, long: 112, old: true }
+    Spot { icon: POD, x: 1398, y: 390, long: 132, old: true }
+]
