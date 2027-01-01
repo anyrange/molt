@@ -17,7 +17,7 @@ pub struct Desk {
 }
 
 pub fn Desk.new(watched: Watched) -> Desk {
-    Desk { board: ui.Board { spaces: watched.spaces.clone(), interval: watched.interval }, checks: Map.new() }
+    Desk { board: ui.Board { version: VERSION.clone(), spaces: watched.spaces.clone(), interval: watched.interval }, checks: Map.new() }
 }
 
 pub fn Desk.check(mut desk: Desk, about: str, problem: str, at: i64) {

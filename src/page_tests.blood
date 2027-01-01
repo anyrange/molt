@@ -59,7 +59,7 @@ test "the page's routes" {
         // Nothing from other sites, and not inside one.
         assert (all.header("Content-Security-Policy") ?? "").contains("default-src 'none'")
         assert all.header("X-Frame-Options") == .Some("DENY")
-        assert get(server, "/apps/a/storefront", "localhost").body_text()?.contains("Last rollout")
+        assert get(server, "/apps/a/storefront", "localhost").body_text()?.contains("Active rollout")
         assert get(server, "/apps/a/storefront/storefront", "localhost").body_text()?.contains("Close details")
         assert get(server, "/assets/page.css", "localhost").status == 200
         assert get(server, "/assets/nothing.css", "localhost").status == 404

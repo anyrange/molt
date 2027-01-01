@@ -14,7 +14,13 @@ rules:
     resources: [replicasets]
     verbs: [list]
   - apiGroups: [""]
-    resources: [pods]
+    resources: [pods, services]
+    verbs: [list]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [list]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [httproutes]
     verbs: [list]
   {{- end }}
   {{- with .pullSecrets }}

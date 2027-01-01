@@ -18,11 +18,12 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
 // The side: filters for the list, or the other Deployments next to one
 
 priv const HEALTHS: [Health; 4] = [.Ready, .Rolling, .Failing, .Stopped]
+priv const KINDS: [Kind; 5] = [.Entry, .Service, .Deployment, .Set, .Pod]
 priv const TAGS: [Tag; 3] = [.Current, .Failed, .Unchecked]
 
 priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
-        v.link("/", class: "brand", label: "molt, all applications") { v => draw_icon(MARK, mut v); v.text("molt") }
+        v.link("/", class: "brand", label: "molt, all applications") { v => v.strong { v => v.text("molt") }; if !s.board.version.is_empty() { v.span { v => v.text("v${s.board.version}") } } }
         if s.board.apps.is_empty() { return }
         let here: Option<App> = .None
         for a in s.board.apps { if owner(s.route) == .Some(Route.One { space: a.space.clone(), name: a.name.clone() }) { here = .Some(a.clone()) } }
@@ -36,7 +37,7 @@ priv fn draw_filters(s: State, here: Option<App>, mut v: web.View<Msg>) {
     v.el("search", key: "picks", class: if s.filtering { "picks open" } else { "picks" }, label: "Filters") { v =>
         draw_group("Health", mut v) { v => for h in HEALTHS { draw_pick(s, here, .Health(h), mut v) } }
         if here is .Some(_) {
-            draw_group("Kind", mut v) { v => draw_pick(s, here, .Kind(.Set), mut v); draw_pick(s, here, .Kind(.Pod), mut v) }
+            draw_group("Kind", mut v) { v => for k in KINDS { draw_pick(s, here, .Kind(k), mut v) } }
             return
         }
         draw_group("Image", mut v) { v =>
@@ -77,6 +78,9 @@ priv fn draw_pick(s: State, here: Option<App>, p: Pick, mut v: web.View<Msg>) {
         .Health(h) => ("health-${h.class()}", h.label(), h.icon())
         .Image(t) => ("image-${t.class()}", t.label(), t.icon())
         .Space(space) => ("in-$space", space.clone(), SPACE)
+        .Kind(.Entry) => ("kind-entry", "Ingresses", ENTRY)
+        .Kind(.Service) => ("kind-service", "Services", SERVICE)
+        .Kind(.Deployment) => ("kind-deployment", "Deployment", DEPLOY)
         .Kind(.Set) => ("kind-set", "ReplicaSets", SET)
         .Kind(.Pod) => ("kind-pod", "Pods", POD)
     }

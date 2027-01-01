@@ -10,14 +10,17 @@ pub enum Route {
     Space { space: str }
     @web.Route("/apps/{space}/{name}")
     One { space: str, name: str }
-    /// With its history, or the details of one part of it: a ReplicaSet or a pod, by name. Those names
-    /// start with the Deployment's and have a hash, so none of them is `history`.
+    /// With the details of one part of it: a ReplicaSet or a pod by name, `details` for the Deployment
+    /// itself, or [[service_item]] or [[entry_item]].
     @web.Route("/apps/{space}/{name}/{item}")
     Item { space: str, name: str, item: str }
 }
 
-/// The page with all rollouts of a Deployment.
-priv const HISTORY_ITEM: str = "history"
+/// No other part has this name: they start with the Deployment's and have a hash.
+priv const DETAILS: str = "details"
+/// Kubernetes allows no `~` in names.
+priv fn service_item(name: str) -> str { "service~$name" }
+priv fn entry_item(e: Entry) -> str { "${if e.kind == "Ingress" { "ingress" } else { "route" }}~${e.name}" }
 
 /// The page of the same Deployment without details, or none for the list.
 priv fn owner(r: Route) -> Option<Route> {
@@ -62,6 +65,8 @@ pub struct State {
     /// The namespace that the address picked, or `""`.
     pub linked: str = ""
     pub query: str = ""
+    /// How large the tree is, in percent, or 0 for its own size.
+    pub zoom: u64 = 0
     /// Whether a phone shows the filters, for which it has little room.
     pub filtering: bool = false
     /// What the drawer shows. It stays a moment longer than its address, to slide out with it.
@@ -80,6 +85,7 @@ pub enum Msg {
     Picked(Pick, bool)
     Searched(str)
     Cleared
+    Zoom(u64)
     Filtering
     Find
     Copy(str)
@@ -103,7 +109,7 @@ pub fn init(move p: Props) -> State {
     let drawer = item_of(p.route)
     let linked = space_of(p.route)
     let picks: Vec<Pick> = if linked.is_empty() { [] } else { [Pick.Space(linked.clone())] }
-    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks, parts: [], linked, query: "", filtering: false, drawer, copying: "", copied: .None }
+    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks, parts: [], linked, query: "", zoom: 0, filtering: false, drawer, copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
@@ -143,6 +149,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if on { s.picks.push(move pick) }
             if space { unlink(mut s, mut c) }
         }
+        .Zoom(percent) => s.zoom = percent
         .Filtering => s.filtering = !s.filtering
         .Searched(text) => s.query = move text
         .Cleared => {

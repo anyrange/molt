@@ -59,6 +59,7 @@ test "what the cluster says can't become markup" {
     let tagged = Tagged { image: evil.clone(), digest: evil.clone() }
     let a = App {
         space: evil.clone(), name: evil.clone(), images: [tagged.clone()], problem: evil.clone()
+        services: [Service { name: evil.clone(), reach: evil.clone() }], entries: [Entry { name: evil.clone(), kind: evil.clone(), ways: [Way { host: evil.clone(), path: evil.clone(), service: evil.clone() }] }]
         rollouts: [Rollout { set: evil.clone(), revision: 1, by_molt: true, images: [tagged], pods: [Pod { name: "pod", status: evil.clone(), node: evil.clone(), unplaced: evil.clone(), containers: [Container { name: evil.clone(), image: evil.clone(), digest: evil.clone(), status: evil.clone() }] }] }]
     }
     let board = Board { loaded: true, spaces: [evil.clone()], blocked: [Blocked { space: evil.clone(), why: evil.clone() }], apps: [a] }
@@ -147,13 +148,38 @@ priv fn rolling() -> Props {
     Props { board: b, route: .One { space: "s", name: "web" } }
 }
 
-test "the tree shows what runs, and the history shows the rest" {
-    let t = web.TestApp.new(app(), rolling())?
-    seen(t.render_html(), "/apps/s/web/web-2\"", 1)
-    seen(t.render_html(), "/apps/s/web/web-1\"", 0)
-    t.emit_route("/apps/s/web/history")
-    seen(t.render_html(), "/apps/s/web/web-2\"", 2)
-    seen(t.render_html(), "/apps/s/web/web-1\"", 1)
+test "the tree shows what runs, and the list of rollouts also what ran before" {
+    let html = web.TestApp.new(app(), rolling())?.render_html()
+    seen(html, "/apps/s/web/web-2\"", 2)
+    seen(html, "/apps/s/web/web-1\"", 1)
+}
+
+test "what is wrong stands in the details, and not on the page" {
+    let p = rolling()
+    p.board.apps[0].health = .Failing
+    p.board.apps[0].problem = "https://r.example/v2/a/manifests/b: HTTP 401"
+    p.board.apps[0].rollouts[0].pods[0].status = "CrashLoopBackOff"
+    let t = web.TestApp.new(app(), p)?
+    assert !t.render_html().contains("keeps crashing") && !t.render_html().contains("refused") && t.render_html().contains("Why?")
+    t.emit_route("/apps/s/web/details")
+    assert t.render_html().contains("keeps crashing") && t.render_html().contains("refused")
+    t.emit_route("/apps/s/web/web-3-a")
+    assert t.render_html().contains("keeps crashing") && !t.render_html().contains("refused")
+}
+
+test "the tree has what leads to the Deployment, with its details" {
+    let p = rolling()
+    p.board.apps[0].services = [Service { name: "web", reach: "ClusterIP", ports: [80, 443] }]
+    p.board.apps[0].entries = [Entry { name: "site", kind: "Ingress", ways: [Way { host: "a.example", path: "/", service: "web" }, Way { host: "a.example", path: "/b", service: "web" }, Way { path: "/c", service: "web" }] }]
+    assert hosts(p.board.apps[0].entries[0]) == ["a.example", "Any host"]
+    let t = web.TestApp.new(app(), p)?
+    assert t.render_html().contains(":80 :443") && t.render_html().contains("/apps/s/web/ingress~site")
+    t.emit_route("/apps/s/web/ingress~site")
+    assert t.render_html().contains("a.example/b") && t.render_html().contains("*/c")
+    t.emit_route("/apps/s/web/service~web")
+    assert t.render_html().contains("80, 443")
+    // They have no health, so a filter for it leaves them out.
+    assert count_parts(t.state().board.apps[0], [.Kind(.Entry)]) == 1 && count_parts(t.state().board.apps[0], [.Health(.Ready), .Kind(.Service)]) == 0
 }
 
 priv fn seen(html: str, part: str, times: u64) {
@@ -252,11 +278,11 @@ test "on the page of a Deployment the filters narrow its tree" {
     let b = board("web")
     b.apps[0].rollouts = [Rollout { set: "web-3", revision: 3, pods }]
     let t = web.TestApp.new(app(), Props { board: b.clone(), route: .One { space: "s", name: "web" } })?
-    assert count_parts(b.apps[0], []) == 4 && count_parts(b.apps[0], [.Health(.Ready)]) == 2
+    assert count_parts(b.apps[0], []) == 5 && count_parts(b.apps[0], [.Health(.Ready)]) == 3
     t.send(.Picked(.Health(.Ready), true))
     t.send(.Picked(.Kind(.Pod), true))
     let html = t.render_html()
-    assert html.contains("web-3-p0") && !html.contains("web-3-p1") && html.contains("Show 2 more")
+    assert html.contains("web-3-p0") && !html.contains("web-3-p1") && html.contains("Show 3 more")
     t.send(.Cleared)
     assert t.render_html().contains("web-3-p1")
     // The list has its own.

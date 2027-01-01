@@ -50,6 +50,29 @@ pub struct Rollout {
     pub pods: Vec<Pod> = []
 }
 
+/// A Service that sends traffic to a Deployment's pods.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Service {
+    pub name: str = ""
+    /// Such as `ClusterIP`.
+    pub reach: str = ""
+    pub ports: Vec<u64> = []
+    pub at: i64 = 0
+}
+
+/// An Ingress or HTTPRoute that leads to one of those Services.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Entry {
+    pub name: str = ""
+    /// `Ingress` or `HTTPRoute`.
+    pub kind: str = ""
+    pub ways: Vec<Way> = []
+    pub at: i64 = 0
+}
+/// One address of it. An empty host stands for any.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Way { pub host: str = "", pub path: str = "", pub service: str = "" }
+
 @derive(Copy, Eq, Show, Default, web.Wire, std.Json)
 pub enum Health {
     @std.Default(default)
@@ -78,6 +101,8 @@ pub struct App {
     pub problem_since: i64 = 0
     /// Newest first.
     pub rollouts: Vec<Rollout> = []
+    pub services: Vec<Service> = []
+    pub entries: Vec<Entry> = []
 }
 
 /// A namespace that molt can't read.
@@ -88,6 +113,7 @@ pub struct Blocked { pub space: str = "", pub why: str = "" }
 pub struct Board {
     /// molt's clock, so that a wrong one in the browser doesn't matter.
     pub now: i64 = 0
+    pub version: str = ""
     /// False until molt has read the cluster once.
     pub loaded: bool = false
     /// Seconds between polls.

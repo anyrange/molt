@@ -30,9 +30,14 @@ pub layer Cluster.Live(move base: str, move token_path: str, history: bool): Clu
 
 /// Reads the token each time, as Kubernetes replaces it about every hour.
 priv fn call(token_path: str, move unsigned: http.ClientRequest) -> http.ClientResponse needs { http.Client, std.sys.Fs } fails { Trouble } {
+    let answer = call_any(token_path, unsigned)?
+    answer.filter_status_ok() catch { e => fail trouble(e.describe()) }
+}
+/// Like `call`, but the caller looks at the status.
+priv fn call_any(token_path: str, move unsigned: http.ClientRequest) -> http.ClientResponse needs { http.Client, std.sys.Fs } fails { Trouble } {
     let token = std.sys.Fs.read_text(token_path) catch { _ => fail trouble("can't read the service account token") }
     let request = unsigned.with_bearer(token.trim()) catch { _ => fail trouble("the service account token isn't valid") }
-    try { http.Client.execute(request)?.filter_status_ok()? } catch { e => fail trouble(e.describe()) }
+    http.Client.execute(request) catch { e => fail trouble(e.describe()) }
 }
 priv fn decoded<T: std.Json>(answer: http.ClientResponse) -> T fails { Trouble } {
     answer.json<T>() catch { e => fail trouble(e.describe()) }

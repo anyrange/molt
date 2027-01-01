@@ -4,6 +4,9 @@
 ///
 /// `-- empty` shows a cluster where nothing follows molt yet, and `-- strain` one with many pods, a pod
 /// that fits nowhere and a namespace that can't be read.
+///
+/// `-- real URL TOKEN_FILE NAMESPACE...` reads a real Kubernetes API instead. It changes nothing there
+/// and reads no pull secrets, so images that need a login can't be checked.
 namespace molt.preview
 
 priv const PORT: u16 = 8080
@@ -95,6 +98,21 @@ priv layer FakeRegistry(started: i64): molt.Registry needs { std.sys.Clock } {
     }
 }
 
+/// The real Deployments, for looking only.
+priv layer ReadOnly(move base: str, move token_path: str): molt.Cluster needs { http.Client, std.sys.Fs, std.Log } {
+    fn deployments(space: str) -> Vec<molt.Deployment> fails { molt.Trouble } {
+        let out: Vec<molt.Deployment> = []
+        provide { molt.Cluster.Live(base.clone(), token_path.clone(), true) } {
+            for d in move molt.Cluster.deployments(space)? { d.pull_secrets = []; out.push(d) }
+        }
+        out
+    }
+    fn logins(_space: str, _secret: str) -> Vec<molt.Login> fails { molt.Trouble } { [] }
+    fn save(d: molt.Deployment, deployed: str, _restart: Option<str>) fails { molt.Trouble } {
+        std.Log.info("would deploy $deployed to ${d.space}/${d.name}")
+    }
+}
+
 priv layer FakeInventory(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): molt.Inventory needs { std.sys.Clock } {
     fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble } {
         if space == LOCKED { fail molt.trouble("GET /apis/apps/v1/namespaces/$space/deployments: HTTP 403") }
@@ -129,7 +147,15 @@ priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
         ready: if homeless { 0 } else if crashing { a.replicas - 1 } else { a.replicas }
         wanted: a.replicas
         rollouts
+        services: if doors(a.name) == 0 { [] } else { [molt.ui.Service { name: a.name.clone(), reach: "ClusterIP", ports: [80], at: 1_790_000_000 }] }
+        entries: if doors(a.name) < 2 { [] } else {
+            [molt.ui.Entry { name: a.name.clone(), kind: if a.space == "tools" { "HTTPRoute" } else { "Ingress" }, ways: [molt.ui.Way { host: "${a.name}.acme.example", path: "/", service: a.name.clone() }], at: 1_790_000_000 }]
+        }
     }
+}
+/// How much of a way there is to it from outside: none, a Service, or also an address.
+priv fn doors(name: str) -> u64 {
+    match name { "storefront" | "checkout-api" | "docs" => 2, "search" | "load-test" => 1, _ => 0 }
 }
 
 priv fn pod(of: molt.ui.Rollout, n: u64, status: str) -> molt.ui.Pod {
@@ -144,16 +170,45 @@ pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host, molt.Log.Stderr } {
         let stop = std.sys.Signals.open([.Term, .Int])?
         defer std.sys.Signals.close(move stop)?
-        let started = now()
-        let empty = std.os.args().contains("empty")
-        let strain = std.os.args().contains("strain")
-        let state = Shared.new_mutex<Vec<Fake>>(if empty { [] } else { cluster(started, strain) })
-        defer Shared.release_mutex(move state)
-        let watched = molt.Watched { spaces: if strain { ["shop", "tools", LOCKED.clone()] } else { ["shop", "tools"] }, interval: 5 }
+        let args = std.os.args()
+        let .Some(real) = real_of(args) else {
+            provide { std.tasks.PoolTasks } { pretend(args.contains("empty"), args.contains("strain"), stop)? }
+            return
+        }
+        let watched = molt.Watched { spaces: real.spaces.clone(), interval: 60 }
         let desk = Shared.new_mutex<molt.Desk>(molt.Desk.new(watched))
         defer Shared.release_mutex(move desk)
-        provide { std.tasks.PoolTasks, FakeCluster(state), FakeRegistry(started), FakeInventory(state), molt.Checks.Kept(desk) } {
-            molt.run_with_page(watched, PORT, "ui/dist", desk, stop)?
+        // Plain HTTP, for a proxy to the API on this machine.
+        let config = http.ClientReactorConfig { allow_private_ips: true, allow_http: true }
+        provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), molt.Registry.Live } {
+            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.Checks.Kept(desk) } {
+                molt.run_with_page(watched, PORT + 1, "ui/dist", desk, stop)?
+            }
         }
+    }
+}
+
+priv struct Real { base: str, token_path: str, spaces: Vec<str> }
+
+priv fn real_of(args: Vec<str>) -> Option<Real> {
+    for i in 0..args.len() {
+        if args[i] == "real" && i + 3 < args.len() {
+            let spaces: Vec<str> = []
+            for n in i + 3..args.len() { spaces.push(args[n].clone()) }
+            return .Some(Real { base: args[i + 1].clone(), token_path: args[i + 2].clone(), spaces })
+        }
+    }
+    .None
+}
+
+priv fn pretend(empty: bool, strain: bool, stop: std.sys.SignalWatcher) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log } fails { std.sys.IoError } {
+    let started = now()
+    let state = Shared.new_mutex<Vec<Fake>>(if empty { [] } else { cluster(started, strain) })
+    defer Shared.release_mutex(move state)
+    let watched = molt.Watched { spaces: if strain { ["shop", "tools", LOCKED.clone()] } else { ["shop", "tools"] }, interval: 5 }
+    let desk = Shared.new_mutex<molt.Desk>(molt.Desk.new(watched))
+    defer Shared.release_mutex(move desk)
+    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), molt.Checks.Kept(desk) } {
+        molt.run_with_page(watched, PORT, "ui/dist", desk, stop)?
     }
 }

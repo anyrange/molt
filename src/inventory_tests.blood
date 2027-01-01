@@ -12,7 +12,7 @@ priv fn by_molt(at: str, digest: str) -> str { "\"molt/restarted-at\":\"$at\",\"
 
 priv fn read(deployment: str, sets: Vec<str>, pods: Vec<str>) -> Vec<ui.App> fails { std.json.Bad } {
     let all = [std.json.decode<PodItem>(p)? for p in pods]
-    apps_of([std.json.decode<RunningDeployment>(deployment)?], [std.json.decode<ReplicaSet>(s)? for s in sets], all)
+    apps_of([std.json.decode<RunningDeployment>(deployment)?], [std.json.decode<ReplicaSet>(s)? for s in sets], all, Traffic {})
 }
 
 test "rollouts come from ReplicaSets, and only molt's own have its name on them" {
@@ -84,4 +84,25 @@ test "health of a Deployment" {
     let stuck = r#"{"metadata":{"name":"p","ownerReferences":[{"uid":"s4"}]},"status":{"phase":"Pending","containerStatuses":[{"ready":false,"state":{"waiting":{"reason":"ImagePullBackOff"}}}]}}"#
     let a = read(APP.replace("\"updatedReplicas\":2", "\"updatedReplicas\":1"), [set(4, "")], [stuck])?[0].clone()
     assert a.health == .Failing && a.rollouts[0].pods[0].status == "ImagePullBackOff"
+}
+
+test "only what leads to the Deployment's pods shows as its traffic" {
+    let app = std.json.decode<RunningDeployment>(APP.replace("\"template\":{\"spec\"", "\"template\":{\"metadata\":{\"labels\":{\"app\":\"a\",\"tier\":\"web\"}},\"spec\""))?
+    let services = [std.json.decode<ServiceItem>(s)? for s in [
+        r#"{"metadata":{"name":"web"},"spec":{"type":"ClusterIP","selector":{"app":"a"},"ports":[{"port":80,"targetPort":"http"},{"port":443,"targetPort":8443}]}}"#
+        r#"{"metadata":{"name":"other"},"spec":{"selector":{"app":"a","tier":"db"}}}"#
+        r#"{"metadata":{"name":"by-hand"},"spec":{"type":"ClusterIP"}}"#
+    ]]
+    let ingress = std.json.decode<IngressItem>(r#"{"metadata":{"name":"site"},"spec":{"tls":[{"secretName":"hidden"}],"rules":[{"host":"a.example","http":{"paths":[{"path":"/","backend":{"service":{"name":"web","port":{"number":80}}}},{"path":"/db","backend":{"service":{"name":"other"}}}]}}]}}"#)?
+    let fallback = std.json.decode<IngressItem>(r#"{"metadata":{"name":"rest"},"spec":{"defaultBackend":{"service":{"name":"web"}}}}"#)?
+    let unrelated = std.json.decode<IngressItem>(r#"{"metadata":{"name":"none"},"spec":{"rules":[{"host":"b.example","http":{"paths":[{"path":"/","backend":{"service":{"name":"other"}}}]}}]}}"#)?
+    let route = std.json.decode<HttpRoute>(r#"{"metadata":{"name":"gate"},"spec":{"hostnames":["c.example"],"rules":[{"backendRefs":[{"name":"web","port":80},{"name":"web","namespace":"elsewhere"}]}]}}"#)?
+    let a = apps_of([app], [], [], Traffic { services, ingresses: [ingress, fallback, unrelated], routes: [route] })[0].clone()
+    assert a.services == [ui.Service { name: "web", reach: "ClusterIP", ports: [80, 443] }]
+    assert a.entries == [
+        ui.Entry { name: "gate", kind: "HTTPRoute", ways: [ui.Way { host: "c.example", path: "/", service: "web" }] }
+        ui.Entry { name: "rest", kind: "Ingress", ways: [ui.Way { service: "web" }] }
+        ui.Entry { name: "site", kind: "Ingress", ways: [ui.Way { host: "a.example", path: "/", service: "web" }] }
+    ]
+    assert !std.json.encode(a).contains("hidden")
 }

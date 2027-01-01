@@ -161,7 +161,7 @@ expect yes list deployments.apps -n private
 expect yes patch deployments.apps -n private
 expect yes get secret/pull -n private
 for no in "get secret/other -n private" "list secrets -n private" "get secret/pull -n public" "delete deployments.apps -n private" \
-  "create deployments.apps -n private" "list deployments.apps -n outside" "patch deployments.apps -n molt" "get secrets -A" "list pods -n private"; do expect no $no; done
+  "create deployments.apps -n private" "list deployments.apps -n outside" "patch deployments.apps -n molt" "get secrets -A" "list pods -n private" "list services -n private" "list ingresses.networking.k8s.io -n private"; do expect no $no; done
 
 say "Without the page there is no port, and with it only for this machine"
 page=""
@@ -186,12 +186,17 @@ ip="$(k -n molt get pod -l app.kubernetes.io/name=molt -o jsonpath='{.items[0].s
 ! docker exec "$id-k3s" wget -q -T 3 -O /dev/null "http://$ip:8080/" 2>/dev/null || fail "the page is open to the cluster"
 expect yes list pods -n private
 expect yes list replicasets.apps -n private
+expect yes list services -n private
+expect yes list ingresses.networking.k8s.io -n private
 for no in "get pods -n private" "list pods -n outside" "list secrets -n private" "watch pods -n private" "create pods/exec -n private"; do expect no $no; done
 
 say "The page shows a rollout and a registry error while they happen"
 curl -sN "$page/live" > "$work/live" &
 shown() { grep -q "$1" "$work/live"; }
 until_ok 15 shown '"loaded":true'
+# This cluster has no Gateway API, which must not get in the way.
+shown '"services":\[{"name":"app","reach":"ClusterIP","ports":\[80\]' || fail "the page has no Service"
+shown '"ways":\[{"host":"app.example","path":"/","service":"app"}\]' || fail "the page has no Ingress"
 before="$(saved public)"
 push 1.37 public/app
 until_ok 45 at public 5
