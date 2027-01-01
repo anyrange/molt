@@ -181,7 +181,7 @@ until_ok 15 curl -fs "$page/"
 code() { curl -s -m 5 -o /dev/null -w '%{http_code}' "$@" || true; }
 [ "$(code -H "Host: evil.example" "$page/")" = 403 ] || fail "another name is answered"
 [ "$(code "$page/assets/page.wasm")" = 200 ] || fail "the page has no WebAssembly"
-[ "$(code "$page/assets/font.woff2")" = 200 ] || fail "the page has no font"
+for font in font-text font-mono; do [ "$(code "$page/assets/$font.woff2")" = 200 ] || fail "the page has no $font"; done
 ip="$(k -n molt get pod -l app.kubernetes.io/name=molt -o jsonpath='{.items[0].status.podIP}')"
 ! docker exec "$id-k3s" wget -q -T 3 -O /dev/null "http://$ip:8080/" 2>/dev/null || fail "the page is open to the cluster"
 expect yes list pods -n private

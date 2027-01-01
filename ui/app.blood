@@ -24,6 +24,9 @@ priv fn owner(r: Route) -> Option<Route> {
     }
 }
 
+/// The part whose details a page shows, or `""`.
+priv fn item_of(r: Route) -> str { match r { .Item { item, .. } => item.clone(), _ => "" } }
+
 @derive(Eq, Show, Default, web.Wire)
 pub struct Props { pub board: Board = Board {}, pub route: Route = .All }
 
@@ -48,6 +51,8 @@ pub struct State {
     pub query: str = ""
     /// Whether a phone shows the filters, for which it has little room.
     pub filtering: bool = false
+    /// What the drawer shows. It stays a moment longer than its address, to slide out with it.
+    pub drawer: str = ""
     /// What someone just asked to copy, for a moment.
     pub copying: str = ""
     /// Whether the browser did it, once it said so.
@@ -67,6 +72,7 @@ pub enum Msg {
     Copied(bool)
     Forget
     Closed
+    Shut
 }
 
 priv const TICK: u64 = 5
@@ -74,11 +80,14 @@ priv const TICK: u64 = 5
 priv const TOO_QUIET: u64 = 40
 
 pub fn app() -> web.App<State, Msg, Props> {
-    web.App.from("molt", init, draw, on).listen(listen)
+    web.App.from("molt", init, draw, on).listen(listen).on_mount { mut s, _env, mut c =>
+        if s.route is .Item { .. } { c.show_modal(drawer_id()) }
+    }
 }
 
 pub fn init(move p: Props) -> State {
-    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, picks: [], query: "", filtering: false, copying: "", copied: .None }
+    let drawer = item_of(p.route)
+    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, picks: [], query: "", filtering: false, drawer, copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
@@ -89,6 +98,7 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.clipboard("copy") { done => .Copied(done) }
     if !s.copying.is_empty() { sub.after("copied-${s.copying}", std.time.seconds(2), .Forget) }
     if s.route is .Item { .. } { sub.shortcut("Escape", .Closed, prevent: false) }
+    else if !s.drawer.is_empty() { sub.after("shut", std.time.millis(250), .Shut) }
 }
 
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
@@ -116,6 +126,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Copy(text) => { c.clipboard_write(text, reply_key: "copy"); s.copying = move text; s.copied = .None }
         .Copied(done) => s.copied = .Some(done)
         .Forget => { s.copying = ""; s.copied = .None }
+        .Shut => s.drawer = ""
         .Closed => if owner(s.route) is .Some(one) { c.navigate(web.Route.href(one)) }
     }
 }
@@ -124,14 +135,22 @@ priv fn went(mut s: State, move route: Route, mut c: web.Cmds<Msg>) {
     if s.route == route { c.skip_draw(); return }
     let from = s.route.clone()
     s.route = move route
+    let item = item_of(s.route)
+    if !item.is_empty() { s.drawer = move item; c.show_modal(drawer_id()) }
+    else if owner(from) == owner(s.route) { c.close_dialog(drawer_id()) }
+    else { s.drawer = "" }
     c.set_title(title(s.route))
     if owner(from) is .Some(before) {
         if owner(s.route) == .Some(before) {
-            // Only the details changed, so the tree stays where it is.
+            // Only the details changed, so the tree stays where it is. A dialog that closes gives
+            // the focus back by itself, to where someone came from.
             if s.route is .Item { .. } { c.focus(details_id()) }
-            else { c.focus_target(.Select("a[href=\"${web.Route.href(from)}\"]")) }
             return
         }
+    }
+    if s.route is .All {
+        // Back to the card that someone came from, not to the top.
+        if owner(from) is .Some(one) { c.focus_target(.Select("a[href=\"${web.Route.href(one)}\"]")); return }
     }
     // As if the browser had opened a new page.
     c.scroll_to(0.0, 0.0)

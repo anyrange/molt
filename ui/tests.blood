@@ -167,6 +167,11 @@ test "a part of the tree opens its details, and Escape closes them" {
     // A pod that a rollout replaced while someone looked at it.
     t.emit_route("/apps/s/web/web-1-gone")
     assert t.render_html().contains("No longer exists")
+    // It keeps its content while it slides out.
+    t.emit_route("/apps/s/web")
+    assert t.render_html().contains("No longer exists")
+    t.send(.Shut)
+    assert !t.render_html().contains("No longer exists")
 }
 
 test "a revision is as healthy as its worst pod" {

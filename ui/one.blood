@@ -1,7 +1,8 @@
 /// The page of one Deployment: what is wrong, what runs, what ran before, and the details of one part.
 namespace molt.ui
 
-priv fn details_id() -> web.Id { web.Id.root().child("details") }
+priv fn drawer_id() -> web.Id { web.Id.root().child("drawer") }
+priv fn details_id() -> web.Id { drawer_id().child("details") }
 
 priv fn draw_one(s: State, space: str, name: str, item: str, mut v: web.View<Msg>) {
     let b = s.board
@@ -17,10 +18,8 @@ priv fn draw_one(s: State, space: str, name: str, item: str, mut v: web.View<Msg
     if found is .Some(a) {
         draw_strip(s, a, mut v)
         v.div(class: "notes") { v => draw_lost(s.link, mut v); draw_troubles(s, a, mut v) }
-        v.div(class: "split") { v =>
-            draw_tree(a, item, b.now, mut v)
-            if !item.is_empty() { draw_details(s, a, item, mut v) }
-        }
+        draw_tree(a, item, b.now, mut v)
+        if !s.drawer.is_empty() { draw_drawer(s, a, mut v) }
         return
     }
     v.div(class: "body") { v =>
@@ -46,10 +45,12 @@ priv fn draw_strip(s: State, a: App, mut v: web.View<Msg>) {
         }
         fact("Image status", mut v) { v =>
             v.div(class: "big") { v => draw_tag(tag_of(a), mut v) }
-            for i in a.images {
-                v.p { v =>
-                    v.span(title: i.image) { v => v.text(short_image(i.image)) }
-                    if !i.digest.is_empty() { v.code { v => v.text(short(i.digest)) }; draw_copy(s, "${i.image}@${i.digest}", "image with digest", mut v) }
+            v.ul(class: "images", role: "list") { v =>
+                for i in a.images {
+                    v.li { v =>
+                        v.code(title: i.image) { v => v.text(short_image(i.image)) }
+                        if !i.digest.is_empty() { v.code { v => v.text(short(i.digest)) }; draw_copy(s, "${i.image}@${i.digest}", "image with digest", mut v) }
+                    }
                 }
             }
             v.p { v => if a.checked == 0 { v.text("First check soon") } else { v.text(if a.problem.is_empty() { "Checked " } else { "Last tried " }); draw_time(a.checked, now, mut v) } }
@@ -108,7 +109,7 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
     v.section(key: "tree", class: "canvas", label: "What runs now") { v =>
         v.ul(class: "tree", role: "list") { v =>
             v.li { v =>
-                v.div(class: "node") { v =>
+                draw_node(a, item, HISTORY_ITEM, "${a.name}, its history", mut v) { v =>
                     draw_kind(DEPLOY, "deploy", mut v)
                     draw_name(a.name, mut v)
                     v.span(class: "marks") { v => draw_mark(a.health.icon(), a.health.label(), mut v); draw_mark(tag_of(a).icon(), tag_of(a).label(), mut v) }
@@ -120,7 +121,7 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
                         v.li { v =>
                             // An empty skin, once something new came out of it.
                             if r.set != sets[0].set { v.class("shed") }
-                            draw_node(a, item, r.set, mut v) { v =>
+                            draw_node(a, item, r.set, r.set, mut v) { v =>
                                 draw_kind(SET, "rs", mut v)
                                 draw_name(r.set, mut v)
                                 v.span(class: "marks") { v =>
@@ -144,7 +145,7 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
 }
 
 priv fn draw_pod_node(a: App, item: str, p: Pod, now: i64, mut v: web.View<Msg>) {
-    draw_node(a, item, p.name, mut v) { v =>
+    draw_node(a, item, p.name, p.name, mut v) { v =>
         draw_kind(POD, "pod", mut v)
         draw_name(p.name, mut v)
         v.span(class: "marks") { v =>
@@ -183,9 +184,9 @@ priv fn draw_more(a: App, r: Rollout, some: Vec<Pod>, mut v: web.View<Msg>) {
     }
 }
 
-priv fn draw_node(a: App, item: str, name: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
-    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: name.clone() }, class: "node", title: name) { v =>
-        if name == item { v.aria(.Current("true")) }
+priv fn draw_node(a: App, item: str, part: str, title: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: part.clone() }, class: "node", title: title) { v =>
+        if part == item { v.aria(.Current("true")) }
         body(mut v)
     }
 }
@@ -195,10 +196,12 @@ priv fn draw_mark(i: Icon, label: str, mut v: web.View<Msg>) { draw_icon(i, mut 
 
 // The details
 
-priv fn draw_details(s: State, a: App, item: str, mut v: web.View<Msg>) {
+/// Over the page, which stays as it is behind it.
+priv fn draw_drawer(s: State, a: App, mut v: web.View<Msg>) {
+    let item = s.drawer
     let now = s.board.now
-    v.aside(class: "panel", label: if item == HISTORY_ITEM { "History" } else { "Details" }) { v =>
-        v.div { v =>
+    v.el("dialog", key: "drawer", class: "drawer", label: if item == HISTORY_ITEM { "History" } else { "Details" }) { v =>
+        v.div(class: "sheet") { v =>
             if item == HISTORY_ITEM { draw_history(a, now, mut v); return }
             for r in a.rollouts {
                 if r.set == item {
@@ -207,7 +210,7 @@ priv fn draw_details(s: State, a: App, item: str, mut v: web.View<Msg>) {
                     v.dl { v =>
                         fact("Cause", mut v) { v => v.text(r.cause()) }
                         fact("Rolled out", mut v) { v => draw_time(r.at, now, mut v) }
-                        fact("ReplicaSet", mut v) { v => v.text(r.set) }
+                        fact("ReplicaSet", mut v) { v => v.code { v => v.text(r.set) } }
                     }
                     draw_change(a, r, mut v)
                     v.h3 { v => v.text("Images") }
@@ -231,6 +234,9 @@ priv fn draw_details(s: State, a: App, item: str, mut v: web.View<Msg>) {
             draw_status("idle", Health.Stopped.icon(), "No longer exists", mut v)
             v.p(class: "soft") { v => v.text("Each rollout replaces the pods, and Kubernetes drops the oldest revisions.") }
         }
+        // A click next to it closes it. The keyboard has Escape and the button for that.
+        // It comes last, so that the focus starts in the sheet.
+        v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }, class: "outside", tab: .Skip) { v => v.attr("aria-hidden", "true") }
     }
 }
 

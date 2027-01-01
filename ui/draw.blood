@@ -148,29 +148,37 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
             }
             return
         }
-        v.div(key: "apps", class: "apps") { v =>
-            v.div(class: "row names", decorative: true) { v => for name in ["Name", "Health", "Image", "Pods ready", "Last rollout"] { v.span { v => v.text(name) } } }
-            v.ul(role: "list") { v => v.each(apps, { a => "${a.space}/${a.name}" }) { a, v => draw_row(a, b.now, mut v) } }
-        }
+        v.ul(key: "apps", class: "cards", role: "list") { v => v.each(apps, { a => "${a.space}/${a.name}" }) { a, v => v.li { v => draw_card(a, b.now, mut v) } } }
     }
 }
 
-priv fn draw_row(a: App, now: i64, mut v: web.View<Msg>) {
-    v.li(class: "row") { v =>
-        v.div(class: "who") { v =>
+priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
+    v.el("article", class: "card") { v =>
+        v.header { v =>
             v.h2 { v => v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }) { v => v.text(a.name) } }
             v.p(class: "soft") { v => v.text(a.space) }
         }
-        v.div(class: "how") { v => draw_health(a.health, mut v) }
-        v.div(class: "what") { v =>
-            if a.images.is_empty() { v.p(class: "soft") { v => v.text("None to follow") }; return }
-            v.p { v => v.text("${short_image(a.images[0].image)}${if a.images.len() == 1 { "" } else { " and ${a.images.len() - 1} more" }}") }
-            // Being up to date is the normal case, so only the others say so.
-            v.p(class: "soft") { v => if tag_of(a) == .Current { v.code { v => v.text(short(a.images[0].digest)) } } else { draw_tag(tag_of(a), mut v) } }
+        v.dl { v =>
+            fact("Status", mut v) { v => v.div(class: "both") { v => draw_health(a.health, mut v); if !a.images.is_empty() { draw_tag(tag_of(a), mut v) } } }
+            fact("Image", mut v) { v =>
+                if a.images.is_empty() { v.text("None to follow"); return }
+                v.code { v => draw_path(short_image(a.images[0].image), mut v) }
+                if a.images.len() != 1 { v.text(" and ${a.images.len() - 1} more") }
+            }
+            if !a.images.is_empty() && !a.images[0].digest.is_empty() { fact("Digest", mut v) { v => v.code { v => v.text(short(a.images[0].digest)) } } }
+            fact("Pods", mut v) { v => draw_pods(a, mut v) }
+            fact("Rollout", mut v) { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
         }
-        v.div(class: "count") { v => draw_pods(a, mut v) }
-        v.div(class: "when") { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
         if why(a) is .Some(text) { v.p(key: "why", class: "why") { v => v.class(if a.health == .Failing { "bad" } else { "warn" }); v.text(text) } }
+    }
+}
+
+/// Long ones break after a slash.
+priv fn draw_path(image: str, mut v: web.View<Msg>) {
+    let parts = image.split("/")
+    for i in 0..parts.len() {
+        v.text(parts[i])
+        if i + 1 < parts.len() { v.text("/"); v.el("wbr") { _ => () } }
     }
 }
 
