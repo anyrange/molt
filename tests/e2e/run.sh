@@ -15,6 +15,8 @@ interval=3
 
 cleanup() {
   status=$?
+  # The port-forward and the open stream.
+  kill $(jobs -p) 2>/dev/null || true
   if [ $status != 0 ]; then k -n molt logs deploy/molt --tail=40 || true; fi
   if [ -n "${KEEP:-}" ]; then echo "kept: $id, KUBECONFIG=$work/kubeconfig"; return; fi
   docker rm -fv "$id-k3s" "$id-plain" "$id-registry" >/dev/null 2>&1 || true
@@ -161,7 +163,47 @@ expect yes get secret/pull -n private
 for no in "get secret/other -n private" "list secrets -n private" "get secret/pull -n public" "delete deployments.apps -n private" \
   "create deployments.apps -n private" "list deployments.apps -n outside" "patch deployments.apps -n molt" "get secrets -A" "list pods -n private"; do expect no $no; done
 
-say "SIGTERM stops molt at once"
+say "Without the page there is no port, and with it only for this machine"
+page=""
+forward() { # Sets `page` to where the running molt pod's port is on this machine.
+  : > "$work/forward.log"
+  k -n molt port-forward deploy/molt :8080 > "$work/forward.log" 2>&1 &
+  until_ok 15 grep -q "Forwarding from 127" "$work/forward.log"
+  page="http://localhost:$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\).*/\1/p' "$work/forward.log")"
+}
+forward
+! curl -fs -m 5 "$page/" >/dev/null || fail "something answers"
+! k -n molt get service molt >/dev/null 2>&1 || fail "there is a Service"
+h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.enabled=true >/dev/null
+k -n molt rollout status deploy/molt --timeout=60s >/dev/null
+forward
+until_ok 15 curl -fs "$page/"
+code() { curl -s -m 5 -o /dev/null -w '%{http_code}' "$@" || true; }
+[ "$(code -H "Host: evil.example" "$page/")" = 403 ] || fail "another name is answered"
+[ "$(code "$page/assets/page.wasm")" = 200 ] || fail "the page has no WebAssembly"
+ip="$(k -n molt get pod -l app.kubernetes.io/name=molt -o jsonpath='{.items[0].status.podIP}')"
+! docker exec "$id-k3s" wget -q -T 3 -O /dev/null "http://$ip:8080/" 2>/dev/null || fail "the page is open to the cluster"
+expect yes list pods -n private
+expect yes list replicasets.apps -n private
+for no in "get pods -n private" "list pods -n outside" "list secrets -n private" "watch pods -n private" "create pods/exec -n private"; do expect no $no; done
+
+say "The page shows a rollout and a registry error while they happen"
+curl -sN "$page/live" > "$work/live" &
+shown() { grep -q "$1" "$work/live"; }
+until_ok 15 shown '"loaded":true'
+before="$(saved public)"
+push 1.37 public/app
+until_ok 45 at public 5
+until_ok 45 runs public 1.37
+new="$(saved public)"; new="${new#*@}"
+[ "$before" != "$(saved public)" ] || fail "the saved digest is the same"
+until_ok 15 shown "\"revision\":5,\"at\":[0-9]*,\"by_molt\":true,\"images\":\[{\"image\":\"$host/public/app:latest\",\"digest\":\"$new\""
+mode error
+until_ok 45 shown "manifests/latest: HTTP 503"
+mode ok
+! grep -qE "secret|dXNlcjpzZWNyZXQ=" "$work/live" || fail "the page shows a login"
+
+say "SIGTERM stops molt at once, with someone looking at the page"
 pod="$(k -n molt get pod -o name)"
 start=$SECONDS; k -n molt delete "$pod" --wait >/dev/null
 [ $((SECONDS - start)) -lt 10 ] || fail "took $((SECONDS - start)) s"
