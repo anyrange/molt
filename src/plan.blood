@@ -20,11 +20,7 @@ pub enum Plan {
 /// changed in the spec, was pulled when its pods started, so its digest is only saved.
 pub fn plan(deployed: str, found: Vec<Found>) -> Plan {
     if found.is_empty() { return .Nothing }
-    let saved = Map.new<str, str>()
-    for entry in deployed.split(" ") {
-        let parts = entry.split("@")
-        if parts.len() == 2 { saved.insert(parts[0].clone(), parts[1].clone()) }
-    }
+    let saved = saved_digests(deployed)
     let changed = false
     for f in found {
         if saved.lookup(f.image) is .Some(digest) { if digest != f.digest { changed = true } }
@@ -32,4 +28,14 @@ pub fn plan(deployed: str, found: Vec<Found>) -> Plan {
     let now = std.text.join(["${f.image}@${f.digest}" for f in found], " ")
     if changed { return .RollOut { deployed: now } }
     if now == deployed { .Nothing } else { .Adopt { deployed: now } }
+}
+
+/// Each image's digest in what a plan saved.
+pub fn saved_digests(deployed: str) -> Map<str, str> {
+    let saved = Map.new<str, str>()
+    for entry in deployed.split(" ") {
+        let parts = entry.split("@")
+        if parts.len() == 2 { saved.insert(parts[0].clone(), parts[1].clone()) }
+    }
+    saved
 }

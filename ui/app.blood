@@ -1,0 +1,98 @@
+namespace molt.ui
+
+@derive(Eq, Show, Default, web.Wire, web.Route)
+pub enum Route {
+    @std.Default(default)
+    @web.Route("/")
+    All
+    @web.Route("/apps/{space}/{name}")
+    One { space: str, name: str }
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props { pub board: Board = Board {}, pub route: Route = .All }
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum Link {
+    @std.Default(default)
+    Connecting
+    Live
+    Lost
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub board: Board = Board {}
+    pub route: Route = .All
+    pub link: Link = .Connecting
+    /// Seconds since molt last said something.
+    pub quiet: u64 = 0
+    /// Names the connection. A new number opens a new one.
+    pub attempt: u64 = 0
+}
+
+pub enum Msg {
+    Heard(web.StreamEvent)
+    Tick
+    Went(Route)
+}
+
+priv const TICK: u64 = 5
+/// Longer than two beats, so that one late beat isn't an alarm.
+priv const TOO_QUIET: u64 = 40
+
+pub fn app() -> web.App<State, Msg, Props> {
+    web.App.from("molt", init, draw, on).listen(listen)
+}
+
+pub fn init(move p: Props) -> State {
+    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0 }
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    sub.route<Route, Msg> { move r => .Went(move r) }
+    sub.events("live-${s.attempt}", LIVE, events: [BOARD.clone(), TIME.clone()]) { move e => .Heard(move e) }
+    sub.every("tick", std.time.seconds(TICK.to_i64()), .Tick)
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Heard(event) => heard(mut s, move event)
+        .Tick => {
+            s.board.now += TICK.to_i64()
+            s.quiet += TICK
+            if s.quiet >= TOO_QUIET { s.link = .Lost; s.quiet = 0; s.attempt += 1 }
+        }
+        .Went(route) => {
+            if s.route == route { c.skip_draw(); return }
+            s.route = move route
+            c.set_title(title(s.route))
+            // As if the browser had opened a new page.
+            c.scroll_to(0.0, 0.0)
+            c.focus(heading_id())
+        }
+    }
+}
+
+priv fn heard(mut s: State, move event: web.StreamEvent) {
+    match move event {
+        .Open => { s.link = .Live; s.quiet = 0 }
+        .Event { name, data, .. } => {
+            s.link = .Live
+            s.quiet = 0
+            if name == TIME { s.board.now = std.num.parse_i64(data) ?? s.board.now }
+            else if (try std.json.decode<Board>(data)) is .Ok(board) { s.board = board.clone() }
+        }
+        .Retrying(_) | .Stopped(_) => s.link = .Lost
+    }
+}
+
+pub fn title(route: Route) -> str {
+    match route { .All => "molt", .One { space, name } => "$name in $space | molt" }
+}
+
+/// What the browser calls. The names are blood-web's.
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch(app(), op, h, arg, input, mut out)
+}

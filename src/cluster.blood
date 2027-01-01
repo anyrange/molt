@@ -7,8 +7,9 @@ pub const DEPLOYED: str = "molt/deployed"
 /// On the pods. A new value makes Kubernetes replace them.
 pub const RESTARTED: str = "molt/restarted-at"
 
-/// Talks to the Kubernetes API at `base`, with the pod's own service account.
-pub layer Cluster.Live(move base: str, move token_path: str): Cluster needs { http.Client, std.sys.Fs } {
+/// Talks to the Kubernetes API at `base`, with the pod's own service account. With `history`, each
+/// rollout also notes its digests on the pods, so that old ReplicaSets say what they ran.
+pub layer Cluster.Live(move base: str, move token_path: str, history: bool): Cluster needs { http.Client, std.sys.Fs } {
     fn deployments(space: str) -> Vec<Deployment> fails { Trouble } {
         let list = decoded<DeploymentList>(call(token_path, http.ClientRequest.get("$base/apis/apps/v1/namespaces/$space/deployments"))?)?
         let out: Vec<Deployment> = []
@@ -21,7 +22,7 @@ pub layer Cluster.Live(move base: str, move token_path: str): Cluster needs { ht
     }
     fn save(d: Deployment, deployed: str, restart: Option<str>) fails { Trouble } {
         let request = http.ClientRequest.patch("$base/apis/apps/v1/namespaces/${d.space}/deployments/${d.name}?fieldManager=molt")
-            .with_json_body(patch(d, deployed, restart))
+            .with_json_body(patch(d, deployed, restart, history))
         let request = request.with_header("Content-Type", "application/merge-patch+json") catch { _ => fail trouble("can't make the request") }
         let _ = call(token_path, request)?
     }
@@ -62,6 +63,19 @@ priv struct DeploymentList { items: Vec<DeploymentItem> = [] }
 priv fn read_deployment(item: DeploymentItem) -> Option<Deployment> {
     let .Some(policy) = item.metadata.annotations.lookup(POLICY) else { return .None }
     let pod = item.spec.template.spec
+    .Some(Deployment {
+        space: item.metadata.r#namespace.clone()
+        name: item.metadata.name.clone()
+        version: item.metadata.resource_version.clone()
+        policy
+        deployed: item.metadata.annotations.lookup(DEPLOYED) ?? ""
+        images: followed(pod)
+        pull_secrets: [s.name.clone() for s in pod.image_pull_secrets]
+    })
+}
+
+/// The images that Kubernetes pulls again whenever a pod starts.
+priv fn followed(pod: PodSpec) -> Vec<str> {
     let images: Vec<str> = []
     for list in [pod.init_containers.clone(), pod.containers.clone()] {
         for c in list {
@@ -69,15 +83,7 @@ priv fn read_deployment(item: DeploymentItem) -> Option<Deployment> {
             if c.image_pull_policy == "Always" && !images.contains(c.image) { images.push(c.image.clone()) }
         }
     }
-    .Some(Deployment {
-        space: item.metadata.r#namespace.clone()
-        name: item.metadata.name.clone()
-        version: item.metadata.resource_version.clone()
-        policy
-        deployed: item.metadata.annotations.lookup(DEPLOYED) ?? ""
-        images
-        pull_secrets: [s.name.clone() for s in pod.image_pull_secrets]
-    })
+    images
 }
 
 @derive(std.Json)
@@ -126,13 +132,14 @@ priv struct PatchSpec { template: PatchTemplate }
 @derive(std.Json)
 priv struct Patch { metadata: PatchMeta, @std.Json(omit_empty) spec: Option<PatchSpec> }
 
-priv fn patch(d: Deployment, deployed: str, restart: Option<str>) -> str {
+priv fn patch(d: Deployment, deployed: str, restart: Option<str>, history: bool) -> str {
     let mine = Map.new<str, str>()
     mine.insert(DEPLOYED.clone(), deployed.clone())
     let spec: Option<PatchSpec> = .None
     if restart is .Some(at) {
         let pods = Map.new<str, str>()
         pods.insert(RESTARTED.clone(), at.clone())
+        if history { pods.insert(DEPLOYED.clone(), deployed.clone()) }
         spec = .Some(PatchSpec { template: PatchTemplate { metadata: PodMeta { annotations: pods } } })
     }
     std.json.encode(Patch { metadata: PatchMeta { resource_version: d.version.clone(), annotations: mine }, spec })

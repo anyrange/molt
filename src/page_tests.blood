@@ -1,0 +1,72 @@
+namespace molt
+
+priv fn watched() -> Watched { Watched { spaces: ["a", "b"], interval: 60 } }
+
+test "the board has the last check of each Deployment" {
+    let desk = Desk.new(watched())
+    desk.board.apps = [ui.App { space: "a", name: "x" }, ui.App { space: "a", name: "y" }]
+    desk.check("a/x", "", 10)
+    desk.check("a/x", "HTTP 401", 20)
+    desk.check("a/x", "HTTP 401", 30)
+    desk.check("b/", "HTTP 403", 30)
+    let board = desk.view(40)
+    assert board.now == 40
+    assert board.apps[0].checked == 30 && board.apps[0].problem == "HTTP 401" && board.apps[0].problem_since == 20
+    assert board.apps[1].checked == 0 && board.apps[1].problem == ""
+    assert board.blocked == [ui.Blocked { space: "b", why: "HTTP 403" }]
+    desk.check("a/x", "", 50)
+    desk.check("b/", "", 50)
+    assert desk.view(50).apps[0].problem == "" && desk.view(50).blocked.is_empty()
+}
+
+/// Namespace `a` has one Deployment. `b` can't be read.
+priv layer HalfInventory: Inventory {
+    fn apps(space: str) -> Vec<ui.App> fails { Trouble } {
+        if space == "b" { fail trouble("HTTP 403") }
+        [ui.App { space: space.clone(), name: "x" }]
+    }
+}
+
+test "a namespace that can't be read keeps its last known Deployments" {
+    let old = Desk.new(watched())
+    old.board.apps = [ui.App { space: "a", name: "gone" }, ui.App { space: "b", name: "y" }]
+    let desk = Shared.new_mutex<Desk>(move old)
+    defer Shared.release_mutex(move desk)
+    provide { HalfInventory } { look(desk) }
+    let board = view(desk, 0)
+    assert board.loaded
+    assert [a.name.clone() for a in board.apps] == ["x", "y"]
+    assert board.blocked == [ui.Blocked { space: "b", why: "HTTP 403" }]
+}
+
+test "only names of this machine are answered" {
+    for host in ["localhost", "localhost:8080", "LOCALHOST:1", "127.0.0.1:8080", "[::1]:8080", "[::1]"] { assert is_local(host) }
+    for host in ["", "evil.example", "evil.example:8080", "localhost.evil.example", "127.0.0.1.evil.example", "localhost@evil.example", "molt.molt.svc:8080", "10.0.0.1:8080", "[::2]:8080"] { assert !is_local(host) }
+}
+
+priv fn get(server: http.TestServer, path: str, host: str) -> http.TestRes needs { http.Exchange } { server.call(http.TestReq.get(path).host(host)) }
+
+test "the page's routes" {
+    let old = Desk.new(watched())
+    old.board.loaded = true
+    old.board.apps = [ui.App { space: "a", name: "storefront" }]
+    let desk = Shared.new_mutex<Desk>(move old)
+    defer Shared.release_mutex(move desk)
+    provide { std.sys.Host, http.SseHub.Memory(.{}), Page(desk, "ui") } {
+        let server = http.TestServer.new()?
+        let all = get(server, "/", "localhost:8080")
+        assert all.status == 200 && all.body_text()?.contains("storefront")
+        // Nothing from other sites, and not inside one.
+        assert (all.header("Content-Security-Policy") ?? "").contains("default-src 'none'")
+        assert all.header("X-Frame-Options") == .Some("DENY")
+        assert get(server, "/apps/a/storefront", "localhost").body_text()?.contains("Last rollout by molt")
+        assert get(server, "/assets/page.css", "localhost").status == 200
+        assert get(server, "/assets/nothing.css", "localhost").status == 404
+        assert get(server, "/nothing", "localhost").status == 404
+        assert server.call(http.TestReq.post("/").host("localhost")).status == 405
+        for path in ["/", "/apps/a/storefront", "/live", "/assets/page.css", "/nothing"] {
+            let refused = get(server, path, "evil.example")
+            assert refused.status == 403 && !refused.body_text()?.contains("storefront")
+        }
+    }
+}

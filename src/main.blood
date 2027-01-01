@@ -3,8 +3,11 @@ namespace molt
 pub const VERSION: str = "0.1.1"
 priv const ACCOUNT: str = "/var/run/secrets/kubernetes.io/serviceaccount"
 
+/// Where the image has the page's files.
+priv const ASSETS: str = "/ui"
+
 /// Writes events to standard error, a line for each.
-priv layer Log.Stderr: std.Log needs { std.sys.Stdio } {
+pub layer Log.Stderr: std.Log needs { std.sys.Stdio } {
     fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= std.log.Level.Info.severity() }
     fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
         std.sys.Stdio.eprintln("${level.as_str()}: $msg")
@@ -24,7 +27,10 @@ priv layer ClusterRoots(move pem: str): std.sys.TlsRoots {
     }
 }
 
-priv struct Settings { spaces: Vec<str>, interval_ns: u64, api: str, ca: str }
+/// The namespaces to follow, and the seconds between polls.
+pub struct Watched { pub spaces: Vec<str>, pub interval: u64 }
+
+priv struct Settings { watched: Watched, page: Option<u16>, api: str, ca: str }
 
 priv fn settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
     let spaces = [s.trim().clone() for s in (std.sys.Env.var("MOLT_NAMESPACES") ?? "").split(",") if !s.trim().is_empty()]
@@ -32,22 +38,28 @@ priv fn settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Trouble
     let text = std.sys.Env.var("MOLT_INTERVAL") ?? "60"
     let seconds = std.num.parse_u64(text) ?? 0
     if seconds == 0 || seconds > 86_400 { fail trouble("MOLT_INTERVAL is `$text`: it must be 1 to 86400 seconds") }
+    let page: Option<u16> = .None
+    if std.sys.Env.var("MOLT_UI_PORT") is .Some(text) {
+        let port = std.num.parse_u64(text) ?? 0
+        if port == 0 || port > 65_535 { fail trouble("MOLT_UI_PORT is `$text`: it must be 1 to 65535") }
+        page = .Some(port.to_u16())
+    }
     // By address, so that the Kubernetes API doesn't depend on the cluster's DNS.
     let .Some(host) = std.sys.Env.var("KUBERNETES_SERVICE_HOST") else { fail trouble("not in a Kubernetes pod") }
     let port = std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? "443"
     let ca = std.sys.Fs.read_text("$ACCOUNT/ca.crt") catch { _ => fail trouble("can't read $ACCOUNT/ca.crt: the pod needs a service account token") }
-    Settings { spaces, interval_ns: seconds * 1_000_000_000, api: "https://${if host.contains(":") { "[$host]" } else { host }}:$port", ca }
+    Settings { watched: Watched { spaces, interval: seconds }, page, api: "https://${if host.contains(":") { "[$host]" } else { host }}:$port", ca }
 }
 
 /// Retries within a few seconds. What still fails is tried again at the next poll.
 priv fn retries() -> http.RetryConfig { http.RetryConfig.backoff(.{ attempts: 4, base_ms: 500, max_delay_ms: 5_000, max_retry_after_ms: 10_000, deadline_ms: .Some(60_000) }) }
 
-priv fn run(settings: Settings, stop: std.sys.SignalWatcher) needs { Cluster, Registry, std.sys.Clock, std.sys.Signals, std.Log } fails { std.sys.IoError } {
-    std.Log.info("molt $VERSION watches ${std.text.join(settings.spaces, ", ")} every ${settings.interval_ns / 1_000_000_000} s")
+pub fn run(watched: Watched, stop: std.sys.SignalWatcher) needs { Cluster, Registry, Checks, std.sys.Clock, std.sys.Signals, std.Log } fails { std.sys.IoError } {
+    std.Log.info("molt $VERSION watches ${std.text.join(watched.spaces, ", ")} every ${watched.interval} s")
     let notes = Notes.new()
     while true {
-        poll(settings.spaces, mut notes)
-        if std.sys.Signals.wait(stop, .Some(settings.interval_ns))? is .Some { return }
+        poll(watched.spaces, mut notes)
+        if std.sys.Signals.wait(stop, .Some(watched.interval * 1_000_000_000))? is .Some { return }
     }
 }
 
@@ -63,8 +75,16 @@ pub fn main() -> u8 {
             let config = http.ClientReactorConfig { allow_private_ips: true }
             // Two clients, as the cluster's authority has no say about registries, nor the other way around.
             provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), http.Client.Retry(retries()), Registry.Live } {
-                provide { ClusterRoots(settings.ca.clone()), tls.awslc.Live, http.Client.Reactor(config), http.Client.Retry(retries()), Cluster.Live(settings.api.clone(), "$ACCOUNT/token") } {
-                    run(settings, stop)?
+                provide { ClusterRoots(settings.ca.clone()), tls.awslc.Live, http.Client.Reactor(config), http.Client.Retry(retries()), Cluster.Live(settings.api.clone(), "$ACCOUNT/token", settings.page is .Some(_)) } {
+                    let .Some(port) = settings.page else {
+                        provide { Checks.Ignored } { run(settings.watched, stop)? }
+                        return 0
+                    }
+                    let desk = Shared.new_mutex<Desk>(Desk.new(settings.watched))
+                    defer Shared.release_mutex(move desk)
+                    provide { Checks.Kept(desk), Inventory.Live(settings.api.clone(), "$ACCOUNT/token") } {
+                        run_with_page(settings.watched, port, ASSETS, desk, stop)?
+                    }
                 }
             }
             0

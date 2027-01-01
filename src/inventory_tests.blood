@@ -1,0 +1,71 @@
+namespace molt
+
+priv const APP: str = r#"{"metadata":{"name":"app","namespace":"n","uid":"d","generation":3,"annotations":{"molt/policy":"force","molt/deployed":"a:1@sha256:new","deployment.kubernetes.io/revision":"4"}},
+    "spec":{"replicas":2,"template":{"spec":{"containers":[{"image":"a:1","imagePullPolicy":"Always"},{"image":"side:1","imagePullPolicy":"IfNotPresent"}]}}},
+    "status":{"observedGeneration":3,"replicas":2,"updatedReplicas":2,"readyReplicas":2,"conditions":[{"reason":"MinimumReplicasAvailable"},{"reason":"NewReplicaSetAvailable"}]}}"#
+
+/// A ReplicaSet of the Deployment above. `notes` are the annotations on its pods.
+priv fn set(revision: u64, notes: str) -> str {
+    "{\"metadata\":{\"name\":\"app-$revision\",\"uid\":\"s$revision\",\"creationTimestamp\":\"1970-01-01T00:00:0${revision}Z\",\"annotations\":{\"deployment.kubernetes.io/revision\":\"$revision\"},\"ownerReferences\":[{\"uid\":\"d\"}]},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{$notes}},\"spec\":{\"containers\":[{\"image\":\"a:1\",\"imagePullPolicy\":\"Always\"}]}}}}"
+}
+priv fn by_molt(at: str, digest: str) -> str { "\"molt/restarted-at\":\"$at\",\"molt/deployed\":\"a:1@$digest\"" }
+
+priv fn read(deployment: str, sets: Vec<str>, pods: Vec<str>) -> Vec<ui.App> fails { std.json.Bad } {
+    let all = [std.json.decode<PodItem>(p)? for p in pods]
+    apps_of([std.json.decode<RunningDeployment>(deployment)?], [std.json.decode<ReplicaSet>(s)? for s in sets], all)
+}
+
+test "rollouts come from ReplicaSets, and only molt's own have its name on them" {
+    let sets: Vec<str> = [
+        set(4, by_molt("1970-01-01T00:02:00Z", "sha256:new"))
+        set(1, "")
+        // A user changed something else, and Kubernetes copied the notes of molt's rollout before it.
+        set(3, by_molt("1970-01-01T00:01:00Z", "sha256:old"))
+        set(2, by_molt("1970-01-01T00:01:00Z", "sha256:old"))
+    ]
+    let apps = read(APP, sets, [])?
+    assert apps.len() == 1
+    let a = apps[0]
+    assert a.space == "n" && a.name == "app" && a.ready == 2 && a.wanted == 2 && a.health == .Ready
+    assert a.images == [ui.Tagged { image: "a:1", digest: "sha256:new" }]
+    assert [r.revision for r in a.rollouts] == [4, 3, 2, 1]
+    assert [r.by_molt for r in a.rollouts] == [true, false, true, false]
+    assert [r.at for r in a.rollouts] == [120, 3, 60, 1]
+    assert [r.images[0].digest.clone() for r in a.rollouts] == ["sha256:new", "", "sha256:old", ""]
+}
+
+test "only followed Deployments show" {
+    assert read(APP.replace("molt/policy", "other/policy"), [], [])?.is_empty()
+}
+
+priv fn pod(status: str) -> ui.Pod fails { std.json.Bad } {
+    pod_of(std.json.decode<PodItem>("{\"metadata\":{\"name\":\"p\"},\"status\":$status}")?)
+}
+
+test "pods say what is wrong, as kubectl does" {
+    let p = pod(r#"{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":2,"state":{"running":{}}}]}"#)?
+    assert p.ready && p.status == "Running" && p.restarts == 2
+    let p = pod(r#"{"phase":"Running","containerStatuses":[{"ready":false,"restartCount":5,"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}"#)?
+    assert !p.ready && p.status == "CrashLoopBackOff"
+    let p = pod(r#"{"phase":"Pending","initContainerStatuses":[{"ready":false,"state":{"waiting":{"reason":"ImagePullBackOff"}}}],"containerStatuses":[{"ready":false,"state":{"waiting":{"reason":"PodInitializing"}}}]}"#)?
+    assert p.status == "ImagePullBackOff"
+    assert pod(r#"{"phase":"Pending"}"#)?.status == "Pending"
+    assert pod(r#"{"phase":"Failed","reason":"Evicted"}"#)?.status == "Evicted"
+}
+
+/// The Deployment's health with a part of it replaced.
+priv fn health(from: str, to: str) -> ui.Health fails { std.json.Bad } { read(APP.replace(from, to), [set(4, "")], [])?[0].health }
+
+test "health of a Deployment" {
+    assert health("\"replicas\":2,\"template\"", "\"replicas\":0,\"template\"")? == .Stopped
+    assert health("\"observedGeneration\":3", "\"observedGeneration\":2")? == .Rolling
+    assert health("\"updatedReplicas\":2", "\"updatedReplicas\":1")? == .Rolling
+    assert health("\"readyReplicas\":2", "\"readyReplicas\":1")? == .Failing
+    // All old pods can be gone before the first new one is ready.
+    assert health("2,\"conditions\":[{\"reason\":\"MinimumReplicasAvailable\"},{\"reason\":\"NewReplicaSetAvailable\"}]", "0,\"conditions\":[{\"reason\":\"ReplicaSetUpdated\"}]")? == .Rolling
+    assert health("NewReplicaSetAvailable", "ProgressDeadlineExceeded")? == .Failing
+    // New pods that can't start keep a rollout open, but waiting won't help.
+    let stuck = r#"{"metadata":{"name":"p","ownerReferences":[{"uid":"s4"}]},"status":{"phase":"Pending","containerStatuses":[{"ready":false,"state":{"waiting":{"reason":"ImagePullBackOff"}}}]}}"#
+    let a = read(APP.replace("\"updatedReplicas\":2", "\"updatedReplicas\":1"), [set(4, "")], [stuck])?[0].clone()
+    assert a.health == .Failing && a.rollouts[0].pods[0].status == "ImagePullBackOff"
+}

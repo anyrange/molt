@@ -1,0 +1,180 @@
+/// What the page shows of the cluster. The poll doesn't need any of this.
+namespace molt
+
+pub shareable service Inventory {
+    /// The Deployments of a namespace that have a policy annotation, with their rollouts and pods.
+    fn apps(space: str) -> Vec<ui.App> fails { Trouble }
+}
+
+pub layer Inventory.Live(move base: str, move token_path: str): Inventory needs { http.Client, std.sys.Fs } {
+    fn apps(space: str) -> Vec<ui.App> fails { Trouble } {
+        // Owners first, so that a rollout that starts in between isn't missing its parent.
+        let deployments = decoded<Listed<RunningDeployment>>(call(token_path, http.ClientRequest.get("$base/apis/apps/v1/namespaces/$space/deployments"))?)?
+        let sets = decoded<Listed<ReplicaSet>>(call(token_path, http.ClientRequest.get("$base/apis/apps/v1/namespaces/$space/replicasets"))?)?
+        let pods = decoded<Listed<PodItem>>(call(token_path, http.ClientRequest.get("$base/api/v1/namespaces/$space/pods"))?)?
+        apps_of(deployments.items, sets.items, pods.items)
+    }
+}
+
+/// The page shows this many rollouts of a Deployment. Kubernetes keeps 10 old ones by default.
+priv const ROLLOUTS: u64 = 11
+priv const REVISION: str = "deployment.kubernetes.io/revision"
+
+@derive(std.Json)
+priv struct Listed<T> { items: Vec<T> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Owned {
+    name: str = ""
+    r#namespace: str = ""
+    uid: str = ""
+    generation: i64 = 0
+    creation_timestamp: str = ""
+    deletion_timestamp: str = ""
+    annotations: Map<str, str> = Map.new()
+    owner_references: Vec<Owner> = []
+}
+@derive(std.Json)
+priv struct Owner { uid: str = "" }
+
+@derive(std.Json)
+priv struct NotedPod { annotations: Map<str, str> = Map.new() }
+@derive(std.Json)
+priv struct NotedTemplate { metadata: NotedPod = NotedPod {}, spec: PodSpec = PodSpec {} }
+
+@derive(std.Json)
+priv struct RunningSpec { replicas: u64 = 1, template: NotedTemplate = NotedTemplate {} }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RunningStatus { observed_generation: i64 = 0, replicas: u64 = 0, updated_replicas: u64 = 0, ready_replicas: u64 = 0, conditions: Vec<Condition> = [] }
+@derive(std.Json)
+priv struct Condition { reason: str = "" }
+@derive(std.Json)
+priv struct RunningDeployment { metadata: Owned = Owned {}, spec: RunningSpec = RunningSpec {}, status: RunningStatus = RunningStatus {} }
+
+@derive(std.Json)
+priv struct ReplicaSetSpec { template: NotedTemplate = NotedTemplate {} }
+@derive(std.Json)
+priv struct ReplicaSet { metadata: Owned = Owned {}, spec: ReplicaSetSpec = ReplicaSetSpec {} }
+
+@derive(std.Json)
+priv struct Reason { reason: str = "" }
+@derive(std.Json)
+priv struct ContainerState { waiting: Option<Reason> = .None, terminated: Option<Reason> = .None }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ContainerStatus { ready: bool = false, restart_count: u64 = 0, state: ContainerState = ContainerState {} }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PodStatus { phase: str = "", reason: str = "", container_statuses: Vec<ContainerStatus> = [], init_container_statuses: Vec<ContainerStatus> = [] }
+@derive(std.Json)
+priv struct PodItem { metadata: Owned = Owned {}, status: PodStatus = PodStatus {} }
+
+priv fn apps_of(deployments: Vec<RunningDeployment>, sets: Vec<ReplicaSet>, pods: Vec<PodItem>) -> Vec<ui.App> {
+    let out: Vec<ui.App> = []
+    for d in deployments {
+        if !d.metadata.annotations.contains(POLICY) { continue }
+        let saved = d.metadata.annotations.lookup(DEPLOYED) ?? ""
+        let images = tagged(d.spec.template.spec, saved)
+        let rollouts = rollouts_of(d, [s.clone() for s in sets if owns(d.metadata, s.metadata)], images, pods)
+        out.push(ui.App {
+            space: d.metadata.r#namespace.clone()
+            name: d.metadata.name.clone()
+            images
+            health: health_of(d, rollouts)
+            ready: d.status.ready_replicas
+            wanted: d.spec.replicas
+            rollouts
+        })
+    }
+    out.sort_by({ (a: ui.App, b: ui.App) -> Ordering => a.name.cmp(b.name) })
+    out
+}
+
+priv fn owns(owner: Owned, child: Owned) -> bool {
+    for o in child.owner_references { if o.uid == owner.uid { return true } }
+    false
+}
+
+/// The images that molt follows, with their digests as an annotation has them.
+priv fn tagged(pod: PodSpec, saved: str) -> Vec<ui.Tagged> {
+    let digests = saved_digests(saved)
+    [ui.Tagged { image: image.clone(), digest: digests.lookup(image) ?? "" } for image in followed(pod)]
+}
+
+/// Newest first. A ReplicaSet copies the annotations of the Deployment's pods, so one that someone
+/// else caused still has the time of molt's last rollout. Only a later time than in all earlier
+/// revisions is molt's doing.
+priv fn rollouts_of(d: RunningDeployment, move sets: Vec<ReplicaSet>, now: Vec<ui.Tagged>, pods: Vec<PodItem>) -> Vec<ui.Rollout> {
+    sets.sort_by({ (a: ReplicaSet, b: ReplicaSet) -> Ordering => revision(a.metadata).cmp(revision(b.metadata)) })
+    let out: Vec<ui.Rollout> = []
+    let last: i64 = 0
+    for s in sets {
+        let notes = s.spec.template.metadata.annotations
+        let restarted = seconds(notes.lookup(RESTARTED) ?? "")
+        let by_molt = restarted > last
+        last = std.num.max(last, restarted)
+        // The digests in a copied annotation can be older than what the pods really run.
+        let images = tagged(s.spec.template.spec, if by_molt { notes.lookup(DEPLOYED) ?? "" } else { "" })
+        if revision(s.metadata) == revision(d.metadata) { images = now.clone() }
+        let mine = [pod_of(p) for p in pods if owns(s.metadata, p.metadata)]
+        mine.sort_by({ (a: ui.Pod, b: ui.Pod) -> Ordering => a.name.cmp(b.name) })
+        out.push(ui.Rollout {
+            set: s.metadata.name.clone()
+            revision: revision(s.metadata)
+            at: if by_molt { restarted } else { seconds(s.metadata.creation_timestamp) }
+            by_molt
+            images
+            pods: mine
+        })
+    }
+    out.reverse()
+    out.truncate(ROLLOUTS)
+    out
+}
+
+priv fn revision(of: Owned) -> u64 { std.num.parse_u64(of.annotations.lookup(REVISION) ?? "") ?? 0 }
+
+/// 0 for a time that can't be read.
+priv fn seconds(text: str) -> i64 {
+    let at = std.time.parse_rfc3339(text) catch { _ => return 0 }
+    at.ns / 1_000_000_000
+}
+
+priv fn pod_of(p: PodItem) -> ui.Pod {
+    let s = p.status
+    let ready = !s.container_statuses.is_empty() && p.metadata.deletion_timestamp.is_empty()
+    let status = if s.reason.is_empty() { s.phase.clone() } else { s.reason.clone() }
+    let restarts: u64 = 0
+    for c in s.container_statuses {
+        if !c.ready { ready = false }
+        restarts += c.restart_count
+        if stuck(c) is .Some(why) { status = why }
+    }
+    // Until the init containers are done, the others only say that they wait.
+    for c in s.init_container_statuses { if !c.ready { if stuck(c) is .Some(why) { status = why } } }
+    if !p.metadata.deletion_timestamp.is_empty() { status = "Terminating" }
+    ui.Pod { name: p.metadata.name.clone(), status, ready, restarts }
+}
+
+priv fn stuck(c: ContainerStatus) -> Option<str> {
+    if c.state.waiting is .Some(w) { return .Some(w.reason.clone()) }
+    if c.state.terminated is .Some(t) { return .Some(t.reason.clone()) }
+    .None
+}
+
+priv fn health_of(d: RunningDeployment, rollouts: Vec<ui.Rollout>) -> ui.Health {
+    let s = d.status
+    if d.spec.replicas == 0 { return .Stopped }
+    // Kubernetes says this once all pods of a rollout have been ready, and until the next one.
+    let arrived = false
+    for c in s.conditions {
+        if c.reason == "ProgressDeadlineExceeded" { return .Failing }
+        if c.reason == "NewReplicaSetAvailable" { arrived = true }
+    }
+    for r in rollouts { for p in r.pods { if !p.ready && (p.status.ends_with("BackOff") || p.status.starts_with("Err") || p.status.ends_with("Error")) { return .Failing } } }
+    if s.observed_generation < d.metadata.generation || s.updated_replicas < d.spec.replicas || s.replicas > s.updated_replicas { return .Rolling }
+    if s.ready_replicas < d.spec.replicas { return if arrived { .Failing } else { .Rolling } }
+    .Ready
+}

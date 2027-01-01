@@ -14,14 +14,16 @@ priv fn Notes.fine(mut notes: Notes, about: str) needs { std.Log } {
 }
 
 /// Looks at every Deployment once. A problem with one doesn't stop the others.
-pub fn poll(spaces: Vec<str>, mut notes: Notes) needs { Cluster, Registry, std.sys.Clock, std.Log } {
+pub fn poll(spaces: Vec<str>, mut notes: Notes) needs { Cluster, Registry, Checks, std.sys.Clock, std.Log } {
     for space in spaces {
-        let all = Cluster.deployments(space) catch { Trouble { why } => { notes.problem(space, why); continue } }
+        let all = Cluster.deployments(space) catch { Trouble { why } => { notes.problem(space, why); Checks.done(space, "", why); continue } }
         notes.fine(space)
+        Checks.done(space, "", "")
         for d in all {
             let about = "${d.space}/${d.name}"
-            update(d) catch { Trouble { why } => { notes.problem(about, why); continue } }
+            update(d) catch { Trouble { why } => { notes.problem(about, why); Checks.done(d.space, d.name, why); continue } }
             notes.fine(about)
+            Checks.done(d.space, d.name, "")
         }
     }
 }

@@ -129,7 +129,7 @@ priv fn Sim.move_tag(mut s: Sim, n: u64, digest: u64) {
 
 test "any sequence of events" (seed: u64, mut t: std.Tape) {
     let state = Shared.new_mutex<Sim>(Sim { deployments: [SimDeployment { images: [0] }, SimDeployment { images: [0, 2] }] })
-    provide { std.sys.Clock.Fixed, std.Log.Null, SimCluster(state), SimRegistry(state) } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, Checks.Ignored, SimCluster(state), SimRegistry(state) } {
         let notes = Notes.new()
         for _ in 0..t.pick(30) {
             let what = t.pick(12)

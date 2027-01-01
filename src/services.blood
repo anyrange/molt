@@ -41,3 +41,13 @@ pub shareable service Cluster {
     /// the Deployment isn't at `d.version` any more.
     fn save(d: Deployment, deployed: str, restart: Option<str>) fails { Trouble }
 }
+
+/// Hears how each check went, for the page.
+pub shareable service Checks {
+    /// `name` is `""` for the namespace as a whole, and `problem` is `""` if all went well.
+    fn done(space: str, name: str, problem: str)
+}
+
+pub layer Checks.Ignored: Checks {
+    fn done(_space: str, _name: str, _problem: str) {}
+}

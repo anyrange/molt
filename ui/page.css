@@ -1,0 +1,138 @@
+:root {
+  color-scheme: light dark;
+  --ground: light-dark(#eceef3, #15171e);
+  --sheet: light-dark(#fff, #1e212a);
+  --ink: light-dark(#1b1f2a, #e7e9f0);
+  --soft: light-dark(#555c6d, #a3aabb);
+  --line: light-dark(#dde0e8, #323744);
+  --molt: light-dark(#6a3fc8, #b79cff);
+  --good: light-dark(#1a7347, #6fcc97);
+  --bad: light-dark(#b3261e, #ff9389);
+  --bad-sheet: light-dark(#fdeeec, #35201f);
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+*, ::before, ::after { box-sizing: border-box; margin: 0; }
+body {
+  background: var(--ground);
+  color: var(--ink);
+  font: 15px/1.5 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.page { max-width: 1080px; margin: auto; padding: 0 24px 64px; }
+a { color: inherit; text-underline-offset: 3px; text-decoration-color: color-mix(in oklab, currentColor 40%, transparent); }
+a:hover { text-decoration-color: currentColor; }
+:focus-visible { outline: 2px solid var(--molt); outline-offset: 3px; border-radius: 3px; }
+/* Gets the focus when the page changes, only so that screen readers start there. */
+h1:focus { outline: none; }
+code { font: 0.87em/1.5 var(--mono); }
+ul, ol { padding: 0; list-style: none; }
+
+.top { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+.brand { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; font-weight: 650; font-size: 17px; text-decoration: none; }
+.brand .strip { color: var(--molt); }
+
+h1 { font-size: 30px; line-height: 1.2; font-weight: 650; letter-spacing: -0.02em; margin-top: 24px; overflow-wrap: anywhere; text-wrap: balance; }
+h2 { font-size: 15px; font-weight: 650; margin: 36px 0 10px; }
+.lead { margin-top: 6px; color: var(--soft); }
+
+/* A word with a mark before it. The marks differ in shape, not only in colour. */
+.state, .link { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.state::before, .link::before { content: ""; flex: none; width: 9px; height: 9px; border: 2px solid currentColor; border-radius: 50%; }
+.ready, .live { color: var(--good); }
+.ready::before, .live::before { background: currentColor; }
+.rolling, .waiting { color: var(--molt); }
+.rolling::before { border-right-color: transparent; animation: turn 1.2s linear infinite; }
+.failing, .lost { color: var(--bad); }
+.failing::before, .lost::before { background: currentColor; border-radius: 1px; rotate: 45deg; }
+.stopped, .wait { color: var(--soft); }
+.stopped::before { height: 0; border-width: 0 0 2px; border-radius: 0; }
+@keyframes turn { to { rotate: 1turn; } }
+
+.notice { margin-top: 20px; padding: 12px 16px; border-radius: 8px; background: var(--bad-sheet); border: 1px solid color-mix(in oklab, var(--bad) 35%, transparent); overflow-wrap: anywhere; }
+.notice strong { color: var(--bad); }
+pre { margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.image { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; min-width: 0; }
+.ref { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.digest { display: inline-flex; align-items: center; gap: 8px; color: var(--soft); min-width: 0; }
+.strip { flex: none; height: 14px; width: auto; }
+.strip path { stroke: currentColor; stroke-width: 2; }
+
+.apps { background: var(--sheet); border-radius: 10px; }
+.apps > li {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.7fr) 130px 170px;
+  gap: 2px 20px;
+  padding: 14px 18px;
+}
+.apps > li + li { border-top: 1px solid var(--line); }
+.apps > li:hover { background: color-mix(in oklab, var(--molt) 6%, transparent); }
+.apps > li:first-child { border-radius: 10px 10px 0 0; }
+.apps > li:last-child { border-radius: 0 0 10px 10px; }
+.apps > li:only-child { border-radius: 10px; }
+.name { display: block; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
+/* The whole row opens the Deployment. */
+.name::after { content: ""; position: absolute; inset: 0; }
+.name:focus-visible { outline: none; }
+.apps > li:has(.name:focus-visible) { outline: 2px solid var(--molt); outline-offset: -2px; }
+.apps .state { font-size: 14px; }
+.apps .image { display: block; }
+.apps .image + .image { margin-top: 6px; }
+.apps .ref { display: block; }
+.pods, .when { color: var(--soft); }
+.why { grid-column: 1 / -1; margin-top: 6px; color: var(--bad); font-size: 14px; overflow-wrap: anywhere; }
+
+.recent li { display: grid; grid-template-columns: 110px minmax(0, 1fr) auto; gap: 4px 20px; padding: 8px 0; }
+.recent li + li { border-top: 1px solid var(--line); }
+.recent time { color: var(--soft); }
+.recent a { overflow-wrap: anywhere; justify-self: start; }
+.recent .what { display: flex; flex-wrap: wrap; gap: 4px 20px; }
+.none { color: var(--soft); }
+
+.ghosts div { height: 72px; margin-top: 10px; border-radius: 10px; background: var(--sheet); animation: wait 1.6s ease-in-out infinite alternate; }
+@keyframes wait { to { opacity: 0.45; } }
+.empty { margin-top: 24px; padding: 20px; border-radius: 10px; background: var(--sheet); }
+
+.back a { display: inline-flex; align-items: center; min-height: 44px; color: var(--soft); }
+.back + h1 { margin-top: 4px; }
+.facts { display: flex; flex-wrap: wrap; gap: 12px 48px; margin-top: 24px; }
+.facts dt { color: var(--soft); font-size: 14px; }
+.facts dd { font-weight: 550; }
+section > .image { padding: 12px 18px; background: var(--sheet); border-radius: 10px; }
+section > .image + .image { margin-top: 8px; }
+section > .image code { overflow-wrap: anywhere; }
+section > .image .digest { flex-basis: 100%; align-items: start; }
+section > .image .strip { margin-top: 2px; }
+
+/* Each revision hangs on one line, and its pods hang on the revision. */
+.tree > li { position: relative; padding: 0 0 24px 28px; }
+.tree > li::before { content: ""; position: absolute; left: 0; top: 6px; width: 11px; height: 11px; border: 2px solid var(--soft); border-radius: 50%; background: var(--ground); z-index: 1; }
+.tree > li::after { content: ""; position: absolute; left: 5px; top: 8px; bottom: -8px; border-left: 1px solid var(--line); }
+.tree > li:last-child::after { display: none; }
+.tree > .running::before { border-color: var(--molt); background: var(--molt); }
+.set { display: flex; flex-wrap: wrap; gap: 0 14px; }
+.set time, .tree .id { color: var(--soft); }
+.tree .id { font-size: 14px; overflow-wrap: anywhere; }
+.podlist { margin-top: 10px; background: var(--sheet); border-radius: 8px; }
+.podlist li { display: grid; grid-template-columns: 170px minmax(0, 1fr) auto; gap: 0 16px; padding: 8px 14px; }
+.podlist li + li { border-top: 1px solid var(--line); }
+.podlist code { overflow-wrap: anywhere; }
+.restarts { color: var(--bad); }
+
+@media (width < 760px) {
+  .page { padding: 0 16px 48px; }
+  h1 { font-size: 25px; margin-top: 12px; }
+  .apps > li { grid-template-columns: minmax(0, 1fr) auto; }
+  .apps .who { grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 12px; }
+  .apps .what { grid-column: 1 / -1; }
+  .recent li { grid-template-columns: minmax(0, 1fr) auto; }
+  .recent .what { grid-column: 1 / -1; }
+  .recent time { order: 1; }
+  .recent a { order: 0; }
+  .recent .what { order: 2; }
+  .podlist li { grid-template-columns: minmax(0, 1fr) auto; }
+  .podlist code { grid-column: 1 / -1; grid-row: 2; }
+}
+@media (prefers-reduced-motion: reduce) { *, ::before { animation: none !important; } }
+@media (forced-colors: active) { .state::before, .link::before { forced-color-adjust: none; } }

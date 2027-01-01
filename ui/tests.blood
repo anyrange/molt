@@ -1,0 +1,64 @@
+namespace molt.ui
+
+test "times and digests are short" {
+    assert ago(100, 105) == "just now"
+    // A clock that went backwards.
+    assert ago(100, 90) == "just now"
+    assert ago(0, 90) == "90 s ago" && ago(0, 120) == "2 min ago" && ago(0, 7200) == "2 h ago" && ago(0, 172_800) == "2 days ago"
+    assert short("sha256:0123456789abcdef") == "0123456789ab"
+    assert short("") == "" && short("sha256:ab") == "ab" && short("ééééééééé") == "éééééé"
+}
+
+test "the headline says whether someone has to look" {
+    let fine = App { space: "s", name: "fine" }
+    let rolling = App { space: "s", name: "rolling", health: .Rolling }
+    let broken = App { space: "s", name: "broken", problem: "HTTP 401" }
+    assert summary(Board {}) == "Reading the cluster"
+    assert summary(Board { loaded: true }) == "Nothing to follow yet"
+    assert summary(Board { loaded: true, blocked: [Blocked { space: "s", why: "x" }] }) == "Can't read the cluster"
+    assert summary(Board { loaded: true, apps: [fine.clone()] }) == "1 Deployment, up to date"
+    assert summary(Board { loaded: true, apps: [fine.clone(), rolling.clone()] }) == "Rolling out 1 of 2 Deployments"
+    assert summary(Board { loaded: true, apps: [fine, rolling, broken] }) == "1 of 3 Deployments needs attention"
+}
+
+priv fn board(name: str) -> Board { Board { now: 100, loaded: true, interval: 60, spaces: ["s"], apps: [App { space: "s", name: name.clone(), checked: 50 }] } }
+
+test "the page follows the stream, and says when it lost it" {
+    let t = web.TestApp.new(app(), Props { board: board("before") })?
+    assert t.state().link == .Connecting
+    t.emit_event("live-0", .Open)
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(board("after")) })
+    assert t.state().link == .Live
+    assert t.render_html().contains("after") && !t.render_html().contains("before")
+    t.emit_event("live-0", .Event { id: "", name: TIME.clone(), data: "150" })
+    assert t.state().board.now == 150
+    // Nothing readable changes nothing.
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: "{" })
+    assert t.state().board.apps[0].name == "after"
+
+    t.emit_event("live-0", .Retrying(1))
+    assert t.render_html().contains("No connection to molt.") && t.render_html().contains("after")
+    t.emit_event("live-0", .Open)
+    assert !t.render_html().contains("No connection to molt.")
+
+    // A connection that died without a word.
+    for _ in 0..8 { t.tick("tick") }
+    assert t.state().link == .Lost && t.state().attempt == 1
+    t.emit_event("live-1", .Open)
+    assert t.state().link == .Live
+}
+
+test "what the cluster says can't become markup" {
+    let evil = "<img src=x onerror=alert(1)>\"'"
+    let tagged = Tagged { image: evil.clone(), digest: evil.clone() }
+    let a = App {
+        space: evil.clone(), name: evil.clone(), images: [tagged.clone()], problem: evil.clone()
+        rollouts: [Rollout { set: evil.clone(), revision: 1, by_molt: true, images: [tagged], pods: [Pod { name: evil.clone(), status: evil.clone() }] }]
+    }
+    let board = Board { loaded: true, spaces: [evil.clone()], blocked: [Blocked { space: evil.clone(), why: evil.clone() }], apps: [a] }
+    for route in [Route.All, Route.One { space: evil.clone(), name: evil.clone() }, Route.One { space: evil.clone(), name: "gone" }] {
+        let html = web.TestApp.new(app(), Props { board: board.clone(), route: route.clone() })?.render_html()
+        assert html.contains("&lt;img") && !html.contains("<img")
+        assert !html.contains("alert(1)>\"")
+    }
+}

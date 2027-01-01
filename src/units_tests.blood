@@ -72,6 +72,7 @@ test "Deployments" {
     assert d.space == "n" && d.name == "on" && d.policy == "force" && d.deployed == ""
     assert d.images == ["a:1", "b:1"]
     assert d.pull_secrets == ["ghcr"]
-    assert patch(d, "x", .None) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}}}"#
-    assert patch(d, "x", .Some("t")) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}},"spec":{"template":{"metadata":{"annotations":{"molt/restarted-at":"t"}}}}}"#
+    assert patch(d, "x", .None, true) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}}}"#
+    assert patch(d, "x", .Some("t"), true) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}},"spec":{"template":{"metadata":{"annotations":{"molt/restarted-at":"t","molt/deployed":"x"}}}}}"#
+    assert patch(d, "x", .Some("t"), false) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}},"spec":{"template":{"metadata":{"annotations":{"molt/restarted-at":"t"}}}}}"#
 }
