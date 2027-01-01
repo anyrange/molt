@@ -23,9 +23,6 @@ priv const TAGS: [Tag; 3] = [.Current, .Failed, .Unchecked]
 priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
         v.link("/", class: "brand", label: "molt, all applications") { v => draw_icon(MARK, mut v); v.text("molt") }
-        v.nav(class: "nav", label: "Pages") { v =>
-            v.link("/") { v => if s.route is .All { v.aria(.Current("page")) }; draw_icon(LIST, mut v); v.span(class: "text") { v => v.text("Applications") } }
-        }
         if s.route is .All { if !s.board.apps.is_empty() { draw_filters(s, mut v) } } else { draw_places(s, mut v) }
     }
 }
@@ -59,7 +56,6 @@ priv fn draw_pick(s: State, p: Pick, mut v: web.View<Msg>) {
     let (key, text) = match p { .Health(h) => ("health-${h.class()}", h.label()), .Image(t) => ("image-${t.class()}", t.label()), .Space(space) => ("in-$space", space.clone()) }
     v.label { v =>
         v.checkbox(key, "", s.picks.contains(p)) { on => .Picked(p.clone(), on) }
-        match p { .Health(h) => draw_icon(h.icon(), mut v), .Image(t) => draw_icon(t.icon(), mut v), .Space(_) => () }
         v.span(class: "text") { v => v.text(text) }
         v.span(class: "number") { v => v.text("${[1u64 for a in s.board.apps if fits(a, p)].len()}") }
     }
@@ -94,8 +90,8 @@ priv fn draw_places(s: State, mut v: web.View<Msg>) {
 priv fn draw_lost(link: Link, mut v: web.View<Msg>) {
     if link != .Lost { return }
     v.div(key: "lost", class: "notice", role: "alert") { v =>
-        v.h2 { v => v.text("No connection to molt") }
-        v.p { v => v.text("This is what it last said. The page keeps trying; check that your port-forward still runs.") }
+        draw_icon(Tag.Failed.icon(), mut v)
+        v.p { v => v.strong { v => v.text("No connection to molt") }; v.text(" Trying again. Check that your port-forward still runs.") }
     }
 }
 
@@ -126,8 +122,8 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
         if !b.loaded { draw_loading(mut v); return }
         v.each(b.blocked, { x => "blocked-${x.space}" }) { stuck, v =>
             v.div(class: "notice") { v =>
-                v.h2 { v => v.text("Can't read namespace ${stuck.space}") }
-                v.p { v => v.text(blocked_text(stuck.why)) }
+                draw_icon(Tag.Failed.icon(), mut v)
+                v.p { v => v.strong { v => v.text("Can't read namespace ${stuck.space}") }; v.text(" ${blocked_text(stuck.why)}") }
                 v.details(key: "full") { v => v.summary { v => v.text("Full error") }; v.pre { v => v.code { v => v.text(stuck.why) } } }
             }
         }
@@ -161,10 +157,9 @@ priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
                 v.code { v => draw_path(short_image(a.images[0].image), mut v) }
                 if a.images.len() != 1 { v.text(" and ${a.images.len() - 1} more") }
             }
-            if !a.images.is_empty() && !a.images[0].digest.is_empty() { fact("Digest", mut v) { v => v.code { v => v.text(short(a.images[0].digest)) } } }
             fact("Rollout", mut v) { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
         }
-        if why(a) is .Some(text) { v.p(key: "why", class: "why") { v => v.class(if a.health == .Failing { "bad" } else { "warn" }); v.text(text) } }
+        if why(a) is .Some(text) { v.p(key: "why", class: "why") { v => v.text(text) } }
     }
 }
 

@@ -39,8 +39,9 @@ priv fn draw_strip(s: State, a: App, mut v: web.View<Msg>) {
         fact("App health", mut v) { v =>
             v.div(class: "big") { v => draw_health(a.health, mut v) }
             v.p { v =>
-                draw_pods(a, mut v)
-                if a.wanted != 0 { v.text(if a.health == .Rolling && !a.rollouts.is_empty() { " pods ready, ${ready_in(a.rollouts[0])} replaced" } else { " pods ready" }) }
+                if a.wanted == 0 { v.text("No pods"); return }
+                v.text("${a.ready} of ${a.wanted} pods ready")
+                if a.health == .Rolling && !a.rollouts.is_empty() { v.text(", ${ready_in(a.rollouts[0])} replaced") }
             }
         }
         fact("Image status", mut v) { v =>
@@ -113,7 +114,7 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
                     draw_kind(DEPLOY, "deploy", mut v)
                     draw_name(a.name, mut v)
                     v.span(class: "marks") { v => draw_mark(a.health.icon(), a.health.label(), mut v); draw_mark(tag_of(a).icon(), tag_of(a).label(), mut v) }
-                    v.span(class: "badges") { v => draw_badge("${a.ready}/${a.wanted} ready", mut v) }
+                    draw_badge("${a.ready} of ${a.wanted}", mut v)
                 }
                 if sets.is_empty() { return }
                 v.ul(role: "list") { v =>
@@ -128,7 +129,7 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
                                     draw_mark(r.health().icon(), r.health().label(), mut v)
                                     if sets.len() > 1 { v.span { v => v.text(if r.set == sets[0].set { "New" } else { "Being replaced" }) } }
                                 }
-                                v.span(class: "badges") { v => draw_badge(age(r.at, now), mut v); draw_badge("rev:${r.revision}", mut v) }
+                                draw_badge("Revision ${r.revision}", mut v)
                             }
                             if r.pods.is_empty() { return }
                             let some = few(r, item)
@@ -152,11 +153,8 @@ priv fn draw_pod_node(a: App, item: str, p: Pod, now: i64, mut v: web.View<Msg>)
             draw_mark(p.health().icon(), p.health().label(), mut v)
             v.span(class: p.health().class()) { v => v.text(p.says()) }
         }
-        v.span(class: "badges") { v =>
-            draw_badge(age(p.at, now), mut v)
-            if p.restarts != 0 { draw_badge(count(p.restarts, "restart"), mut v) }
-            draw_badge("${[1u64 for c in p.containers if c.ready].len()}/${p.containers.len()}", mut v)
-        }
+        // One thing is enough here. The details have the rest.
+        draw_badge(if p.restarts != 0 { count(p.restarts, "restart") } else { age(p.at, now) }, mut v)
     }
 }
 
@@ -191,7 +189,7 @@ priv fn draw_node(a: App, item: str, part: str, title: str, mut v: web.View<Msg>
     }
 }
 priv fn draw_kind(i: Icon, name: str, mut v: web.View<Msg>) { v.span(class: "kind") { v => draw_icon(i, mut v); v.text(name) } }
-priv fn draw_badge(text: str, mut v: web.View<Msg>) { v.span { v => v.text(text) } }
+priv fn draw_badge(text: str, mut v: web.View<Msg>) { v.span(class: "badge") { v => v.text(text) } }
 priv fn draw_mark(i: Icon, label: str, mut v: web.View<Msg>) { draw_icon(i, mut v); v.span(class: "hidden") { v => v.text(label) } }
 
 // The details
