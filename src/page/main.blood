@@ -1,0 +1,46 @@
+/// molt with its page.
+namespace molt.page
+
+/// Where the image has the page's files.
+priv const ASSETS: str = "/ui"
+
+/// A password this long can't be guessed over the network. So there is no limit on wrong ones, which
+/// would let anyone keep the real user out.
+priv const LEAST: u64 = 16
+
+priv struct Settings { port: u16, public: str, user: str, password: std.Redacted<str> }
+
+priv fn settings() -> Settings needs { std.sys.Env } fails { molt.Trouble } {
+    let text = std.sys.Env.var("MOLT_UI_PORT") ?? "8080"
+    let port = std.num.parse_u64(text) ?? 0
+    if port == 0 || port > 65_535 { fail molt.trouble("MOLT_UI_PORT is `$text`: it must be 1 to 65535") }
+    let password = std.sys.Env.var("MOLT_UI_PASSWORD") ?? ""
+    if password.len() < LEAST { fail molt.trouble("MOLT_UI_PASSWORD has ${password.len()} characters: it must have at least $LEAST") }
+    Settings { port: port.to_u16(), public: std.sys.Env.var("MOLT_UI_HOST") ?? "", user: std.sys.Env.var("MOLT_UI_USER") ?? "admin", password: std.Redacted.new(move password) }
+}
+
+/// The same as molt's own, with the page beside it.
+pub fn main() -> u8 {
+    provide { std.sys.Host, molt.Log.Stderr } {
+        try {
+            let all = molt.settings()?
+            let mine = settings()?
+            let stop = std.sys.Signals.open([.Term, .Int])?
+            defer std.sys.Signals.close(move stop)?
+            let config = http.ClientReactorConfig { allow_private_ips: true }
+            let desk = Shared.new_mutex<Desk>(Desk.new(all.watched))
+            defer Shared.release_mutex(move desk)
+            let door = Shared.new_mutex<Door>(Door.new(mine.user, std.Redacted.new(mine.password.expose().to_owned())))
+            defer Shared.release_mutex(move door)
+            provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), http.Client.Retry(molt.retries()), molt.Registry.Live } {
+                provide { molt.ClusterRoots(all.ca.clone()), tls.awslc.Live, http.Client.Reactor(config), http.Client.Retry(molt.retries()), molt.Cluster.Live(all.api.clone(), molt.TOKEN.clone(), true), Inventory.Live(all.api.clone(), molt.TOKEN.clone()), Kept(desk) } {
+                    run_with_page(all.watched, mine.port, mine.public, ASSETS, desk, door, stop)?
+                }
+            }
+            0
+        } catch {
+            molt.Trouble { why } => { std.Log.error(why); 1 }
+            std.sys.IoError { path, kind } => { std.Log.error("$path: $kind"); 1 }
+        }
+    }
+}

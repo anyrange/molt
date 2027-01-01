@@ -1,0 +1,115 @@
+/// Small pieces that both pages use: icons, pods, times.
+namespace molt.ui
+
+/// The states differ in shape and name, not only in colour.
+pub struct Icon { priv class: str, priv path: str }
+
+priv const DEPLOY: Icon = Icon { class: "line", path: "M13.3 8.6A5.4 5.4 0 1 1 11.6 4M12 1.2V4.6H8.6" }
+priv const SET: Icon = Icon { class: "line", path: "M2 5.5h8.5V14H2ZM5.5 5.5V2H14v8.5h-3.5" }
+priv const POD: Icon = Icon { class: "line", path: "M8 1.5 13.8 4.7v6.6L8 14.5 2.2 11.3V4.7ZM2.2 4.7 8 8l5.8-3.3M8 8v6.5" }
+priv const SERVICE: Icon = Icon { class: "line", path: "M6 2h4v3.5H6ZM1.5 10.5h4V14h-4ZM10.5 10.5h4V14h-4ZM8 5.5V8M3.5 10.5V8h9v2.5" }
+priv const ENTRY: Icon = Icon { class: "line", path: "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2ZM2 8h12M8 2c-4 4-4 8 0 12 4-4 4-8 0-12" }
+priv const ARROW: Icon = Icon { class: "line", path: "M3 8h10M9 4l4 4-4 4" }
+priv const CLOSE: Icon = Icon { class: "line", path: "M3.5 3.5l9 9M12.5 3.5l-9 9" }
+priv const SPACE: Icon = Icon { class: "line", path: "M8 2 14 5 8 8 2 5ZM2 8l6 3 6-3M2 11l6 3 6-3" }
+priv const SEARCH: Icon = Icon { class: "line", path: "M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9ZM10.3 10.3 14 14" }
+
+pub fn Health.class(h: Health) -> str { match h { .Ready => "good", .Rolling => "rolling", .Failing => "bad", .Stopped => "idle" } }
+pub fn Health.label(h: Health) -> str { match h { .Ready => "Healthy", .Rolling => "Rolling out", .Failing => "Unhealthy", .Stopped => "Scaled to zero" } }
+pub fn Health.icon(h: Health) -> Icon {
+    match h {
+        .Ready => Icon { class: "good", path: "M0 0h16v16H0ZM3.4 8.3 4.9 6.8 7 8.9l4.2-4.2 1.5 1.5L7 11.9Z" }
+        .Rolling => Icon { class: "rolling", path: "M0 0h16v16H0ZM5.5 3.8 12 8l-6.5 4.2Z" }
+        .Failing => Icon { class: "bad", path: "M0 0h16v16H0ZM4.2 5.7 5.7 4.2 8 6.5l2.3-2.3 1.5 1.5L9.5 8l2.3 2.3-1.5 1.5L8 9.5l-2.3 2.3-1.5-1.5L6.5 8Z" }
+        .Stopped => Icon { class: "idle", path: "M0 0h16v16H0ZM4.5 4.5h2.3v7H4.5ZM9.2 4.5h2.3v7H9.2Z" }
+    }
+}
+
+pub fn Tag.class(t: Tag) -> str { match t { .Current => "good", .Failed => "warn", .Unchecked => "idle" } }
+pub fn Tag.label(t: Tag) -> str { match t { .Current => "Up to date", .Failed => "Can't check", .Unchecked => "Not checked yet" } }
+pub fn Tag.icon(t: Tag) -> Icon {
+    match t {
+        // The same sign as healthy, without its green: that one stands for health alone.
+        .Current => Icon { class: "idle", path: Health.Ready.icon().path }
+        .Failed => Icon { class: "warn", path: "M0 0h16v16H0ZM7 3h2v6.2H7ZM7 10.9h2v2.1H7Z" }
+        .Unchecked => Icon { class: "idle", path: "M0 0h16v16H0ZM2 2v12h12V2Z" }
+    }
+}
+
+pub fn Pod.health(p: Pod) -> Health { if p.ready { .Ready } else if p.broken() || !p.unplaced.is_empty() { .Failing } else { .Rolling } }
+/// Its status. Kubernetes already says `Running` before a pod is ready.
+pub fn Pod.says(p: Pod) -> str {
+    match p.status { "Running" if !p.ready => "Not ready", "ContainerCreating" | "PodInitializing" => "Starting", _ => p.status.clone() }
+}
+
+pub fn Rollout.health(r: Rollout) -> Health {
+    if r.pods.is_empty() { return .Stopped }
+    let all = [p.health() for p in r.pods]
+    if all.contains(.Failing) { .Failing } else if all.contains(.Rolling) { .Rolling } else { .Ready }
+}
+pub fn Rollout.cause(r: Rollout) -> str { if r.by_molt { "New image" } else { "Changed outside molt" } }
+priv fn ready_in(r: Rollout) -> u64 { [1u64 for p in r.pods if p.ready].len() }
+
+priv fn draw_icon(i: Icon, mut v: web.View<Msg>) {
+    v.el("svg", class: "icon", decorative: true) { v =>
+        v.class(i.class)
+        v.attr("viewBox", "0 0 16 16")
+        v.el("path") { v => v.attr("d", i.path) }
+    }
+}
+
+priv fn draw_status(class: str, i: Icon, text: str, mut v: web.View<Msg>) {
+    v.span(class: "status") { v => v.class(class); draw_icon(i, mut v); v.span(class: "text") { v => v.text(text) } }
+}
+priv fn draw_health(h: Health, mut v: web.View<Msg>) { draw_status(h.class(), h.icon(), h.label(), mut v) }
+priv fn draw_tag(t: Tag, mut v: web.View<Msg>) { draw_status(t.class(), t.icon(), t.label(), mut v) }
+
+/// Copies what people would otherwise have to select.
+priv fn draw_copy(s: State, text: str, what: str, mut v: web.View<Msg>) {
+    let says = if s.copying == text { outcome(s) } else { "" }
+    let text_now = if says.is_empty() { "Copy" } else { says.clone() }
+    let name = if says.is_empty() { "Copy $what" } else { says.clone() }
+    v.button_with("copy-$text", .Copy(text.clone()), class: "copy", label: name) { v => v.text(text_now) }
+}
+priv fn outcome(s: State) -> str { match s.copied { .Some(true) => "Copied", .Some(false) => "Copy failed", .None => "" } }
+
+priv fn fact(name: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.div { v => v.dt { v => v.text(name) }; v.dd(body) }
+}
+
+/// `sha256:` and the rest left out, as container tools do.
+pub fn short(digest: str) -> str {
+    let hex = digest.replace("sha256:", "")
+    if hex.len() > 12 && hex.is_char_boundary(12) { hex[0..12].clone() } else { hex }
+}
+/// Where a name that is too long may be cut: before its end, which tells the parts of one Deployment
+/// apart.
+pub fn cut(name: str) -> u64 {
+    let from = name.len() - std.num.min(name.len(), 11)
+    if name.is_char_boundary(from) { from } else { 0 }
+}
+priv fn draw_name(name: str, mut v: web.View<Msg>) {
+    let from = cut(name)
+    v.span(class: "name", title: name) { v =>
+        v.span(class: "start") { v => v.text(name[0..from]) }
+        v.span { v => v.text(name[from..name.len()]) }
+    }
+}
+priv fn digests(images: Vec<Tagged>) -> Vec<str> { [short(i.digest) for i in images if !i.digest.is_empty()] }
+
+priv fn draw_time(at: i64, now: i64, mut v: web.View<Msg>) {
+    let exact = std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 })
+    v.time(title: exact) { v => v.attr("datetime", exact); v.text(ago(at, now)) }
+}
+
+pub fn ago(at: i64, now: i64) -> str {
+    // The page counts in steps, so an exact number would pretend to more than it knows.
+    if now - at < 10 { "just now" } else { "${span(now - at)} ago" }
+}
+priv fn age(at: i64, now: i64) -> str { if now - at < 10 { "just now" } else { span(now - at) } }
+
+priv fn span(s: i64) -> str {
+    if s < 120 { "$s s" } else if s < 7200 { "${s / 60} min" } else if s < 172_800 { "${s / 3600} h" } else { "${s / 86_400} days" }
+}
+
+priv fn count(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }

@@ -1,0 +1,12 @@
+{{- if and .Values.ui.enabled (not .Values.ui.existingSecret) }}
+{{- $name := printf "%s-login" .Release.Name }}
+{{- $old := lookup "v1" "Secret" .Release.Namespace $name }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+type: Opaque
+data:
+  password: {{ if $old }}{{ index $old.data "password" }}{{ else }}{{ randAlphaNum 24 | b64enc }}{{ end }}
+{{- end }}

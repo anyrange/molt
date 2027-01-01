@@ -38,13 +38,31 @@ spec:
           type: RuntimeDefault
       containers:
         - name: molt
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "%s%s" .Chart.AppVersion (ternary "-ui" "" .Values.ui.enabled)) }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             - name: MOLT_NAMESPACES
               value: {{ join "," $names | quote }}
             - name: MOLT_INTERVAL
               value: {{ .Values.interval | quote }}
+            {{- if .Values.ui.enabled }}
+            - name: MOLT_UI_PORT
+              value: "8080"
+            {{- with .Values.ui.host }}
+            - name: MOLT_UI_HOST
+              value: {{ . | quote }}
+            {{- end }}
+            - name: MOLT_UI_USER
+              value: {{ .Values.ui.username | quote }}
+            - name: MOLT_UI_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.ui.existingSecret | default (printf "%s-login" .Release.Name) | quote }}
+                  key: password
+          ports:
+            - name: ui
+              containerPort: 8080
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -1,0 +1,9 @@
+// The updater, and the page that it can serve.
+Workspace {
+    toolchain: "0.0.30"
+    members: [".", "src/page", "src/ui"]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

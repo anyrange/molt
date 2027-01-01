@@ -1,0 +1,14 @@
+{{- if .Values.ui.enabled -}}
+{{- $secret := .Values.ui.existingSecret | default (printf "%s-login" .Release.Name) -}}
+{{- if .Values.ui.host -}}
+The page is at https://{{ .Values.ui.host }}
+{{- else -}}
+The page is at http://localhost:8080 while this runs:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }} 8080
+{{- end }}
+
+Log in as {{ .Values.ui.username }}. This prints the password:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ $secret }} -o jsonpath='{.data.password}' | base64 -d
+{{- end }}

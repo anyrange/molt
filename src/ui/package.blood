@@ -1,0 +1,11 @@
+/// The page that molt serves. It is drawn by molt itself first, then kept up to date in the browser
+/// by the same code, compiled to WebAssembly.
+Package {
+    name: "molt.ui"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "3d09b9d3a2099c84f9745422fa05c2d1a091cdfa", path: "pkg/web" } }
+    ]
+}

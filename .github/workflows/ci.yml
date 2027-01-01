@@ -21,26 +21,30 @@ jobs:
       - name: Test
         # The default run tries only 8 random sequences, so the second one tries more.
         run: |
-          buildah build --layers --target build -t molt-build .
+          buildah build --layers --target build-ui -t molt-build .
           podman run --rm molt-build sh -ec '
             blood check
             blood test
             blood test -k "any sequence" --seeds 0:3000'
       - name: Build
         run: |
-          buildah build --layers -t molt \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
-      - name: The image starts
-        run: podman run --rm localhost/molt 2>&1 | tee /dev/stderr | grep -q "MOLT_NAMESPACES is empty"
-      - run: buildah push localhost/molt oci-archive:molt-${{ matrix.arch }}.tar
+          label="org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+          buildah build --layers --label "$label" -t molt .
+          buildah build --layers --label "$label" --target ui -t molt-ui .
+      - name: The images start
+        run: |
+          for image in molt molt-ui; do
+            podman run --rm "localhost/$image" 2>&1 | tee /dev/stderr | grep -q "MOLT_NAMESPACES is empty"
+            buildah push "localhost/$image" "oci-archive:$image-${{ matrix.arch }}.tar"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: molt-${{ matrix.arch }}
-          path: molt-${{ matrix.arch }}.tar
+          path: molt*-${{ matrix.arch }}.tar
           retention-days: 1
 
-  # Joins the images into one. The tag v1.2.3 also publishes ghcr.io/anyrange/molt:1.2.3 and makes
-  # a GitHub release with the chart.
+  # Joins the images into one. The tag v1.2.3 also publishes ghcr.io/anyrange/molt:1.2.3, the
+  # same with -ui, and makes a GitHub release with the chart.
   image:
     needs: build
     runs-on: ubuntu-24.04
@@ -51,16 +55,19 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: helm lint chart --set 'namespaces[0].name=test'
+      - run: helm lint chart --set 'namespaces[0].name=test' --set ui.enabled=true
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
       - name: Join the images
         run: |
-          buildah manifest create molt
-          for arch in amd64 arm64; do
-            buildah manifest add molt "oci-archive:molt-$arch.tar"
-            buildah manifest inspect molt | jq -e --arg arch "$arch" \
-              'any(.manifests[]; .platform.architecture == $arch)'
+          for image in molt molt-ui; do
+            buildah manifest create "$image"
+            for arch in amd64 arm64; do
+              buildah manifest add "$image" "oci-archive:$image-$arch.tar"
+              buildah manifest inspect "$image" | jq -e --arg arch "$arch" \
+                'any(.manifests[]; .platform.architecture == $arch)'
+            done
           done
       - name: Publish
         if: github.ref_type == 'tag'
@@ -69,6 +76,7 @@ jobs:
           for file in package.blood src/main.blood chart/Chart.yaml; do grep -qF "$version" "$file"; done
           echo "$GH_TOKEN" | buildah login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           buildah manifest push --all molt "docker://ghcr.io/$GITHUB_REPOSITORY:$version"
+          buildah manifest push --all molt-ui "docker://ghcr.io/$GITHUB_REPOSITORY:$version-ui"
           helm package chart
           gh release create "$GITHUB_REF_NAME" "molt-$version.tgz" --verify-tag --generate-notes
         env:

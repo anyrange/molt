@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Runs a molt image in a throwaway K3s next to a registry that fails on demand, and removes it all
+# Runs molt's two images in a throwaway K3s next to a registry that fails on demand, and removes it all
 # afterwards. Needs Docker, Helm, kubectl and openssl.
 #
-#   tests/e2e/run.sh molt:dev          KEEP=1 leaves everything running for a look around.
+#   tests/e2e/run.sh molt:dev molt:dev-ui          KEEP=1 leaves everything running for a look around.
 set -euo pipefail
 
-image="${1:?usage: tests/e2e/run.sh IMAGE}"
+image="${1:?usage: tests/e2e/run.sh IMAGE UI_IMAGE}"
+ui_image="${2:?usage: tests/e2e/run.sh IMAGE UI_IMAGE}"
 here="$(cd "$(dirname "$0")" && pwd)"
 id="molt-e2e-$$"
 host=registry.molt.test
@@ -15,11 +16,13 @@ interval=3
 
 cleanup() {
   status=$?
+  # The port-forward and the open stream.
+  kill $(jobs -p) 2>/dev/null || true
   if [ $status != 0 ]; then k -n molt logs deploy/molt --tail=40 || true; fi
   if [ -n "${KEEP:-}" ]; then echo "kept: $id, KUBECONFIG=$work/kubeconfig"; return; fi
   docker rm -fv "$id-k3s" "$id-plain" "$id-registry" >/dev/null 2>&1 || true
   docker network rm "$id" >/dev/null 2>&1 || true
-  docker image rm "$id" >/dev/null 2>&1 || true
+  docker image rm "$id" "$id:ui" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -79,13 +82,15 @@ docker create --name "$id-copy" "$image" >/dev/null
 docker cp "$id-copy:/etc/ssl/certs/ca-certificates.crt" "$work/bundle.crt"; docker rm "$id-copy" >/dev/null
 chmod u+w "$work/bundle.crt"; cat "$work/ca.crt" >> "$work/bundle.crt"
 platform="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
-printf 'FROM %s\nCOPY bundle.crt /etc/ssl/certs/ca-certificates.crt\n' "$image" | docker build -q --platform "$platform" -t "$id" -f - "$work" >/dev/null
+with_ca() { printf 'FROM %s\nCOPY bundle.crt /etc/ssl/certs/ca-certificates.crt\n' "$1" | docker build -q --platform "$platform" -t "$2" -f - "$work" >/dev/null; }
+with_ca "$image" "$id"
+with_ca "$ui_image" "$id:ui"
 
 until_ok 45 docker exec "$id-k3s" test -s /etc/rancher/k3s/k3s.yaml
 docker exec "$id-k3s" cat /etc/rancher/k3s/k3s.yaml | sed "s#https://.*:6443#https://$(docker port "$id-k3s" 6443)#" > "$work/kubeconfig"
 chmod 600 "$work/kubeconfig"
 until_ok 45 k get --raw /readyz
-docker save --platform "$platform" "$id" | docker exec -i "$id-k3s" ctr -n k8s.io images import --platform "$platform" - >/dev/null
+docker save --platform "$platform" "$id" "$id:ui" | docker exec -i "$id-k3s" ctr -n k8s.io images import --platform "$platform" - >/dev/null
 address="$(docker inspect "$id-registry" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')"
 printf '%s {\n  hosts {\n    %s %s\n  }\n}\n' "$host" "$address" "$host" > "$work/molt.server"
 k -n kube-system create configmap coredns-custom --from-file="$work/molt.server" >/dev/null
@@ -159,9 +164,96 @@ expect yes list deployments.apps -n private
 expect yes patch deployments.apps -n private
 expect yes get secret/pull -n private
 for no in "get secret/other -n private" "list secrets -n private" "get secret/pull -n public" "delete deployments.apps -n private" \
-  "create deployments.apps -n private" "list deployments.apps -n outside" "patch deployments.apps -n molt" "get secrets -A" "list pods -n private"; do expect no $no; done
+  "create deployments.apps -n private" "list deployments.apps -n outside" "patch deployments.apps -n molt" "get secrets -A" "list pods -n private" "list services -n private" "list ingresses.networking.k8s.io -n private"; do expect no $no; done
 
-say "SIGTERM stops molt at once"
+say "Without the page there is no port, and with it only for this machine"
+page=""
+forward() { # Sets `page` to where the running molt pod's port is on this machine.
+  : > "$work/forward.log"
+  k -n molt port-forward deploy/molt :8080 > "$work/forward.log" 2>&1 &
+  until_ok 15 grep -q "Forwarding from 127" "$work/forward.log"
+  page="http://localhost:$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\).*/\1/p' "$work/forward.log")"
+}
+forward
+! curl -fs -m 5 "$page/" >/dev/null || fail "something answers"
+! k -n molt get service,secret -o name | grep -v helm || fail "there is a Service or a Secret"
+! docker run --rm -e MOLT_UI_PORT=8080 "$image" > "$work/plain.log" 2>&1 || fail "molt without the page doesn't mind being asked for it"
+grep -q "comes without the page" "$work/plain.log" || fail "it doesn't say why"
+ui_on() { h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.enabled=true --set image.tag=ui >/dev/null; }
+password() { k -n molt get secret molt-login -o jsonpath='{.data.password}' | base64 -d; }
+ui_on
+k -n molt rollout status deploy/molt --timeout=60s >/dev/null
+forward
+code() { curl -s -m 5 -o /dev/null -w '%{http_code}' -b "$work/cookies" "$@" || true; }
+touch "$work/cookies"
+answers() { [ "$(code "$page/")" = "$1" ]; }
+until_ok 15 answers 401
+
+say "Only the generated password opens the page, and an upgrade keeps it"
+secret="$(password)"
+[ ${#secret} = 24 ] || fail "there is no good password"
+ui_on
+[ "$(password)" = "$secret" ] || fail "the password changed"
+! curl -s "$page/" | grep -q public || fail "the page shows something without a login"
+log_in() { code "$page/login" -c "$work/cookies" --data-urlencode username=admin --data-urlencode "password=$1"; }
+[ "$(log_in wrong)" = 401 ] || fail "a wrong password is fine"
+[ "$(log_in "$secret")" = 303 ] || fail "the password is refused"
+answers 200 || fail "the login doesn't hold"
+! k -n molt logs deploy/molt | grep -qF "$secret" || fail "the log has the password"
+[ "$(code -H "Host: evil.example" "$page/")" = 403 ] || fail "another name is answered"
+[ "$(code "$page/assets/page.wasm")" = 200 ] || fail "the page has no WebAssembly"
+for font in font-text font-mono; do [ "$(code "$page/assets/$font.woff2")" = 200 ] || fail "the page has no $font"; done
+ip="$(k -n molt get pod -l app.kubernetes.io/name=molt -o jsonpath='{.items[0].status.podIP}')"
+! docker exec "$id-k3s" wget -q -T 3 -O /dev/null "http://$ip:8080/" 2>/dev/null || fail "the page is open to the cluster"
+expect yes list pods -n private
+expect yes list replicasets.apps -n private
+expect yes list services -n private
+expect yes list ingresses.networking.k8s.io -n private
+for no in "get pods -n private" "list pods -n outside" "list secrets -n private" "watch pods -n private" "create pods/exec -n private"; do expect no $no; done
+
+say "With a host, the page also has that name, and no other"
+! k -n molt get ingress -o name | grep . || fail "there is an Ingress"
+h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.host=molt.example >/dev/null
+k -n molt rollout status deploy/molt --timeout=60s >/dev/null
+[ "$(k -n molt get ingress molt -o jsonpath='{.spec.rules[0].host}')" = molt.example ] || fail "there is no Ingress"
+ip="$(k -n molt get service molt -o jsonpath='{.spec.clusterIP}')"
+inside() { # HOST STATUS, from outside molt's pod; wget fails on both
+  local said; said="$(docker exec "$id-k3s" wget -S -T 3 -O /dev/null --header "Host: $1" "http://$ip:8080/" 2>&1 || true)"
+  grep -q "HTTP/1.1 $2" <<<"$said"
+}
+until_ok 15 inside molt.example 401
+inside evil.example 403 || fail "another name is answered"
+h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.host= >/dev/null
+k -n molt rollout status deploy/molt --timeout=60s >/dev/null
+forward
+until_ok 15 answers 401
+[ "$(log_in "$secret")" = 303 ] || fail "the password is refused"
+
+say "The page shows a rollout and a registry error while they happen"
+curl -sN -b "$work/cookies" "$page/live" > "$work/live" &
+shown() { grep -q "$1" "$work/live"; }
+until_ok 15 shown '"loaded":true'
+# This cluster has no Gateway API, which must not get in the way.
+shown '"services":\[{"name":"app","reach":"ClusterIP","ports":\[80\]' || fail "the page has no Service"
+shown '"ways":\[{"host":"app.example","path":"/","service":"app"}\]' || fail "the page has no Ingress"
+before="$(saved public)"
+push 1.37 public/app
+until_ok 45 at public 5
+until_ok 45 runs public 1.37
+new="$(saved public)"; new="${new#*@}"
+[ "$before" != "$(saved public)" ] || fail "the saved digest is the same"
+until_ok 15 shown "\"revision\":5,\"at\":[0-9]*,\"by_molt\":true,\"images\":\[{\"image\":\"$host/public/app:latest\",\"digest\":\"$new\""
+# What the new pod says that it runs, and not only what molt asked for.
+until_ok 15 shown "\"digest\":\"$new\",\"status\":\"Running\""
+[ "$(code "$page/apps/public/app/app")" = 200 ] || fail "a box of the tree has no page"
+mode error
+until_ok 45 shown "manifests/latest: HTTP 503"
+mode ok
+[ "$(code -X POST "$page/logout")" = 303 ] && answers 401 || fail "there is no way out"
+until_ok 15 shown "^event: out"
+! grep -qE "secret|dXNlcjpzZWNyZXQ=|$secret" "$work/live" || fail "the page shows a login"
+
+say "SIGTERM stops molt at once, with someone looking at the page"
 pod="$(k -n molt get pod -o name)"
 start=$SECONDS; k -n molt delete "$pod" --wait >/dev/null
 [ $((SECONDS - start)) -lt 10 ] || fail "took $((SECONDS - start)) s"

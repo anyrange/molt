@@ -1,3 +1,4 @@
 /molt
 .env
 .DS_Store
+/src/ui/dist

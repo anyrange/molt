@@ -23,7 +23,7 @@ namespaces:               # must already exist
 Install the chart and view logs:
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.1.1/molt-0.1.1.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.2.0/molt-0.2.0.tgz \
   -n molt --create-namespace -f values.yaml
 kubectl -n molt logs deploy/molt
 ```
@@ -65,8 +65,39 @@ To roll back, point the Deployment at a fixed tag or move the tag back.
 | `molt/deployed` | Deployment | molt | Last seen `image@digest` list |
 | `molt/restarted-at` | Pod template | molt | Timestamp updated to trigger a rollout |
 
+## Web page
+
+An optional read-only web page is off by default; turn it on with `ui.enabled: true`. It shows the Deployments molt follows, their rollouts, pods, what leads to them (Services, Ingresses, HTTPRoutes), and registry problems. It updates live and has no buttons that change the cluster.
+
+With the page off, molt uses an image with no page in it, opens no port, and has no extra access rights. With it on, the chart uses the image tag ending in `-ui`, and molt may also list ReplicaSets, pods, Services, Ingresses, and HTTPRoutes in the watched namespaces.
+
+Open it through a port-forward:
+
+```sh
+kubectl -n molt port-forward svc/molt 8080
+```
+
+Then visit http://localhost:8080 and log in as `admin`. Print the generated password with:
+
+```sh
+kubectl -n molt get secret molt-login -o jsonpath='{.data.password}' | base64 -d
+```
+
+To publish the page under a hostname through an Ingress, set `ui.host` in `values.yaml`. It needs HTTPS there, using either the controller's own certificate or `ui.ingress.tlsSecret`:
+
+```yaml
+ui:
+  enabled: true
+  host: molt.example.com
+  ingress:
+    className: nginx
+    tlsSecret: molt-tls   # omit if the controller provides a certificate
+```
+
+The page bundles Atkinson Hyperlegible Next and Commit Mono under the SIL Open Font License ([src/ui/font-license.txt](src/ui/font-license.txt)).
+
 ## Limits
 
 - Deployments only.
-- No semver policies, webhooks, notifications, or UI.
+- No semver policies, webhooks, or notifications.
 - Registries must use HTTPS with TLS 1.3 and a publicly trusted certificate.

@@ -1,0 +1,308 @@
+namespace molt.ui
+
+test "times and digests are short" {
+    assert ago(100, 105) == "just now"
+    // A clock that went backwards.
+    assert ago(100, 90) == "just now"
+    assert ago(0, 90) == "90 s ago" && ago(0, 120) == "2 min ago" && ago(0, 7200) == "2 h ago" && ago(0, 172_800) == "2 days ago"
+    assert short("sha256:0123456789abcdef") == "0123456789ab"
+    assert cut("web-1-a") == 0 && cut("storefront-6940cd232-d3617") == 15 && cut("éééééé") == 0
+    assert short("") == "" && short("sha256:ab") == "ab" && short("ééééééééé") == "éééééé"
+}
+
+priv fn board(name: str) -> Board { Board { now: 100, loaded: true, interval: 60, spaces: ["s"], apps: [App { space: "s", name: name.clone(), checked: 50 }] } }
+
+test "the page follows the stream, and says when it lost it" {
+    let t = web.TestApp.new(app(), Props { board: board("before") })?
+    assert t.state().link == .Connecting
+    t.emit_event("live-0", .Open)
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(board("after")) })
+    assert t.state().link == .Live
+    assert t.render_html().contains("after") && !t.render_html().contains("before")
+    t.emit_event("live-0", .Event { id: "", name: TIME.clone(), data: "150" })
+    assert t.state().board.now == 150
+    // Nothing readable changes nothing.
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: "{" })
+    assert t.state().board.apps[0].name == "after"
+
+    t.emit_event("live-0", .Retrying(1))
+    assert t.render_html().contains("No connection to molt") && t.render_html().contains("after")
+    t.emit_event("live-0", .Open)
+    assert !t.render_html().contains("No connection to molt")
+
+    // A connection that died without a word.
+    for _ in 0..8 { t.tick("tick") }
+    assert t.state().link == .Lost && t.state().attempt == 1
+    t.emit_event("live-1", .Open)
+    assert t.state().link == .Live
+}
+
+priv fn listens(s: State) -> bool {
+    let sub = web.Subs.new<Msg>()
+    listen(s, mut sub)
+    sub.has_timer("tick")
+}
+
+test "a page that nobody sees holds no connection, and catches up once it is seen" {
+    let t = web.TestApp.new(app(), Props { board: board("before") })?
+    assert listens(t.state())
+    t.emit_visible(false)
+    assert !listens(t.state())
+    t.emit_visible(true)
+    assert listens(t.state())
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(board("after")) })
+    assert t.render_html().contains("after")
+}
+
+test "what the cluster says can't become markup" {
+    let evil = "<img src=x onerror=alert(1)>\"'"
+    let tagged = Tagged { image: evil.clone(), digest: evil.clone() }
+    let a = App {
+        space: evil.clone(), name: evil.clone(), images: [tagged.clone()], problem: evil.clone()
+        services: [Service { name: evil.clone(), reach: evil.clone() }], entries: [Entry { name: evil.clone(), kind: evil.clone(), ways: [Way { host: evil.clone(), path: evil.clone(), service: evil.clone() }] }]
+        rollouts: [Rollout { set: evil.clone(), revision: 1, by_molt: true, images: [tagged], pods: [Pod { name: "pod", status: evil.clone(), node: evil.clone(), unplaced: evil.clone(), containers: [Container { name: evil.clone(), image: evil.clone(), digest: evil.clone(), status: evil.clone() }] }] }]
+    }
+    let board = Board { loaded: true, spaces: [evil.clone()], blocked: [Blocked { space: evil.clone(), why: evil.clone() }], apps: [a] }
+    for route in [Route.All, Route.One { space: evil.clone(), name: evil.clone() }, Route.One { space: evil.clone(), name: "gone" }, Route.Item { space: evil.clone(), name: evil.clone(), item: evil.clone() }, Route.Item { space: evil.clone(), name: evil.clone(), item: "pod" }] {
+        let html = web.TestApp.new(app(), Props { board: board.clone(), route: route.clone() })?.render_html()
+        assert html.contains("&lt;img") && !html.contains("<img")
+        assert !html.contains("alert(1)>\"")
+    }
+}
+
+test "broken ones come first, then those that can't be checked" {
+    let b = Board { apps: [App { space: "s", name: "a", health: .Rolling }, App { space: "s", name: "b" }, App { space: "s", name: "c", problem: "x" }, App { space: "s", name: "d", health: .Failing, problem: "x" }] }
+    assert [a.name.clone() for a in listed(State { board: b.clone() })] == ["d", "c", "a", "b"]
+}
+
+test "filters of one kind widen, and those of different kinds narrow" {
+    let a = App { space: "shop", name: "store", health: .Failing, checked: 1 }
+    assert shown(a, [.Health(.Ready), .Health(.Failing)], "")
+    assert shown(a, [.Health(.Failing), .Image(.Current), .Space("shop")], "")
+    assert !shown(a, [.Health(.Failing), .Space("tools")], "") && !shown(a, [.Image(.Failed)], "")
+    assert tag_of(App {}) == .Unchecked && tag_of(App { problem: "x" }) == .Failed
+}
+
+test "a revision shows what it replaced, where both are known" {
+    let p = rolling()
+    p.route = .Item { space: "s", name: "web", item: "web-3" }
+    p.board.apps[0].rollouts[0].images = [Tagged { image: "web:main", digest: "sha256:new" }]
+    assert !web.TestApp.new(app(), p.clone())?.render_html().contains("Before and after")
+    p.board.apps[0].rollouts[1].images = [Tagged { image: "web:main", digest: "sha256:old" }]
+    assert web.TestApp.new(app(), p)?.render_html().contains("Before and after")
+}
+
+test "the search looks at names, namespaces and images" {
+    let a = App { space: "shop", name: "Store", images: [Tagged { image: "ghcr.io/acme/web:main" }] }
+    assert shown(a, [], "") && shown(a, [], " store ") && shown(a, [], "ACME/web") && shown(a, [], "shop/") && !shown(a, [], "other")
+    assert short_image("ghcr.io/acme/web:main") == "acme/web:main" && short_image("localhost:5000/web") == "web"
+    assert short_image("acme/web:main") == "acme/web:main" && short_image("web") == "web"
+
+    let b = board("one")
+    b.apps.push(App { space: "s", name: "two", health: .Failing, checked: 50 })
+    let t = web.TestApp.new(app(), Props { board: b })?
+    assert t.input("query", "two")
+    assert !t.render_html().contains("/apps/s/one") && t.render_html().contains("/apps/s/two")
+    assert t.input("query", "three")
+    assert t.render_html().contains("No application matches")
+    assert t.click("none/clear")
+    assert t.state().query == "" && t.render_html().contains("/apps/s/one")
+    assert t.toggle("picks/health-bad", true)
+    assert !t.render_html().contains("/apps/s/one") && t.render_html().contains("1 of 2")
+    assert t.toggle("picks/health-bad", false) && t.state().picks.is_empty()
+}
+
+priv fn failing(p: Pod) -> App {
+    App { space: "s", name: "web", health: .Failing, wanted: 2, rollouts: [Rollout { set: "web-1", pods: [Pod { name: "slow", status: "Running" }, p.clone()] }] }
+}
+
+test "a failure is explained, with a command that says more" {
+    let crash = Pod { name: "web-1-a", status: "CrashLoopBackOff", restarts: 7, containers: [Container { name: "app", status: "CrashLoopBackOff" }, Container { name: "proxy", status: "Running", ready: true }] }
+    let t = pod_trouble(failing(crash)) ?? Trouble { text: "" }
+    assert t.text == "The app keeps crashing in 1 of 2 pods, after 7 restarts." && t.pod == "web-1-a"
+    assert t.command == "kubectl -n s logs web-1-a -c app --previous"
+    assert (pod_trouble(failing(Pod { name: "p", status: "ErrImagePull" })) ?? Trouble { text: "" }).command == "kubectl -n s describe pod p"
+    // Nothing is broken, but it took too long.
+    let slow = failing(Pod { status: "Running", ready: true })
+    assert (pod_trouble(slow) ?? Trouble { text: "" }).pod == "slow"
+    slow.rollouts = []
+    assert (pod_trouble(slow) ?? Trouble { text: "" }).text == "Only 0 of 2 pods ready."
+    assert pod_trouble(App {}) is .None && check_trouble(App {}) is .None
+}
+
+test "a registry's answer is put in words" {
+    assert (check_trouble(App { problem: "https://r.example/v2/a/manifests/b: HTTP 401" }) ?? "") == "The registry refused molt's login."
+    assert (check_trouble(App { problem: "https://r.example/v2/a/manifests/b: HTTP 503" }) ?? "") == "The registry has a problem of its own."
+    assert (check_trouble(App { problem: "no route to host" }) ?? "") == "molt can't check the registry."
+}
+
+/// A Deployment in the middle of a rollout, with one old revision that runs nothing.
+priv fn rolling() -> Props {
+    let b = board("web")
+    b.apps[0].health = .Rolling
+    b.apps[0].rollouts = [
+        Rollout { set: "web-3", revision: 3, pods: [Pod { name: "web-3-a", status: "ContainerCreating", containers: [Container { name: "app", status: "ContainerCreating" }] }] }
+        Rollout { set: "web-2", revision: 2, pods: [Pod { name: "web-2-a", status: "Running", ready: true, node: "worker-9" }] }
+        Rollout { set: "web-1", revision: 1 }
+    ]
+    Props { board: b, route: .One { space: "s", name: "web" } }
+}
+
+test "the tree shows what runs, and the list of rollouts also what ran before" {
+    let html = web.TestApp.new(app(), rolling())?.render_html()
+    seen(html, "/apps/s/web/web-2\"", 2)
+    seen(html, "/apps/s/web/web-1\"", 1)
+}
+
+test "what is wrong stands in the details, and not on the page" {
+    let p = rolling()
+    p.board.apps[0].health = .Failing
+    p.board.apps[0].problem = "https://r.example/v2/a/manifests/b: HTTP 401"
+    p.board.apps[0].rollouts[0].pods[0].status = "CrashLoopBackOff"
+    let t = web.TestApp.new(app(), p)?
+    assert !t.render_html().contains("keeps crashing") && !t.render_html().contains("refused") && t.render_html().contains("Why?")
+    t.emit_route("/apps/s/web/details")
+    assert t.render_html().contains("keeps crashing") && t.render_html().contains("refused")
+    t.emit_route("/apps/s/web/web-3-a")
+    assert t.render_html().contains("keeps crashing") && !t.render_html().contains("refused")
+}
+
+test "the tree has what leads to the Deployment, with its details" {
+    let p = rolling()
+    p.board.apps[0].services = [Service { name: "web", reach: "ClusterIP", ports: [80, 443] }]
+    p.board.apps[0].entries = [Entry { name: "site", kind: "Ingress", ways: [Way { host: "a.example", path: "/", service: "web" }, Way { host: "a.example", path: "/b", service: "web" }, Way { path: "/c", service: "web" }] }]
+    assert hosts(p.board.apps[0].entries[0]) == ["a.example", "Any host"]
+    let t = web.TestApp.new(app(), p)?
+    assert t.render_html().contains(":80 :443") && t.render_html().contains("/apps/s/web/ingress~site")
+    t.emit_route("/apps/s/web/ingress~site")
+    assert t.render_html().contains("a.example/b") && t.render_html().contains("*/c")
+    t.emit_route("/apps/s/web/service~web")
+    assert t.render_html().contains("80, 443")
+    // They have no health, so a filter for it leaves them out.
+    assert count_parts(t.state().board.apps[0], [.Kind(.Entry)]) == 1 && count_parts(t.state().board.apps[0], [.Health(.Ready), .Kind(.Service)]) == 0
+}
+
+priv fn seen(html: str, part: str, times: u64) {
+    assert html.split(part).len() == times + 1
+}
+
+test "a part of the tree opens its details, and Escape closes them" {
+    let t = web.TestApp.new(app(), rolling())?
+    assert !t.render_html().contains("Close details")
+    t.emit_route("/apps/s/web/web-2-a")
+    assert t.state().route == .Item { space: "s", name: "web", item: "web-2-a" }
+    assert t.render_html().contains("Close details") && t.render_html().contains("worker-9")
+    t.shortcut("Escape", prevent: false)
+    assert t.navigations()[0].0 == "/apps/s/web"
+    t.emit_route("/apps/s/web/web-3")
+    assert t.render_html().contains("ReplicaSet") && !t.render_html().contains("worker-9")
+    // A pod that a rollout replaced while someone looked at it.
+    t.emit_route("/apps/s/web/web-1-gone")
+    assert t.render_html().contains("No longer exists")
+    // It keeps its content while it slides out.
+    t.emit_route("/apps/s/web")
+    assert t.render_html().contains("No longer exists")
+    t.send(.Shut)
+    assert !t.render_html().contains("No longer exists")
+}
+
+test "a revision is as healthy as its worst pod" {
+    let good = Pod { status: "Running", ready: true }
+    let slow = Pod { status: "Running" }
+    let bad = Pod { status: "ImagePullBackOff" }
+    assert Rollout {}.health() == .Stopped && Rollout { pods: [good.clone()] }.health() == .Ready
+    assert Rollout { pods: [good.clone(), slow.clone()] }.health() == .Rolling && Rollout { pods: [slow.clone(), bad, good.clone()] }.health() == .Failing
+    assert slow.says() == "Not ready" && good.says() == "Running" && Pod { status: "ContainerCreating" }.says() == "Starting"
+}
+
+test "a copy button says what came of it" {
+    let p = rolling()
+    p.board.apps[0].images = [Tagged { image: "web:main", digest: "sha256:ab" }]
+    let t = web.TestApp.new(app(), p)?
+    assert t.render_html().contains("Copy image with digest")
+    t.send(.Copy("web:main@sha256:ab"))
+    assert !t.render_html().contains("Copied")
+    t.send(.Copied(false))
+    assert t.render_html().contains("Copy failed")
+    t.send(.Copied(true))
+    assert t.render_html().contains("Copied")
+    t.send(.Forget)
+    assert !t.render_html().contains("Copied")
+}
+
+test "a tree with many pods shows those that need a look" {
+    let pods = [Pod { name: "p$i", status: "Running", ready: i != 30 } for i in 0..40u64]
+    assert [p.name.clone() for p in few(Rollout { pods: pods.clone() }, "p3")] == ["p3", "p30"]
+    assert few(Rollout { pods: pods[0..8].to_vec() }, "").len() == 8
+    let p = rolling()
+    p.board.apps[0].rollouts = [Rollout { set: "web-3", pods }]
+    assert web.TestApp.new(app(), p)?.render_html().contains("39 more pods")
+}
+
+test "a namespace without access says what helps, next to what still works" {
+    let b = board("web")
+    b.spaces = ["s", "locked"]
+    b.blocked = [Blocked { space: "locked", why: "GET /apis: HTTP 403" }]
+    let html = web.TestApp.new(app(), Props { board: b.clone() })?.render_html()
+    assert html.contains("locked") && html.contains("listed under “namespaces”")
+    assert html.contains("/apps/s/web")
+    // Nothing is known about it, so there is no count to filter by.
+    assert html.contains("in-s\"") && !html.contains("in-locked")
+
+    b.apps = []
+    assert web.TestApp.new(app(), Props { board: b })?.render_html().contains("read namespace locked")
+}
+
+test "a namespace has a list of its own, until someone picks others" {
+    let b = board("web")
+    b.spaces = ["s", "other"]
+    b.apps.push(App { space: "other", name: "api" })
+    let t = web.TestApp.new(app(), Props { board: b, route: .Space { space: "s" } })?
+    let names = [a.name.clone() for a in listed(t.state())]
+    assert names == ["web"]
+    t.emit_route("/apps/other")
+    let names = [a.name.clone() for a in listed(t.state())]
+    assert names == ["api"]
+    t.emit_route("/")
+    assert listed(t.state()).len() == 2
+
+    t.emit_route("/apps/s")
+    t.send(.Picked(.Health(.Ready), true))
+    assert t.state().route == .Space { space: "s" }
+    t.send(.Picked(.Space("other"), true))
+    assert t.state().route == .All && listed(t.state()).len() == 2
+}
+
+test "on the page of a Deployment the filters narrow its tree" {
+    let pods = [Pod { name: "web-3-p$i", status: "Running", ready: i != 1 } for i in 0..3u64]
+    let b = board("web")
+    b.apps[0].rollouts = [Rollout { set: "web-3", revision: 3, pods }]
+    let t = web.TestApp.new(app(), Props { board: b.clone(), route: .One { space: "s", name: "web" } })?
+    assert count_parts(b.apps[0], []) == 5 && count_parts(b.apps[0], [.Health(.Ready)]) == 3
+    t.send(.Picked(.Health(.Ready), true))
+    t.send(.Picked(.Kind(.Pod), true))
+    let html = t.render_html()
+    assert html.contains("web-3-p0") && !html.contains("web-3-p1") && html.contains("Show 3 more")
+    t.send(.Cleared)
+    assert t.render_html().contains("web-3-p1")
+    // The list has its own.
+    t.send(.Picked(.Kind(.Set), true))
+    t.emit_route("/")
+    assert t.state().parts.is_empty() && listed(t.state()).len() == 1
+}
+
+test "a card tells the health by its colour, and in words to those who hear it" {
+    let b = board("one")
+    b.apps[0].health = .Failing
+    b.apps[0].wanted = 2
+    b.apps[0].ready = 1
+    let html = web.TestApp.new(app(), Props { board: b })?.render_html()
+    let card = html[html.find("<article") ?? 0..html.find("</article>") ?? 0]
+    assert card.contains("card bad") && card.contains("Unhealthy</p>") && !card.contains("1 of 2")
+}
+
+test "the tab says first what the page is about" {
+    assert title(.All) == "Applications - Molt" && title(.Space { space: "shop" }) == "shop - Molt"
+    assert title(.One { space: "shop", name: "web" }) == "web - Molt" && title(.Item { space: "shop", name: "web", item: DETAILS }) == "web - Molt"
+    assert title(.Item { space: "shop", name: "web", item: "web-1-a" }) == "web-1-a - web - Molt" && title(.Item { space: "shop", name: "web", item: service_item("front") }) == "front - web - Molt"
+}

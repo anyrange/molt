@@ -1,0 +1,149 @@
+/// What a board means for the people who look at it: what to show, how each Deployment does, and why.
+namespace molt.ui
+
+/// How the last check of a Deployment's images went.
+@derive(Copy, Eq, Show, web.Wire)
+pub enum Tag { Current, Failed, Unchecked }
+
+pub fn tag_of(a: App) -> Tag {
+    if !a.problem.is_empty() { .Failed } else if a.checked == 0 { .Unchecked } else { .Current }
+}
+
+/// What the tree of a Deployment is made of.
+@derive(Copy, Eq, Show, web.Wire)
+pub enum Kind { Entry, Service, Deployment, Set, Pod }
+
+/// A ticked filter. The list and the tree have those that fit them.
+@derive(Eq, Show, web.Wire)
+pub enum Pick { Health(Health), Image(Tag), Space(str), Kind(Kind) }
+
+pub fn fits(a: App, p: Pick) -> bool {
+    match p { .Health(h) => a.health == h, .Image(t) => tag_of(a) == t, .Space(space) => a.space == space, .Kind(_) => false }
+}
+/// An address and a Service have no health of their own.
+pub fn part_fits(h: Option<Health>, k: Kind, p: Pick) -> bool { match p { .Health(x) => h == .Some(x), .Kind(x) => x == k, _ => false } }
+
+/// Something must fit one pick of each group that has any.
+priv fn passes(picks: Vec<Pick>, fit: (Pick) -> bool) -> bool {
+    for p in picks {
+        let any = false
+        for other in picks { if alike(p, other) && fit(other) { any = true } }
+        if !any { return false }
+    }
+    true
+}
+
+pub fn shown(a: App, picks: Vec<Pick>, query: str) -> bool {
+    if !passes(picks, { p => fits(a, p) }) { return false }
+    let text = "${a.space}/${a.name}"
+    for i in a.images { text.push(" ${i.image}") }
+    std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(query.trim()))
+}
+
+priv fn alike(a: Pick, b: Pick) -> bool {
+    match (a, b) { (.Health(_), .Health(_)) | (.Image(_), .Image(_)) | (.Space(_), .Space(_)) | (.Kind(_), .Kind(_)) => true, _ => false }
+}
+
+/// Whether someone has to do something.
+pub fn App.bad(a: App) -> bool { a.health == .Failing || tag_of(a) == .Failed }
+
+/// Broken ones first, then those that can't be checked. The others keep their order, so that nothing
+/// jumps during a rollout.
+pub fn listed(s: State) -> Vec<App> {
+    let all = [a.clone() for a in s.board.apps if shown(a, s.picks, s.query)]
+    let out = [a.clone() for a in all if a.health == .Failing]
+    for a in all { if a.health != .Failing && a.bad() { out.push(a.clone()) } }
+    for a in all { if !a.bad() { out.push(a.clone()) } }
+    out
+}
+
+/// The revisions with pods, and the newest. The list of rollouts has the others.
+pub fn running(a: App) -> Vec<Rollout> {
+    let out: Vec<Rollout> = []
+    for i in 0..a.rollouts.len() { if i == 0 || !a.rollouts[i].pods.is_empty() { out.push(a.rollouts[i].clone()) } }
+    out
+}
+/// How many parts of a tree fit the picks.
+pub fn count_parts(a: App, picks: Vec<Pick>) -> u64 {
+    let n: u64 = if chosen(picks, .Some(a.health), .Deployment) { 1 } else { 0 }
+    if chosen(picks, .None, .Entry) { n += a.entries.len() }
+    if chosen(picks, .None, .Service) { n += a.services.len() }
+    for r in running(a) {
+        if chosen(picks, .Some(r.health()), .Set) { n += 1 }
+        for pod in r.pods { if chosen(picks, .Some(pod.health()), .Pod) { n += 1 } }
+    }
+    n
+}
+pub fn chosen(picks: Vec<Pick>, h: Option<Health>, k: Kind) -> bool { passes(picks, { p => part_fits(h, k, p) }) }
+
+/// What is wrong, and where to look next.
+@derive(Eq, Show)
+pub struct Trouble {
+    pub text: str
+    /// The pod to look at, or `""`.
+    pub pod: str = ""
+    /// A command that says more, or `""`.
+    pub command: str = ""
+}
+
+/// Why the pods of a Deployment are unhealthy.
+pub fn pod_trouble(a: App) -> Option<Trouble> {
+    if a.health != .Failing { return .None }
+    // The newest ones first. A pod that only starts slowly matters less than one that can't start.
+    let waiting: Option<Pod> = .None
+    for r in a.rollouts {
+        for p in r.pods {
+            if p.broken() { return .Some(explain(a, r, p)) }
+            if !p.ready && waiting is .None { waiting = .Some(p.clone()) }
+        }
+    }
+    if waiting is .Some(p) { return .Some(explain(a, Rollout {}, p)) }
+    .Some(Trouble { text: "Only ${a.ready} of ${count(a.wanted, "pod")} ready." })
+}
+
+priv fn explain(a: App, r: Rollout, p: Pod) -> Trouble {
+    let same = std.num.max([1u64 for other in r.pods if other.status == p.status && !other.ready].len(), 1)
+    let some = "$same of ${count(std.num.max(a.wanted, same), "pod")}"
+    let command = "kubectl -n ${a.space} describe pod ${p.name}"
+    let text = match p.status {
+        "CrashLoopBackOff" | "Error" => {
+            command = "kubectl -n ${a.space} logs ${p.name}"
+            for c in p.containers { if c.status == p.status && p.containers.len() > 1 { command.push(" -c ${c.name}") } }
+            command.push(" --previous")
+            "The app keeps crashing in $some${if p.restarts == 0 { "" } else { ", after ${count(p.restarts, "restart")}" }}."
+        }
+        "OOMKilled" => "The app ran out of memory in $some."
+        "ImagePullBackOff" | "ErrImagePull" => "Kubernetes can't pull the image for $some."
+        "CreateContainerConfigError" => "A ConfigMap or Secret that the app needs is missing for $some."
+        "Running" => "The app runs but isn't ready in $some."
+        _ if !p.unplaced.is_empty() => "No node has room for $some. ${p.unplaced}"
+        _ => "Not ready: $some, ${p.status}."
+    }
+    Trouble { text, pod: p.name.clone(), command }
+}
+
+/// Why molt can't look for a new image.
+pub fn check_trouble(a: App) -> Option<str> {
+    let p = a.problem
+    if p.is_empty() { return .None }
+    .Some(
+        if p.starts_with("secret ") { "molt can't read the pull secret." }
+        else if p.contains("HTTP 401") || p.contains("HTTP 403") { "The registry refused molt's login." }
+        else if p.contains("HTTP 404") { "The registry has no such image or tag." }
+        else if p.contains("HTTP 429") { "The registry limits how often molt can ask." }
+        else if p.contains("HTTP 5") { "The registry has a problem of its own." }
+        else { "molt can't check the registry." }
+    )
+}
+
+/// Why molt can't read a namespace, and what helps.
+pub fn blocked_text(why: str) -> str {
+    if why.contains("HTTP 403") { "molt isn't allowed to. Check that the namespace exists and is listed under “namespaces” in the values of the chart." }
+    else { "molt tries again every few seconds. Deployments it already knew stay listed as they were." }
+}
+
+/// An image without its registry, which seldom tells two apart.
+pub fn short_image(image: str) -> str {
+    let parts = image.split("/")
+    if parts.len() > 1 && (parts[0].contains(".") || parts[0].contains(":") || parts[0] == "localhost") { image[parts[0].len() + 1..image.len()].clone() } else { image.clone() }
+}

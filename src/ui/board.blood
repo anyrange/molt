@@ -1,0 +1,134 @@
+/// What the page shows. molt fills this in and sends it to the browser, so nothing secret belongs here.
+namespace molt.ui
+
+/// An image that a Deployment follows, with the digest behind its tag, or `""` when molt doesn't know it.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Tagged { pub image: str = "", pub digest: str = "" }
+
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Pod {
+    pub name: str = ""
+    /// As `kubectl get pods` says it, such as `Running` or `CrashLoopBackOff`.
+    pub status: str = ""
+    pub ready: bool = false
+    pub restarts: u64 = 0
+    /// When it was made.
+    pub at: i64 = 0
+    /// The machine it runs on, or `""` while it has none.
+    pub node: str = ""
+    /// Why Kubernetes finds no machine for it, or `""`.
+    pub unplaced: str = ""
+    pub containers: Vec<Container> = []
+}
+
+/// Whether it needs more than time to become ready.
+pub fn Pod.broken(p: Pod) -> bool {
+    !p.ready && (p.status.ends_with("BackOff") || p.status.starts_with("Err") || p.status.ends_with("Error"))
+}
+
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Container {
+    pub name: str = ""
+    pub image: str = ""
+    /// What it really runs, or `""` until it has started.
+    pub digest: str = ""
+    pub status: str = ""
+    pub ready: bool = false
+    pub restarts: u64 = 0
+}
+
+/// A ReplicaSet: what one change to the Deployment's pods created.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Rollout {
+    pub set: str = ""
+    pub revision: u64 = 0
+    /// All times are in seconds since 1970.
+    pub at: i64 = 0
+    /// Whether molt caused it, and not someone who changed the Deployment.
+    pub by_molt: bool = false
+    pub images: Vec<Tagged> = []
+    pub pods: Vec<Pod> = []
+}
+
+/// A Service that sends traffic to a Deployment's pods.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Service {
+    pub name: str = ""
+    /// Such as `ClusterIP`.
+    pub reach: str = ""
+    pub ports: Vec<u64> = []
+    pub at: i64 = 0
+}
+
+/// An Ingress or HTTPRoute that leads to one of those Services.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Entry {
+    pub name: str = ""
+    /// `Ingress` or `HTTPRoute`.
+    pub kind: str = ""
+    pub ways: Vec<Way> = []
+    pub at: i64 = 0
+}
+/// One address of it. An empty host stands for any.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Way { pub host: str = "", pub path: str = "", pub service: str = "" }
+
+@derive(Copy, Eq, Show, Default, web.Wire, std.Json)
+pub enum Health {
+    @std.Default(default)
+    Ready
+    /// New pods are replacing the old ones.
+    Rolling
+    /// Pods are missing or failing.
+    Failing
+    /// Scaled to zero.
+    Stopped
+}
+
+/// A Deployment that molt follows.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct App {
+    pub space: str = ""
+    pub name: str = ""
+    pub images: Vec<Tagged> = []
+    pub health: Health = .Ready
+    pub ready: u64 = 0
+    pub wanted: u64 = 0
+    /// When molt last asked the registry, or 0 if it hasn't yet.
+    pub checked: i64 = 0
+    /// Why molt can't update it, or `""`.
+    pub problem: str = ""
+    pub problem_since: i64 = 0
+    /// Newest first.
+    pub rollouts: Vec<Rollout> = []
+    pub services: Vec<Service> = []
+    pub entries: Vec<Entry> = []
+}
+
+/// A namespace that molt can't read.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Blocked { pub space: str = "", pub why: str = "" }
+
+@derive(Eq, Show, Default, web.Wire, std.Json)
+pub struct Board {
+    /// molt's clock, so that a wrong one in the browser doesn't matter.
+    pub now: i64 = 0
+    pub version: str = ""
+    /// False until molt has read the cluster once.
+    pub loaded: bool = false
+    /// Seconds between polls.
+    pub interval: u64 = 0
+    pub spaces: Vec<str> = []
+    pub blocked: Vec<Blocked> = []
+    /// In the order of `spaces`, then by name.
+    pub apps: Vec<App> = []
+}
+
+/// The topic of the live stream, its URL and its events.
+pub const LIVE: str = "/live"
+pub const BOARD: str = "board"
+/// Only the time, every [[BEAT]] seconds. Without it a dead connection would look like a quiet one.
+pub const TIME: str = "time"
+/// The login is over.
+pub const OUT: str = "out"
+pub const BEAT: u64 = 15

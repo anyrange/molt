@@ -9,6 +9,20 @@ rules:
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [list, patch]
+  {{- if $.Values.ui.enabled }}
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list]
+  - apiGroups: [""]
+    resources: [pods, services]
+    verbs: [list]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [list]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [httproutes]
+    verbs: [list]
+  {{- end }}
   {{- with .pullSecrets }}
   - apiGroups: [""]
     resources: [secrets]

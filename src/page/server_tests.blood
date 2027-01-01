@@ -1,0 +1,117 @@
+namespace molt.page
+
+priv fn watched() -> molt.Watched { molt.Watched { spaces: ["a", "b"], interval: 60 } }
+
+test "the board has the last check of each Deployment" {
+    let desk = Desk.new(watched())
+    desk.board.apps = [molt.ui.App { space: "a", name: "x" }, molt.ui.App { space: "a", name: "y" }]
+    desk.check("a/x", "", 10)
+    desk.check("a/x", "HTTP 401", 20)
+    desk.check("a/x", "HTTP 401", 30)
+    desk.check("b/", "HTTP 403", 30)
+    let board = desk.view(40)
+    assert board.now == 40
+    assert board.apps[0].checked == 30 && board.apps[0].problem == "HTTP 401" && board.apps[0].problem_since == 20
+    assert board.apps[1].checked == 0 && board.apps[1].problem == ""
+    assert board.blocked == [molt.ui.Blocked { space: "b", why: "HTTP 403" }]
+    desk.check("a/x", "", 50)
+    desk.check("b/", "", 50)
+    assert desk.view(50).apps[0].problem == "" && desk.view(50).blocked.is_empty()
+}
+
+/// Namespace `a` has one Deployment. `b` can't be read.
+priv layer HalfInventory: Inventory {
+    fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble } {
+        if space == "b" { fail molt.trouble("HTTP 403") }
+        [molt.ui.App { space: space.clone(), name: "x" }]
+    }
+}
+
+test "a namespace that can't be read keeps its last known Deployments" {
+    let old = Desk.new(watched())
+    old.board.apps = [molt.ui.App { space: "a", name: "gone" }, molt.ui.App { space: "b", name: "y" }]
+    let desk = Shared.new_mutex<Desk>(move old)
+    defer Shared.release_mutex(move desk)
+    provide { HalfInventory } { look(desk) }
+    let board = view(desk, 0)
+    assert board.loaded
+    assert [a.name.clone() for a in board.apps] == ["x", "y"]
+    assert board.blocked == [molt.ui.Blocked { space: "b", why: "HTTP 403" }]
+}
+
+test "only names of this machine are answered" {
+    for host in ["localhost", "localhost:8080", "LOCALHOST:1", "127.0.0.1:8080", "[::1]:8080", "[::1]"] { assert is_local(host) }
+    for host in ["", "evil.example", "evil.example:8080", "localhost.evil.example", "molt.example", "127.0.0.1.evil.example", "localhost@evil.example", "molt.molt.svc:8080", "10.0.0.1:8080", "[::2]:8080"] { assert !is_local(host) }
+}
+
+priv fn get(server: http.TestServer, path: str, host: str, cookie: str = "") -> http.TestRes needs { http.Exchange } {
+    server.call(http.TestReq.get(path).host(host).header("Cookie", cookie))
+}
+priv fn post(server: http.TestServer, path: str, body: str, origin: str) -> http.TestRes needs { http.Exchange } {
+    server.call(http.TestReq.post(path).host("localhost").header("Origin", origin).header("Content-Type", "application/x-www-form-urlencoded").body_text(body))
+}
+
+priv const PATHS: [str; 4] = ["/", "/apps/a", "/apps/a/storefront", "/apps/a/storefront/storefront"]
+
+test "the page's routes" {
+    let old = Desk.new(watched())
+    old.board.loaded = true
+    old.board.apps = [molt.ui.App { space: "a", name: "storefront" }]
+    let desk = Shared.new_mutex<Desk>(move old)
+    defer Shared.release_mutex(move desk)
+    let door = Shared.new_mutex<Door>(Door.new("admin", std.Redacted.new("a b&c")))
+    defer Shared.release_mutex(move door)
+    provide { std.sys.Host, http.SseHub.Memory(.{}), Page(desk, door, "molt.example", "src/ui") } {
+        let server = http.TestServer.new()?
+        // Without a login, no page tells more than which one was asked for.
+        for path in PATHS {
+            let asked = get(server, path, "localhost", "molt-80=guess")
+            assert asked.status == 401 && asked.body_text()?.contains("Password") && asked.body_text()?.contains("value=\"$path\"")
+        }
+        assert !get(server, "/", "localhost").body_text()?.contains("storefront")
+        assert get(server, "/assets/page.css", "localhost").status == 200
+        assert get(server, "/assets/nothing.css", "localhost").status == 404
+        assert get(server, "/nothing", "localhost").status == 404
+
+        let wrong = post(server, "/login", "username=admin&password=%3Cb%3E&to=/", "http://localhost")
+        assert wrong.status == 401 && wrong.header("Set-Cookie") is .None && wrong.body_text()?.contains("Wrong username or password") && !wrong.body_text()?.contains("&lt;b")
+        assert post(server, "/login", "username=admin&password=a+b%26c", "https://evil.example").status == 403
+        let right = post(server, "/login", "username=admin&password=a+b%26c&to=/apps/a/storefront", "http://localhost")
+        assert right.status == 303 && right.header("Location") == .Some("/apps/a/storefront")
+        let set = (right.header("Set-Cookie") ?? "").to_owned()
+        assert set.contains("; HttpOnly") && set.contains("; SameSite=Lax")
+        let mine = set.split(";")[0].clone()
+        for to in ["https://evil.example/", "//evil.example", "/\\evil.example", "/login", "/nothing"] {
+            assert post(server, "/login", "username=admin&password=a+b%26c&to=$to", "http://localhost").header("Location") == .Some("/")
+        }
+
+        let all = get(server, "/", "localhost:80", mine)
+        assert all.status == 200 && all.body_text()?.contains("storefront")
+        // Nothing from other sites, and not inside one.
+        assert (all.header("Content-Security-Policy") ?? "").contains("default-src 'none'")
+        assert all.header("X-Frame-Options") == .Some("DENY")
+        assert get(server, "/apps/a/storefront", "localhost", mine).body_text()?.contains("Active rollout")
+        assert get(server, "/apps/a/storefront/storefront", "localhost", mine).body_text()?.contains("Close details")
+        assert server.call(http.TestReq.post("/").host("localhost")).status == 405
+        for path in PATHS {
+            let refused = get(server, path, "evil.example", mine)
+            assert refused.status == 403 && !refused.body_text()?.contains("storefront")
+        }
+        for path in ["/live", "/assets/page.css", "/login", "/nothing"] { assert get(server, path, "evil.example", mine).status == 403 }
+
+        // Under the public name only as HTTPS, which also goes for the cookie.
+        assert !set.contains("Secure")
+        for origin in ["https://molt.example", "http://molt.example", "https://evil.example"] {
+            let public = server.call(http.TestReq.post("/login").host("molt.example").header("Origin", origin).header("Content-Type", "application/x-www-form-urlencoded").body_text("username=admin&password=a+b%26c"))
+            assert if origin == "https://molt.example" { public.status == 303 && (public.header("Set-Cookie") ?? "").contains("; Secure") } else { public.status == 403 }
+        }
+        assert get(server, "/", "Molt.Example:443").status == 401 && get(server, "/", "molt.example.evil.example", mine).status == 403
+        // Strangers get no stream to hold open, only the word to log in.
+        let stranger = get(server, "/live", "molt.example")
+        assert stranger.status == 200 && stranger.header("Content-Type") == .Some("text/event-stream") && stranger.body_text()? == "event: out\ndata: -\n\n"
+
+        let out = server.call(http.TestReq.post("/logout").host("localhost").header("Cookie", mine))
+        assert out.status == 303 && (out.header("Set-Cookie") ?? "").contains("Max-Age=0")
+        assert get(server, "/", "localhost", mine).status == 401
+    }
+}

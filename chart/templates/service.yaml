@@ -1,0 +1,18 @@
+{{- if .Values.ui.enabled }}
+# For the Ingress, and a lasting name for `kubectl port-forward`. Without `ui.host`, other pods get no
+# answer here: molt then listens only on its pod's loopback, where a port-forward arrives.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: molt
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  ports:
+    - name: ui
+      port: 8080
+      targetPort: ui
+{{- end }}

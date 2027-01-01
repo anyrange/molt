@@ -1,0 +1,61 @@
+/// The only page without WebAssembly: a plain form, drawn by molt alone.
+namespace molt.ui
+
+pub struct Login {
+    /// The address to open after it.
+    pub to: str = "/"
+    pub user: str = ""
+    pub problem: str = ""
+}
+
+pub fn draw_login(l: Login, mut v: web.View<()>) {
+    v.main(class: "login") { v =>
+        draw_backdrop(mut v)
+        v.div(class: "ask") { v =>
+            v.el("h1") { v => v.text("Log in to molt") }
+            // Its line is always there, so that nothing moves when it says something.
+            v.p(class: "problem", role: if l.problem.is_empty() { "" } else { "alert" }) { v => v.text(l.problem) }
+            v.form("login", "/login", { move _ => () }) { v =>
+                v.div(class: "fields") { v =>
+                    v.input("username", "Username", autocomplete: "username", value: l.user, required: true, autofocus: l.user.is_empty())
+                    v.input("password", "Password", kind: .Password, autocomplete: "current-password", required: true, autofocus: !l.user.is_empty())
+                }
+                v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "to"); v.attr("value", l.to) }
+                v.submit("Log in")
+            }
+        }
+    }
+}
+
+/// The canvas of the tree, where the login stands in for the Deployment: what leads to it on the left,
+/// and on the right its pods, with the old ones about to go. No names, as nobody has logged in yet.
+priv fn draw_backdrop(mut v: web.View<()>) {
+    v.div(class: "backdrop", decorative: true) { v =>
+        v.el("svg") { v =>
+            v.attr("viewBox", "0 0 1680 600")
+            v.el("path", class: "wire") { v => v.attr("d", "M282 300H362M574 300H680M1000 300H1052V181H1106M1052 300V419H1106M1318 181H1358V95H1398M1358 181H1398M1358 181V267H1398") }
+            v.el("path", class: "wire old") { v => v.attr("d", "M1318 419H1398") }
+            for n in NODES {
+                v.el("g", class: if n.old { "old" } else { "new" }) { v =>
+                    v.attr("transform", "translate(${n.x} ${n.y})")
+                    v.el("rect", class: "box") { v => v.attr("width", "212"); v.attr("height", "58"); v.attr("rx", "8") }
+                    v.el("path", class: "sign") { v => v.attr("d", n.icon.path); v.attr("transform", "translate(15 19) scale(1.25)") }
+                    v.el("rect", class: "bar") { v => v.attr("x", "52"); v.attr("y", "18"); v.attr("width", "${n.long}"); v.attr("height", "7"); v.attr("rx", "3.5") }
+                    v.el("rect", class: "bar") { v => v.attr("x", "52"); v.attr("y", "34"); v.attr("width", "${n.long / 2}"); v.attr("height", "7"); v.attr("rx", "3.5") }
+                }
+            }
+        }
+    }
+}
+
+priv struct Spot { icon: Icon, x: u64, y: u64, long: u64, old: bool = false }
+priv const NODES: [Spot; 8] = [
+    Spot { icon: ENTRY, x: 70, y: 271, long: 104 }
+    Spot { icon: SERVICE, x: 362, y: 271, long: 84 }
+    Spot { icon: SET, x: 1106, y: 152, long: 112 }
+    Spot { icon: POD, x: 1398, y: 66, long: 132 }
+    Spot { icon: POD, x: 1398, y: 152, long: 132 }
+    Spot { icon: POD, x: 1398, y: 238, long: 132 }
+    Spot { icon: SET, x: 1106, y: 390, long: 112, old: true }
+    Spot { icon: POD, x: 1398, y: 390, long: 132, old: true }
+]

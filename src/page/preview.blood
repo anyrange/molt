@@ -1,0 +1,220 @@
+/// Runs the real poll and page against a made-up cluster, for working on the page:
+///
+///     src/ui/build.sh && blood run molt.page.preview.main
+///
+/// Log in as `admin` with the password `preview`. `-- empty` shows a cluster where nothing follows molt yet, and `-- strain` one with many pods, a pod
+/// that fits nowhere and a namespace that can't be read.
+///
+/// `-- real URL TOKEN_FILE NAMESPACE...` reads a real Kubernetes API instead. It changes nothing there
+/// and reads no pull secrets, so images that need a login can't be checked.
+namespace molt.page.preview
+
+priv const PORT: u16 = 8080
+/// Seconds between pushes of new images, and how long their pods take to start.
+priv const PUSH: i64 = 45
+priv const START: i64 = 12
+
+priv struct Fake {
+    space: str
+    name: str
+    images: Vec<str>
+    replicas: u64
+    /// How many pushes ago the last image was made, or 0 for one that gets new images now.
+    quiet: i64 = 1
+    version: u64 = 1
+    saved: str = ""
+    rollouts: Vec<molt.ui.Rollout> = []
+}
+
+priv const LOCKED: str = "payments"
+
+priv fn cluster(now: i64, strain: bool) -> Vec<Fake> {
+    let apps: Vec<Fake> = [
+        Fake { space: "shop", name: "storefront", images: ["ghcr.io/acme/storefront:main"], replicas: 3, quiet: 0 }
+        Fake { space: "shop", name: "checkout-api", images: ["ghcr.io/acme/checkout-migrations:main", "ghcr.io/acme/checkout-api:main"], replicas: 2 }
+        Fake { space: "shop", name: "recommendations-nightly-batch-scheduler", images: ["registry.internal.acme.example:5000/data-platform/recommendations/scheduler:nightly"], replicas: 1 }
+        Fake { space: "shop", name: "search", images: ["ghcr.io/acme/search:edge"], replicas: 2 }
+        Fake { space: "tools", name: "docs", images: ["docker.io/acme/docs:latest"], replicas: 1 }
+        Fake { space: "tools", name: "load-test", images: ["ghcr.io/acme/load-test:latest"], replicas: 0 }
+    ]
+    if strain {
+        apps.push(Fake { space: "shop", name: "thumbnail-workers", images: ["ghcr.io/acme/thumbnails:main"], replicas: 40 })
+        apps.push(Fake { space: "tools", name: "model-training", images: ["ghcr.io/acme/training:latest"], replicas: 1 })
+    }
+    for a in mut apps {
+        let followed = a.images.clone()
+        for n in 0..4u64 {
+            let by_molt = n != 0 && n != 2
+            let images = [molt.ui.Tagged { image: i.clone(), digest: if by_molt { digest(i, n.to_i64()) } else { "" } } for i in followed]
+            let age = (4 - n.to_i64()) * 31_000 + a.name.len().to_i64() * 977
+            a.rollouts.push(molt.ui.Rollout { set: "${a.name}-${short(a.name, n)}", revision: n + 1, at: now - age, by_molt, images })
+        }
+        let last = a.rollouts[3].images.clone()
+        a.saved = std.text.join(["${i.image}@${i.digest}" for i in last], " ")
+    }
+    apps
+}
+
+/// Made up, but always the same for the same image and push.
+priv fn digest(image: str, push: i64) -> str {
+    "sha256:${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$image $push")))}"
+}
+priv fn short(name: str, n: u64) -> str { digest(name, n.to_i64())[7..16].clone() }
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv layer FakeCluster(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): molt.Cluster needs { std.sys.Clock } {
+    fn deployments(space: str) -> Vec<molt.Deployment> fails { molt.Trouble } {
+        let out: Vec<molt.Deployment> = []
+        Shared.with_mutex<Vec<Fake>, ()>(state) { mut apps =>
+            for a in apps { if a.space == space { out.push(molt.Deployment { space: a.space.clone(), name: a.name.clone(), version: "${a.version}", policy: "force", deployed: a.saved.clone(), images: a.images.clone(), pull_secrets: [] }) } }
+        }
+        out
+    }
+    fn logins(_space: str, _secret: str) -> Vec<molt.Login> fails { molt.Trouble } { [] }
+    fn save(d: molt.Deployment, deployed: str, restart: Option<str>) fails { molt.Trouble } {
+        let at = now()
+        Shared.with_mutex<Vec<Fake>, ()>(state) { mut apps =>
+            for a in mut apps {
+                if a.space != d.space || a.name != d.name { continue }
+                a.version += 1
+                a.saved = deployed.clone()
+                if restart is .None { continue }
+                let revision = a.rollouts.len() + 1
+                let digests = molt.saved_digests(deployed)
+                let followed = a.images.clone()
+                let images = [molt.ui.Tagged { image: i.clone(), digest: digests.lookup(i) ?? "" } for i in followed]
+                a.rollouts.push(molt.ui.Rollout { set: "${a.name}-${short(a.name, revision)}", revision, at, by_molt: true, images })
+            }
+        }
+    }
+}
+
+priv layer FakeRegistry(started: i64): molt.Registry needs { std.sys.Clock } {
+    fn digest(image: molt.Image, _logins: Vec<molt.Login>) -> str fails { molt.Trouble } {
+        let text = "${image.registry}/${image.repo}:${image.tag}"
+        if image.repo.ends_with("scheduler") { fail molt.trouble("GET https://${image.registry}/token?service=registry&scope=repository%3Adata-platform%2Frecommendations%2Fscheduler%3Apull: HTTP 401") }
+        let pushes = if image.repo.ends_with("storefront") { (now() - started) / PUSH } else { 0 }
+        molt.page.preview.digest(text, 3 + pushes)
+    }
+}
+
+/// The real Deployments, for looking only.
+priv layer ReadOnly(move base: str, move token_path: str): molt.Cluster needs { http.Client, std.sys.Fs, std.Log } {
+    fn deployments(space: str) -> Vec<molt.Deployment> fails { molt.Trouble } {
+        let out: Vec<molt.Deployment> = []
+        provide { molt.Cluster.Live(base.clone(), token_path.clone(), true) } {
+            for d in move molt.Cluster.deployments(space)? { d.pull_secrets = []; out.push(d) }
+        }
+        out
+    }
+    fn logins(_space: str, _secret: str) -> Vec<molt.Login> fails { molt.Trouble } { [] }
+    fn save(d: molt.Deployment, deployed: str, _restart: Option<str>) fails { molt.Trouble } {
+        std.Log.info("would deploy $deployed to ${d.space}/${d.name}")
+    }
+}
+
+priv layer FakeInventory(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): molt.page.Inventory needs { std.sys.Clock } {
+    fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble } {
+        if space == LOCKED { fail molt.trouble("GET /apis/apps/v1/namespaces/$space/deployments: HTTP 403") }
+        let at = now()
+        let out: Vec<molt.ui.App> = []
+        Shared.with_mutex<Vec<Fake>, ()>(state) { mut apps => for a in apps { if a.space == space { out.push(look_at(a, at)) } } }
+        out
+    }
+}
+
+priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
+    let rollouts = a.rollouts.clone()
+    rollouts.reverse()
+    let age = now - rollouts[0].at
+    // The new pods come up one after the other, and each one replaces an old one.
+    let up = if age >= START { a.replicas } else { age.to_u64() * a.replicas / START.to_u64() }
+    let crashing = a.name == "search" || a.name == "thumbnail-workers"
+    let homeless = a.name == "model-training"
+    for n in 0..a.replicas {
+        let bad = crashing && n == 1
+        let status = if homeless { "Pending" } else if bad { "CrashLoopBackOff" } else if n < up { "Running" } else { "ContainerCreating" }
+        rollouts[0].pods.push(pod(rollouts[0], n, status))
+        if homeless { rollouts[0].pods[0].node = ""; rollouts[0].pods[0].unplaced = "0/3 nodes are available: 3 Insufficient nvidia.com/gpu." }
+        if n >= up { rollouts[1].pods.push(pod(rollouts[1], n, "Running")) }
+    }
+    rollouts.truncate(11)
+    molt.ui.App {
+        space: a.space.clone()
+        name: a.name.clone()
+        images: rollouts[0].images.clone()
+        health: if a.replicas == 0 { .Stopped } else if crashing || homeless { .Failing } else if up < a.replicas { .Rolling } else { .Ready }
+        ready: if homeless { 0 } else if crashing { a.replicas - 1 } else { a.replicas }
+        wanted: a.replicas
+        rollouts
+        services: if doors(a.name) == 0 { [] } else { [molt.ui.Service { name: a.name.clone(), reach: "ClusterIP", ports: [80], at: 1_790_000_000 }] }
+        entries: if doors(a.name) < 2 { [] } else {
+            [molt.ui.Entry { name: a.name.clone(), kind: if a.space == "tools" { "HTTPRoute" } else { "Ingress" }, ways: [molt.ui.Way { host: "${a.name}.acme.example", path: "/", service: a.name.clone() }], at: 1_790_000_000 }]
+        }
+    }
+}
+/// How much of a way there is to it from outside: none, a Service, or also an address.
+priv fn doors(name: str) -> u64 {
+    match name { "storefront" | "checkout-api" | "docs" => 2, "search" | "load-test" => 1, _ => 0 }
+}
+
+priv fn pod(of: molt.ui.Rollout, n: u64, status: str) -> molt.ui.Pod {
+    let started = status != "ContainerCreating" && status != "Pending"
+    let ready = status == "Running"
+    let restarts: u64 = if started && !ready { 7 } else { 0 }
+    let containers = [molt.ui.Container { name: "app-$i", image: of.images[i].image.clone(), digest: if started { of.images[i].digest.clone() } else { "" }, status: status.clone(), ready, restarts } for i in 0..of.images.len()]
+    molt.ui.Pod { name: "${of.set}-${short("pod $n", of.revision)[0..5]}", status: status.clone(), ready, restarts, at: of.at, node: "worker-${n + 1}", containers }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, molt.Log.Stderr } {
+        let stop = std.sys.Signals.open([.Term, .Int])?
+        defer std.sys.Signals.close(move stop)?
+        let args = std.os.args()
+        let .Some(real) = real_of(args) else {
+            provide { std.tasks.PoolTasks } { pretend(args.contains("empty"), args.contains("strain"), stop)? }
+            return
+        }
+        let watched = molt.Watched { spaces: real.spaces.clone(), interval: 60 }
+        let desk = Shared.new_mutex<molt.page.Desk>(molt.page.Desk.new(watched))
+        defer Shared.release_mutex(move desk)
+        let door = Shared.new_mutex<molt.page.Door>(door())
+        defer Shared.release_mutex(move door)
+        // Plain HTTP, for a proxy to the API on this machine.
+        let config = http.ClientReactorConfig { allow_private_ips: true, allow_http: true }
+        provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), molt.Registry.Live } {
+            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.page.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.page.Kept(desk) } {
+                molt.page.run_with_page(watched, PORT + 1, "", "src/ui/dist", desk, door, stop)?
+            }
+        }
+    }
+}
+
+priv fn door() -> molt.page.Door { molt.page.Door.new("admin", std.Redacted.new("preview")) }
+
+priv struct Real { base: str, token_path: str, spaces: Vec<str> }
+
+priv fn real_of(args: Vec<str>) -> Option<Real> {
+    for i in 0..args.len() {
+        if args[i] == "real" && i + 3 < args.len() {
+            let spaces: Vec<str> = []
+            for n in i + 3..args.len() { spaces.push(args[n].clone()) }
+            return .Some(Real { base: args[i + 1].clone(), token_path: args[i + 2].clone(), spaces })
+        }
+    }
+    .None
+}
+
+priv fn pretend(empty: bool, strain: bool, stop: std.sys.SignalWatcher) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log } fails { std.sys.IoError } {
+    let started = now()
+    let state = Shared.new_mutex<Vec<Fake>>(if empty { [] } else { cluster(started, strain) })
+    defer Shared.release_mutex(move state)
+    let watched = molt.Watched { spaces: if strain { ["shop", "tools", LOCKED.clone()] } else { ["shop", "tools"] }, interval: 5 }
+    let desk = Shared.new_mutex<molt.page.Desk>(molt.page.Desk.new(watched))
+    defer Shared.release_mutex(move desk)
+    let door = Shared.new_mutex<molt.page.Door>(door())
+    defer Shared.release_mutex(move door)
+    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), molt.page.Kept(desk) } {
+        molt.page.run_with_page(watched, PORT, "", "src/ui/dist", desk, door, stop)?
+    }
+}
