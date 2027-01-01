@@ -166,9 +166,12 @@ priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
             v.h2 { v => v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }) { v => v.text(a.name) } }
             v.p(class: "soft") { v => v.text(a.space) }
         }
+        v.div(class: "pulse") { v =>
+            v.p { v => draw_health(a.health, mut v) }
+            v.p(class: "soft") { v => v.text(if a.wanted == 0 { "No pods" } else { "${a.ready} of ${count(a.wanted, "pod")}" }) }
+            draw_ticks(a, mut v)
+        }
         v.dl { v =>
-            fact("Health", mut v) { v => draw_health(a.health, mut v) }
-            fact("Pods", mut v) { v => draw_pods(a, mut v) }
             if !a.images.is_empty() { fact("Image status", mut v) { v => draw_tag(tag_of(a), mut v) } }
             fact("Image", mut v) { v =>
                 if a.images.is_empty() { v.text("None to follow"); return }

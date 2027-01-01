@@ -66,6 +66,16 @@ summary { cursor: pointer; }
 .status { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .status.idle { color: var(--soft); }
 
+/* The pods, a tick for each. */
+.ticks { display: flex; gap: 2px; height: 6px; }
+.ticks span { flex: 1; max-width: 24px; background: var(--soft); }
+/* Dimmed, so that one broken pod stands out among many. */
+.ticks .good { background: color-mix(in oklab, var(--good) 50%, var(--card)); }
+.ticks .rolling { background: var(--rolling); }
+.ticks .bad { background: var(--bad); }
+.ticks .idle { background: var(--wire); }
+.strip .ticks { margin-top: 10px; }
+
 /* The side */
 
 .side { position: sticky; z-index: 3; top: 0; display: flex; flex-direction: column; height: 100dvh; overflow-y: auto; overscroll-behavior: contain; padding: 0 8px; }
@@ -140,7 +150,10 @@ legend { margin: 0 12px 4px; }
 .card header { display: flex; align-items: baseline; gap: 12px; }
 .card h2 { flex: 1; min-width: 0; }
 .card header .soft { font-size: 14px; }
-.card dl { display: grid; gap: 4px; margin-top: 10px; }
+.card dl { display: grid; gap: 4px; margin-top: 14px; }
+.pulse { display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; margin-top: 8px; }
+.pulse .status { font-weight: 500; }
+.pulse .ticks { grid-column: 1 / -1; }
 .card dl > div { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; }
 /* The whole card opens the Deployment. */
 .card h2 a::after { content: ""; position: absolute; inset: 0; }
