@@ -7,10 +7,14 @@ pub enum Route {
     All
     @web.Route("/apps/{space}/{name}")
     One { space: str, name: str }
-    /// With the details of one part of it: a ReplicaSet or a pod, by name.
+    /// With its history, or the details of one part of it: a ReplicaSet or a pod, by name. Those names
+    /// start with the Deployment's and have a hash, so none of them is `history`.
     @web.Route("/apps/{space}/{name}/{item}")
     Item { space: str, name: str, item: str }
 }
+
+/// The page with all rollouts of a Deployment.
+priv const HISTORY_ITEM: str = "history"
 
 /// The page of the same Deployment without details, or none for the list.
 priv fn owner(r: Route) -> Option<Route> {
@@ -40,7 +44,12 @@ pub struct State {
     pub quiet: u64 = 0
     /// Names the connection. A new number opens a new one.
     pub attempt: u64 = 0
+    pub picks: Vec<Pick> = []
     pub query: str = ""
+    /// The list as lines instead of tiles.
+    pub lines: bool = false
+    /// Whether a phone shows the filters, for which it has little room.
+    pub filtering: bool = false
     /// What someone just asked to copy, for a moment.
     pub copying: str = ""
     /// Whether the browser did it, once it said so.
@@ -51,8 +60,11 @@ pub enum Msg {
     Heard(web.StreamEvent)
     Tick
     Went(Route)
+    Picked(Pick, bool)
     Searched(str)
     Cleared
+    Lines(bool)
+    Filtering
     Find
     Copy(str)
     Copied(bool)
@@ -69,14 +81,14 @@ pub fn app() -> web.App<State, Msg, Props> {
 }
 
 pub fn init(move p: Props) -> State {
-    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, query: "", copying: "", copied: .None }
+    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, picks: [], query: "", lines: false, filtering: false, copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.route<Route, Msg> { move r => .Went(move r) }
     sub.events("live-${s.attempt}", LIVE, events: [BOARD.clone(), TIME.clone()]) { move e => .Heard(move e) }
     sub.every("tick", std.time.seconds(TICK.to_i64()), .Tick)
-    sub.shortcut("/", .Find)
+    if s.route is .All { sub.shortcut("/", .Find) }
     sub.clipboard("copy") { done => .Copied(done) }
     if !s.copying.is_empty() { sub.after("copied-${s.copying}", std.time.seconds(2), .Forget) }
     if s.route is .Item { .. } { sub.shortcut("Escape", .Closed, prevent: false) }
@@ -91,8 +103,15 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if s.quiet >= TOO_QUIET { s.link = .Lost; s.quiet = 0; s.attempt += 1 }
         }
         .Went(route) => went(mut s, move route, mut c)
+        .Picked(pick, on) => {
+            s.picks = [p.clone() for p in s.picks if p != pick]
+            if on { s.picks.push(move pick) }
+        }
+        .Lines(on) => s.lines = on
+        .Filtering => s.filtering = !s.filtering
         .Searched(text) => s.query = move text
         .Cleared => {
+            s.picks = []
             s.query = ""
             // The button that did this is gone now.
             c.focus(heading_id())

@@ -1,42 +1,55 @@
-/// What a board means for the people who look at it: how each Deployment does, and why.
+/// What a board means for the people who look at it: what to show, how each Deployment does, and why.
 namespace molt.ui
 
-/// The one thing to know about a Deployment, worst first.
-@derive(Copy, Eq, Show)
-pub enum Status {
-    /// Its pods have trouble.
-    Broken
-    /// Its pods are fine, but molt can't see whether there is a new image.
-    Blind
-    Rolling
-    Off
-    Fine
+/// How the last check of a Deployment's images went.
+@derive(Copy, Eq, Show, web.Wire)
+pub enum Tag { Current, Failed, Unchecked }
+
+pub fn tag_of(a: App) -> Tag {
+    if !a.problem.is_empty() { .Failed } else if a.checked == 0 { .Unchecked } else { .Current }
 }
 
-pub fn status_of(a: App) -> Status {
-    match a.health {
-        .Failing => .Broken
-        _ if !a.problem.is_empty() => .Blind
-        .Rolling => .Rolling
-        .Stopped => .Off
-        .Ready => .Fine
+/// A ticked filter.
+@derive(Eq, Show, web.Wire)
+pub enum Pick { Health(Health), Image(Tag), Space(str) }
+
+pub fn fits(a: App, p: Pick) -> bool {
+    match p { .Health(h) => a.health == h, .Image(t) => tag_of(a) == t, .Space(space) => a.space == space }
+}
+
+/// A Deployment must fit one pick of each kind that has any, and the search.
+pub fn shown(a: App, picks: Vec<Pick>, query: str) -> bool {
+    for p in picks {
+        let any = false
+        for other in picks { if alike(p, other) && fits(a, other) { any = true } }
+        if !any { return false }
     }
-}
-
-pub fn Status.label(s: Status) -> str { match s { .Broken => "Unhealthy", .Blind => "Can't check", .Rolling => "Rolling out", .Off => "Scaled to zero", .Fine => "Healthy" } }
-/// Whether someone has to do something.
-pub fn Status.bad(s: Status) -> bool { s == .Broken || s == .Blind }
-
-pub fn matches(a: App, query: str) -> bool {
     let text = "${a.space}/${a.name}"
     for i in a.images { text.push(" ${i.image}") }
     std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(query.trim()))
 }
 
+priv fn alike(a: Pick, b: Pick) -> bool {
+    match (a, b) { (.Health(_), .Health(_)) | (.Image(_), .Image(_)) | (.Space(_), .Space(_)) => true, _ => false }
+}
+
+/// Whether someone has to do something.
+pub fn App.bad(a: App) -> bool { a.health == .Failing || tag_of(a) == .Failed }
+
+/// Broken ones first, then those that can't be checked. The others keep their order, so that nothing
+/// jumps during a rollout.
+pub fn listed(s: State) -> Vec<App> {
+    let all = [a.clone() for a in s.board.apps if shown(a, s.picks, s.query)]
+    let out = [a.clone() for a in all if a.health == .Failing]
+    for a in all { if a.health != .Failing && a.bad() { out.push(a.clone()) } }
+    for a in all { if !a.bad() { out.push(a.clone()) } }
+    out
+}
+
 pub fn summary(b: Board) -> str {
     if b.apps.is_empty() { return "Nothing to follow yet" }
-    let bad = [1u64 for a in b.apps if status_of(a).bad()].len()
-    let rolling = [1u64 for a in b.apps if status_of(a) == .Rolling].len()
+    let bad = [1u64 for a in b.apps if a.bad()].len()
+    let rolling = [1u64 for a in b.apps if a.health == .Rolling].len()
     if bad > 0 { return "$bad of ${count(b.apps.len(), "Deployment")} ${if bad == 1 { "needs" } else { "need" }} attention" }
     if rolling > 0 { return "$rolling of ${count(b.apps.len(), "Deployment")} rolling out" }
     "Everything is up to date"

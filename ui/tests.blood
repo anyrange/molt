@@ -6,6 +6,7 @@ test "times and digests are short" {
     assert ago(100, 90) == "just now"
     assert ago(0, 90) == "90 s ago" && ago(0, 120) == "2 min ago" && ago(0, 7200) == "2 h ago" && ago(0, 172_800) == "2 days ago"
     assert short("sha256:0123456789abcdef") == "0123456789ab"
+    assert cut("web-1-a") == 0 && cut("storefront-6940cd232-d3617") == 15 && cut("éééééé") == 0
     assert short("") == "" && short("sha256:ab") == "ab" && short("ééééééééé") == "éééééé"
 }
 
@@ -61,18 +62,18 @@ test "what the cluster says can't become markup" {
     }
 }
 
-test "broken pods weigh more than a registry that can't be read" {
-    assert status_of(App { problem: "x" }) == .Blind && status_of(App { health: .Failing, problem: "x" }) == .Broken
-    assert why(App { health: .Failing, problem: "x" }) == .Some("Only 0 of 0 pods ready.") && why(App {}) is .None
+test "broken ones come first, then those that can't be checked" {
+    let b = Board { apps: [App { space: "s", name: "a", health: .Rolling }, App { space: "s", name: "b" }, App { space: "s", name: "c", problem: "x" }, App { space: "s", name: "d", health: .Failing, problem: "x" }] }
+    assert [a.name.clone() for a in listed(State { board: b.clone() })] == ["d", "c", "a", "b"]
+    assert why(b.apps[3]) == .Some("Only 0 of 0 pods ready.") && why(b.apps[2]) == check_trouble(b.apps[2]) && why(b.apps[1]) is .None
 }
 
-test "trouble shows above the list too" {
-    let b = board("one")
-    b.apps.push(App { space: "s", name: "two", health: .Failing, checked: 50 })
-    let html = web.TestApp.new(app(), Props { board: b })?.render_html()
-    let list = html.split("<main")[1].clone()
-    seen(list, "/apps/s/one\"", 1)
-    seen(list, "/apps/s/two\"", 2)
+test "filters of one kind widen, and those of different kinds narrow" {
+    let a = App { space: "shop", name: "store", health: .Failing, checked: 1 }
+    assert shown(a, [.Health(.Ready), .Health(.Failing)], "")
+    assert shown(a, [.Health(.Failing), .Image(.Current), .Space("shop")], "")
+    assert !shown(a, [.Health(.Failing), .Space("tools")], "") && !shown(a, [.Image(.Failed)], "")
+    assert tag_of(App {}) == .Unchecked && tag_of(App { problem: "x" }) == .Failed
 }
 
 test "a revision shows what it replaced, where both are known" {
@@ -86,7 +87,7 @@ test "a revision shows what it replaced, where both are known" {
 
 test "the search looks at names, namespaces and images" {
     let a = App { space: "shop", name: "Store", images: [Tagged { image: "ghcr.io/acme/web:main" }] }
-    assert matches(a, "") && matches(a, " store ") && matches(a, "ACME/web") && matches(a, "shop/") && !matches(a, "other")
+    assert shown(a, [], "") && shown(a, [], " store ") && shown(a, [], "ACME/web") && shown(a, [], "shop/") && !shown(a, [], "other")
     assert short_image("ghcr.io/acme/web:main") == "acme/web:main" && short_image("localhost:5000/web") == "web"
     assert short_image("acme/web:main") == "acme/web:main" && short_image("web") == "web"
 
@@ -96,9 +97,13 @@ test "the search looks at names, namespaces and images" {
     assert t.input("query", "two")
     assert !t.render_html().contains("/apps/s/one") && t.render_html().contains("/apps/s/two")
     assert t.input("query", "three")
-    assert t.render_html().contains("No Deployment matches")
+    assert t.render_html().contains("No application matches")
     assert t.click("none/clear")
     assert t.state().query == "" && t.render_html().contains("/apps/s/one")
+    assert t.toggle("picks/health-bad", true)
+    assert !t.render_html().contains("/apps/s/one") && t.render_html().contains("Showing 1 of 2 Deployments")
+    assert t.toggle("picks/health-bad", false) && t.state().picks.is_empty()
+    assert t.click("lines") && t.state().lines
 }
 
 priv fn failing(p: Pod) -> App {
@@ -137,17 +142,20 @@ priv fn rolling() -> Props {
     Props { board: b, route: .One { space: "s", name: "web" } }
 }
 
-test "the graph shows what runs, and the history shows the rest" {
-    let html = web.TestApp.new(app(), rolling())?.render_html()
-    seen(html, "/apps/s/web/web-2\"", 2)
-    seen(html, "/apps/s/web/web-1\"", 1)
+test "the tree shows what runs, and the history shows the rest" {
+    let t = web.TestApp.new(app(), rolling())?
+    seen(t.render_html(), "/apps/s/web/web-2\"", 1)
+    seen(t.render_html(), "/apps/s/web/web-1\"", 0)
+    t.emit_route("/apps/s/web/history")
+    seen(t.render_html(), "/apps/s/web/web-2\"", 2)
+    seen(t.render_html(), "/apps/s/web/web-1\"", 1)
 }
 
 priv fn seen(html: str, part: str, times: u64) {
     assert html.split(part).len() == times + 1
 }
 
-test "a part of the graph opens its details, and Escape closes them" {
+test "a part of the tree opens its details, and Escape closes them" {
     let t = web.TestApp.new(app(), rolling())?
     assert !t.render_html().contains("Close details")
     t.emit_route("/apps/s/web/web-2-a")
@@ -166,8 +174,8 @@ test "a revision is as healthy as its worst pod" {
     let good = Pod { status: "Running", ready: true }
     let slow = Pod { status: "Running" }
     let bad = Pod { status: "ImagePullBackOff" }
-    assert Rollout {}.status_of() == .Off && Rollout { pods: [good.clone()] }.status_of() == .Fine
-    assert Rollout { pods: [good.clone(), slow.clone()] }.status_of() == .Rolling && Rollout { pods: [slow.clone(), bad, good.clone()] }.status_of() == .Broken
+    assert Rollout {}.health() == .Stopped && Rollout { pods: [good.clone()] }.health() == .Ready
+    assert Rollout { pods: [good.clone(), slow.clone()] }.health() == .Rolling && Rollout { pods: [slow.clone(), bad, good.clone()] }.health() == .Failing
     assert slow.says() == "Not ready" && good.says() == "Running" && Pod { status: "ContainerCreating" }.says() == "Starting"
 }
 
