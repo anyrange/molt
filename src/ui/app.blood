@@ -236,8 +236,15 @@ priv fn heard(mut s: State, move event: web.StreamEvent) {
     }
 }
 
+/// The title of the tab, with what the page is about first.
 pub fn title(route: Route) -> str {
-    match route { .All => "molt", .Space { space } => "$space | molt", .One { space, name } => "$name in $space | molt", .Item { space, item, .. } => "$item in $space | molt" }
+    let about = match route {
+        .All => "Applications"
+        .Space { space } => space.clone()
+        .One { name, .. } => name.clone()
+        .Item { name, item, .. } => if item == DETAILS { name.clone() } else { "${item.replace("service~", "").replace("ingress~", "").replace("route~", "")} - $name" }
+    }
+    "$about - Molt"
 }
 
 /// What the browser calls. The names are blood-web's.

@@ -300,3 +300,9 @@ test "a card tells the health by its colour, and in words to those who hear it" 
     let card = html[html.find("<article") ?? 0..html.find("</article>") ?? 0]
     assert card.contains("card bad") && card.contains("Unhealthy</p>") && !card.contains("1 of 2")
 }
+
+test "the tab says first what the page is about" {
+    assert title(.All) == "Applications - Molt" && title(.Space { space: "shop" }) == "shop - Molt"
+    assert title(.One { space: "shop", name: "web" }) == "web - Molt" && title(.Item { space: "shop", name: "web", item: DETAILS }) == "web - Molt"
+    assert title(.Item { space: "shop", name: "web", item: "web-1-a" }) == "web-1-a - web - Molt" && title(.Item { space: "shop", name: "web", item: service_item("front") }) == "front - web - Molt"
+}

@@ -188,7 +188,7 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
 priv fn head(title: str) -> web.Head { web.Head { title: title.clone(), color_scheme: "light dark", icons: web.Icons { svg: "/assets/icon.svg" }, styles: ["/assets/page.css"] } }
 
 priv fn login_page(status: u16, login: molt.ui.Login) -> http.Response {
-    let page = web.http.auto_page(head("Log in to molt"), tier: .Some(.Static)) { v => molt.ui.draw_login(login, mut v) }
+    let page = web.http.auto_page(head("Login - Molt"), tier: .Some(.Static)) { v => molt.ui.draw_login(login, mut v) }
     page.status = status
     page
 }
