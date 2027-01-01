@@ -64,34 +64,6 @@ priv fn draw_status(class: str, i: Icon, text: str, mut v: web.View<Msg>) {
 priv fn draw_health(h: Health, mut v: web.View<Msg>) { draw_status(h.class(), h.icon(), h.label(), mut v) }
 priv fn draw_tag(t: Tag, mut v: web.View<Msg>) { draw_status(t.class(), t.icon(), t.label(), mut v) }
 
-/// How many ticks a row has room for on a phone.
-priv const TICKS: u64 = 40
-
-/// One tick for each pod, the broken ones first. `idle` stands for a pod that should be there.
-/// With more pods than ticks each one stands for several, but a single broken pod still shows.
-pub fn ticks(a: App) -> Vec<str> {
-    let all: Vec<Health> = []
-    for r in a.rollouts { for p in r.pods { all.push(p.health()) } }
-    let missing = if a.wanted > all.len() { a.wanted - all.len() } else { 0 }
-    let total = all.len() + missing
-    let bad = share([1u64 for h in all if h == .Failing].len(), total)
-    let rolling = share([1u64 for h in all if h == .Rolling].len(), total)
-    let idle = share(missing, total)
-    let room = std.num.min(total, TICKS)
-    let well = if all.contains(.Ready) { room - std.num.min(room, bad + rolling + idle) } else { 0 }
-    let out: Vec<str> = []
-    for _ in 0..bad { out.push("bad") }
-    for _ in 0..rolling { out.push("rolling") }
-    for _ in 0..well { out.push("good") }
-    for _ in 0..idle { out.push("idle") }
-    out
-}
-priv fn share(n: u64, total: u64) -> u64 { if total <= TICKS || n == 0 { n } else { std.num.max(n * TICKS / total, 1) } }
-/// Says nothing new to those who hear the page: the numbers stand beside it.
-priv fn draw_ticks(a: App, mut v: web.View<Msg>) {
-    v.div(class: "ticks", decorative: true) { v => for t in ticks(a) { v.span { v => v.class(t) } } }
-}
-
 /// Copies what people would otherwise have to select.
 priv fn draw_copy(s: State, text: str, what: str, mut v: web.View<Msg>) {
     let says = if s.copying == text { outcome(s) } else { "" }

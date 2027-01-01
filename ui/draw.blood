@@ -160,16 +160,13 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
     }
 }
 
+/// Its colour tells the health, and nothing more: what is wrong stands on the page it opens.
 priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
     v.el("article", class: "card") { v =>
+        v.class(a.health.class())
         v.header { v =>
             v.h2 { v => v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }) { v => v.text(a.name) } }
-            v.p(class: "soft") { v => v.text(a.space) }
-        }
-        v.div(class: "pulse") { v =>
-            v.p { v => draw_health(a.health, mut v) }
-            v.p(class: "soft") { v => v.text(if a.wanted == 0 { "No pods" } else { "${a.ready} of ${count(a.wanted, "pod")}" }) }
-            draw_ticks(a, mut v)
+            v.p(class: "hidden") { v => v.text(a.health.label()) }
         }
         v.dl { v =>
             if !a.images.is_empty() { fact("Image status", mut v) { v => draw_tag(tag_of(a), mut v) } }
@@ -179,6 +176,7 @@ priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
                 if a.images.len() != 1 { v.text(" and ${a.images.len() - 1} more") }
             }
             fact("Rollout", mut v) { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
+            fact("Namespace", mut v) { v => v.text(a.space) }
         }
     }
 }

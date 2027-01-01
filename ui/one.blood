@@ -43,7 +43,6 @@ priv fn draw_strip(s: State, a: App, mut v: web.View<Msg>) {
                 v.text("${a.ready} of ${a.wanted} pods ready")
                 if a.health == .Rolling && !a.rollouts.is_empty() { v.text(", ${ready_in(a.rollouts[0])} replaced") }
             }
-            draw_ticks(a, mut v)
         }
         fact("Image status", mut v) { v =>
             v.div(class: "big") { v => draw_tag(tag_of(a), mut v) }

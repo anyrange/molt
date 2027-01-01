@@ -265,12 +265,12 @@ test "on the page of a Deployment the filters narrow its tree" {
     assert t.state().parts.is_empty() && listed(t.state()).len() == 1
 }
 
-test "a card has a tick for each pod, and never hides the broken one" {
-    let few = App { wanted: 3, rollouts: [Rollout { pods: [Pod { status: "CrashLoopBackOff" }, Pod { ready: true }] }] }
-    assert ticks(few) == ["bad", "good", "idle"]
-    assert ticks(App {}).is_empty()
-    let pods: Vec<Pod> = [Pod { status: "CrashLoopBackOff" }]
-    for _ in 0..499 { pods.push(Pod { ready: true }) }
-    let many = ticks(App { wanted: 500, rollouts: [Rollout { pods: pods.clone() }] })
-    assert many.len() == 40 && many[0] == "bad" && many[1] == "good"
+test "a card tells the health by its colour, and in words to those who hear it" {
+    let b = board("one")
+    b.apps[0].health = .Failing
+    b.apps[0].wanted = 2
+    b.apps[0].ready = 1
+    let html = web.TestApp.new(app(), Props { board: b })?.render_html()
+    let card = html[html.find("<article") ?? 0..html.find("</article>") ?? 0]
+    assert card.contains("card bad") && card.contains("Unhealthy</p>") && !card.contains("1 of 2")
 }

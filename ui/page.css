@@ -17,7 +17,7 @@
   --edge: light-dark(#8a8a8a, #707070);
   --ink: light-dark(#1f1f1f, #e4e4e4);
   --soft: light-dark(#666, #979797);
-  /* Only for the signs. The words beside them stay neutral. */
+  /* Only for the signs and the cards. Words stay neutral. */
   --good: light-dark(#1a9a4b, #3fae6a);
   --rolling: light-dark(#2f6fe0, #6f9ff0);
   --bad: light-dark(#d92d20, #f0716a);
@@ -65,16 +65,6 @@ summary { cursor: pointer; }
 
 .status { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .status.idle { color: var(--soft); }
-
-/* The pods, a tick for each. */
-.ticks { display: flex; gap: 2px; height: 6px; }
-.ticks span { flex: 1; max-width: 24px; background: var(--soft); }
-/* Dimmed, so that one broken pod stands out among many. */
-.ticks .good { background: color-mix(in oklab, var(--good) 50%, var(--card)); }
-.ticks .rolling { background: var(--rolling); }
-.ticks .bad { background: var(--bad); }
-.ticks .idle { background: var(--wire); }
-.strip .ticks { margin-top: 10px; }
 
 /* The side */
 
@@ -146,21 +136,24 @@ legend { margin: 0 12px 4px; }
 
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 16px; }
 .cards > li { display: grid; }
-.card { position: relative; display: flex; flex-direction: column; min-width: 0; padding: 14px 16px 16px; background: var(--card); border-radius: 8px; }
-.card header { display: flex; align-items: baseline; gap: 12px; }
-.card h2 { flex: 1; min-width: 0; }
-.card header .soft { font-size: 14px; }
-.card dl { display: grid; gap: 4px; margin-top: 14px; }
-.pulse { display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; margin-top: 8px; }
-.pulse .status { font-weight: 500; }
-.pulse .ticks { grid-column: 1 / -1; }
+/* What there is to read lies on a second surface, which only a light edge and its shadow set apart.
+   The health is a colour that dissolves into the corner of the header, and nowhere else. */
+.card { isolation: isolate; position: relative; display: flex; flex-direction: column; min-width: 0; padding: 4px; background: var(--card); border-radius: 16px; box-shadow: inset 0 0 0 1px light-dark(rgb(0 0 0 / .06), rgb(255 255 255 / .06)); }
+.card::before { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: inherit; background: var(--tone, none); opacity: var(--much); mask: url("dither.svg") right top no-repeat; }
+.card.good { --tone: var(--good); --much: .4; }
+.card.rolling { --tone: var(--rolling); --much: .6; }
+/* The one that asks to be opened. */
+.card.bad { --tone: var(--bad); --much: .85; }
+.card header { padding: 9px 13px; }
+.card h2 { overflow-wrap: anywhere; }
+.card dl { flex: 1; display: grid; align-content: start; gap: 4px; padding: 12px 13px; background: var(--card); border-radius: 12px; box-shadow: 0 0 5px light-dark(rgb(0 0 0 / .07), rgb(0 0 0 / .25)), 0 2px 4px light-dark(rgb(0 0 0 / .05), rgb(0 0 0 / .22)); }
 .card dl > div { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; }
 /* The whole card opens the Deployment. */
 .card h2 a::after { content: ""; position: absolute; inset: 0; }
 .card h2 a:focus-visible { outline: none; }
-.card:has(h2 a:hover) { background: var(--fill); }
+.card:has(h2 a:hover), .card:has(h2 a:hover) dl { background: var(--fill); }
 .card:has(h2 a:focus-visible) { outline: 2px solid var(--ink); outline-offset: 1px; }
-.ghost { height: 240px; margin-top: 16px; background: var(--card); border-radius: 8px; }
+.ghost { height: 168px; margin-top: 16px; background: var(--card); border-radius: 8px; }
 
 /* One Deployment */
 
@@ -296,5 +289,8 @@ a.node:hover { background: var(--fill); }
 @media (forced-colors: active) {
   .icon, .event p:first-child::before, .picks input::before { forced-color-adjust: none; }
   .card, .node, .sheet { border: 1px solid; }
+  /* No shell has a colour here, so the word shows. */
+  .card::before { content: none; }
+  .card .hidden { position: static; width: auto; height: auto; clip-path: none; }
   .node[aria-current] { outline: 2px solid Highlight; }
 }
