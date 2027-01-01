@@ -108,8 +108,11 @@ priv fn draw_loading(mut v: web.View<Msg>) {
 
 priv fn draw_all(s: State, mut v: web.View<Msg>) {
     let b = s.board
+    let apps = listed(s)
+    let filtered = "Showing ${apps.len()} of ${count(b.apps.len(), "Deployment")}"
     v.header(class: "top") { v =>
-        v.el("h1", key: "heading", tab: .Skip) { v => v.text("Applications") }
+        v.el("h1", key: "heading", tab: .Skip) { v => v.text(if !b.loaded || !b.blocked.is_empty() { "Applications" } else if apps.len() == b.apps.len() { summary(b) } else { filtered }) }
+        v.p(class: "hidden", role: "status") { v => if apps.len() != b.apps.len() { v.text(filtered) } }
         v.el("search", class: "search") { v =>
             draw_icon(SEARCH, mut v)
             v.field("query", "Search by name or image", s.query, kind: .Search, placeholder: "Search by name or image", autocomplete: "off", attrs: [("spellcheck", "false"), ("autocapitalize", "none"), ("aria-keyshortcuts", "/")]) { move text => .Searched(move text) }
@@ -130,18 +133,12 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
             if b.blocked.is_empty() { draw_empty(b, mut v) }
             return
         }
-        let apps = listed(s)
         if apps.is_empty() {
             v.div(key: "none", class: "empty") { v =>
                 v.h2 { v => v.text("No application matches the search and filters") }
                 v.button("clear", "Clear search and filters", .Cleared, class: "button")
             }
             return
-        }
-        v.div(class: "sum") { v =>
-            v.p(role: "status") { v => v.text(if apps.len() == b.apps.len() { summary(b) } else { "Showing ${apps.len()} of ${count(b.apps.len(), "Deployment")}" }) }
-            // One piece for each, with those of the same health side by side.
-            v.div(class: "bar", decorative: true) { v => for h in HEALTHS { for a in apps { if a.health == h { v.span(class: h.class()) { _ => () } } } } }
         }
         v.ul(key: "apps", class: if s.lines { "apps lines" } else { "apps" }, role: "list") { v =>
             v.each(apps, { a => "${a.space}/${a.name}" }) { a, v => v.li { v => draw_tile(a, b.now, mut v) } }
@@ -151,12 +148,12 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
 
 priv fn draw_tile(a: App, now: i64, mut v: web.View<Msg>) {
     v.el("article", class: "tile") { v =>
-        v.class(a.health.class())
-        v.h2 { v => draw_icon(DEPLOY, mut v); v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }, title: a.name) { v => v.text(a.name) } }
+        draw_body(a, mut v)
+        v.h2 { v => v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }, title: a.name) { v => v.text(a.name) } }
         v.dl { v =>
             fact("Namespace", mut v) { v => v.text(a.space) }
             fact("Status", mut v) { v => draw_health(a.health, mut v); draw_tag(tag_of(a), mut v) }
-            fact("Pods", mut v) { v => draw_pods(a, mut v) }
+            fact("Pods", mut v) { v => v.text(pods_ready(a)) }
             fact("Image", mut v) { v =>
                 if a.images.is_empty() { v.text("None to follow"); return }
                 v.span(class: "cut", title: a.images[0].image) { v => v.text(short_image(a.images[0].image)) }

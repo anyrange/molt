@@ -39,7 +39,8 @@ priv fn draw_strip(s: State, a: App, mut v: web.View<Msg>) {
     v.dl(class: "strip") { v =>
         fact("App health", mut v) { v =>
             v.div(class: "big") { v => draw_health(a.health, mut v) }
-            v.p { v => draw_pods(a, mut v); if a.wanted != 0 { v.text(" pods ready") } }
+            draw_body(a, mut v)
+            v.p { v => v.text(if a.health == .Rolling && !a.rollouts.is_empty() { "${ready_in(a.rollouts[0])} of ${a.wanted} pods replaced" } else { pods_ready(a) }) }
         }
         fact("Image status", mut v) { v =>
             v.div(class: "big") { v => draw_tag(tag_of(a), mut v) }
@@ -56,11 +57,6 @@ priv fn draw_strip(s: State, a: App, mut v: web.View<Msg>) {
             let r = a.rollouts[0]
             v.div(class: "big") { v => v.text("Revision ${r.revision}") }
             v.p { v => v.text("${r.cause()}, "); draw_time(r.at, now, mut v) }
-            if a.health == .Rolling {
-                let new = ready_in(r)
-                v.p { v => v.text("$new of ${a.wanted} pods replaced") }
-                v.el("progress", label: "Pods replaced") { v => v.attr("max", "${a.wanted}"); v.attr("value", "$new") }
-            }
         }
     }
 }
@@ -120,6 +116,8 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
                 v.ul(role: "list") { v =>
                     v.each(sets, { r => r.set.clone() }) { r, v =>
                         v.li { v =>
+                            // The old skin, and what comes out of it.
+                            if sets.len() > 1 { v.class(if r.set == sets[0].set { "fresh" } else { "shed" }) }
                             draw_node(a, item, r.set, mut v) { v =>
                                 draw_kind(SET, "rs", mut v)
                                 draw_name(r.set, mut v)
