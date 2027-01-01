@@ -6,12 +6,15 @@ on:
   pull_request:
 permissions:
   contents: read
-  packages: write
 jobs:
-  # Tests and builds on every push. The tag v1.2.3 also publishes ghcr.io/anyrange/molt:1.2.3.
+  # Tests and builds on every push. The tag v1.2.3 also publishes ghcr.io/anyrange/molt:1.2.3 and
+  # makes a GitHub release with the chart.
   image:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: write # the release
+      packages: write # the image
     steps:
       - uses: actions/checkout@v5
       - run: helm lint chart --set 'namespaces[0].name=test'
@@ -34,5 +37,7 @@ jobs:
           for file in package.blood src/main.blood chart/Chart.yaml; do grep -qF "$version" "$file"; done
           echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           podman push molt "ghcr.io/$GITHUB_REPOSITORY:$version"
+          helm package chart
+          gh release create "$GITHUB_REF_NAME" "molt-$version.tgz" --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

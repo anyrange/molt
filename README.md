@@ -12,18 +12,9 @@ molt polls container registries and restarts Kubernetes Deployments when the dig
 
 ## Install
 
-No image is published yet. Build it from a clone and load it onto your cluster:
-
-```sh
-podman build -t molt:0.1.0 .
-podman save molt:0.1.0 | sudo k3s ctr images import -   # on a K3s node; otherwise push it to your registry
-```
-
 Write `values.yaml` (see [chart/README.md](chart/README.md) for all values):
 
 ```yaml
-image:
-  repository: localhost/molt
 namespaces:               # must already exist
   - name: my-app
     pullSecrets: [ghcr]   # only for private images
@@ -32,9 +23,12 @@ namespaces:               # must already exist
 Install the chart and view logs:
 
 ```sh
-helm upgrade --install molt ./chart -n molt --create-namespace -f values.yaml
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.1.0/molt-0.1.0.tgz \
+  -n molt --create-namespace -f values.yaml
 kubectl -n molt logs deploy/molt
 ```
+
+The published image (`ghcr.io/anyrange/molt`) is amd64 only. Run `podman build -t molt .` to build it for other machines.
 
 ## Usage
 
