@@ -114,11 +114,13 @@ priv const ONE: u32 = 1
 priv const STREAM: u32 = 2
 priv const ASSET: u32 = 3
 priv const ITEM: u32 = 4
+priv const SPACE: u32 = 5
 
 /// `assets` is the folder with what `ui/build.sh` made.
 pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, move assets: str): http.Exchange needs { http.SseHub, std.sys.Clock, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ALL)?
+        b.add(.Get, "/apps/{space}", SPACE)?
         b.add(.Get, "/apps/{space}/{name}", ONE)?
         b.add(.Get, "/apps/{space}/{name}/{item}", ITEM)?
         b.add_stream(.Get, ui.LIVE, STREAM)?

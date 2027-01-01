@@ -5,6 +5,9 @@ pub enum Route {
     @std.Default(default)
     @web.Route("/")
     All
+    /// The same list, with only one namespace.
+    @web.Route("/apps/{space}")
+    Space { space: str }
     @web.Route("/apps/{space}/{name}")
     One { space: str, name: str }
     /// With its history, or the details of one part of it: a ReplicaSet or a pod, by name. Those names
@@ -19,10 +22,13 @@ priv const HISTORY_ITEM: str = "history"
 /// The page of the same Deployment without details, or none for the list.
 priv fn owner(r: Route) -> Option<Route> {
     match r {
-        .All => .None
+        .All | .Space { .. } => .None
         .One { space, name } | .Item { space, name, .. } => .Some(Route.One { space: space.clone(), name: name.clone() })
     }
 }
+
+/// The namespace whose list an address shows, or `""`.
+priv fn space_of(r: Route) -> str { match r { .Space { space } => space.clone(), _ => "" } }
 
 /// The part whose details a page shows, or `""`.
 priv fn item_of(r: Route) -> str { match r { .Item { item, .. } => item.clone(), _ => "" } }
@@ -51,6 +57,10 @@ pub struct State {
     /// for the Back button.
     pub hidden: bool = false
     pub picks: Vec<Pick> = []
+    /// The same for the tree of the Deployment on the page.
+    pub parts: Vec<Pick> = []
+    /// The namespace that the address picked, or `""`.
+    pub linked: str = ""
     pub query: str = ""
     /// Whether a phone shows the filters, for which it has little room.
     pub filtering: bool = false
@@ -91,7 +101,9 @@ pub fn app() -> web.App<State, Msg, Props> {
 
 pub fn init(move p: Props) -> State {
     let drawer = item_of(p.route)
-    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks: [], query: "", filtering: false, drawer, copying: "", copied: .None }
+    let linked = space_of(p.route)
+    let picks: Vec<Pick> = if linked.is_empty() { [] } else { [Pick.Space(linked.clone())] }
+    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks, parts: [], linked, query: "", filtering: false, drawer, copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
@@ -103,7 +115,7 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
         sub.events("live-${s.attempt}", LIVE, events: [BOARD.clone(), TIME.clone()]) { move e => .Heard(move e) }
         sub.every("tick", std.time.seconds(TICK.to_i64()), .Tick)
     }
-    if s.route is .All { sub.shortcut("/", .Find) }
+    if owner(s.route) is .None { sub.shortcut("/", .Find) }
     sub.clipboard("copy") { done => .Copied(done) }
     if !s.copying.is_empty() { sub.after("copied-${s.copying}", std.time.seconds(2), .Forget) }
     if s.route is .Item { .. } { sub.shortcut("Escape", .Closed, prevent: false) }
@@ -121,14 +133,23 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Seen(on) => { s.hidden = !on; s.quiet = 0 }
         .Went(route) => went(mut s, move route, mut c)
         .Picked(pick, on) => {
+            if owner(s.route) is .Some(_) {
+                s.parts = [p.clone() for p in s.parts if p != pick]
+                if on { s.parts.push(move pick) }
+                return
+            }
             s.picks = [p.clone() for p in s.picks if p != pick]
+            let space = pick is .Space(_)
             if on { s.picks.push(move pick) }
+            if space { unlink(mut s, mut c) }
         }
         .Filtering => s.filtering = !s.filtering
         .Searched(text) => s.query = move text
         .Cleared => {
+            if owner(s.route) is .Some(_) { s.parts = []; c.focus(heading_id()); return }
             s.picks = []
             s.query = ""
+            unlink(mut s, mut c)
             // The button that did this is gone now.
             c.focus(heading_id())
         }
@@ -141,15 +162,32 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     }
 }
 
+/// The address no longer says what the list shows, once someone picks namespaces by hand.
+priv fn unlink(mut s: State, mut c: web.Cmds<Msg>) {
+    s.linked = ""
+    if s.route is .Space { .. } { s.route = .All; c.set_title(title(s.route)); c.navigate(web.Route.href(s.route), replace: true) }
+}
+
+/// Another address picks another namespace, or none. What someone picked by hand stays.
+priv fn link(mut s: State) {
+    let now = space_of(s.route)
+    if s.linked == now { return }
+    let before = Pick.Space(s.linked.clone())
+    s.picks = if now.is_empty() { [p.clone() for p in s.picks if p != before] } else { [Pick.Space(now.clone())] }
+    if !now.is_empty() { s.query = "" }
+    s.linked = move now
+}
+
 priv fn went(mut s: State, move route: Route, mut c: web.Cmds<Msg>) {
     if s.route == route { c.skip_draw(); return }
     let from = s.route.clone()
     s.route = move route
     let item = item_of(s.route)
     if !item.is_empty() { s.drawer = move item; c.show_modal(drawer_id()) }
-    else if owner(from) == owner(s.route) { c.close_dialog(drawer_id()) }
+    else if owner(from) is .Some(_) && owner(from) == owner(s.route) { c.close_dialog(drawer_id()) }
     else { s.drawer = "" }
     c.set_title(title(s.route))
+    if owner(from) != owner(s.route) { s.parts = [] }
     if owner(from) is .Some(before) {
         if owner(s.route) == .Some(before) {
             // Only the details changed, so the tree stays where it is. A dialog that closes gives
@@ -158,7 +196,8 @@ priv fn went(mut s: State, move route: Route, mut c: web.Cmds<Msg>) {
             return
         }
     }
-    if s.route is .All {
+    if owner(s.route) is .None {
+        link(mut s)
         // Back to the card that someone came from, not to the top.
         if owner(from) is .Some(one) { c.focus_target(.Select("a[href=\"${web.Route.href(one)}\"]")); return }
     }
@@ -181,7 +220,7 @@ priv fn heard(mut s: State, move event: web.StreamEvent) {
 }
 
 pub fn title(route: Route) -> str {
-    match route { .All => "molt", .One { space, name } => "$name in $space | molt", .Item { space, item, .. } => "$item in $space | molt" }
+    match route { .All => "molt", .Space { space } => "$space | molt", .One { space, name } => "$name in $space | molt", .Item { space, item, .. } => "$item in $space | molt" }
 }
 
 /// What the browser calls. The names are blood-web's.

@@ -9,7 +9,7 @@ priv fn draw_one(s: State, space: str, name: str, item: str, mut v: web.View<Msg
     let found: Option<App> = .None
     for a in b.apps { if a.space == space && a.name == name { found = .Some(a.clone()) } }
     v.header(class: "top") { v =>
-        v.nav(key: "trail", class: "trail", label: "Breadcrumbs") { v => v.ol { v => v.li { v => v.link("/") { v => v.text("Applications") } }; v.li { v => v.text(space) } } }
+        draw_trail(space, mut v)
         v.el("h1", key: "heading", tab: .Skip) { v => v.text(name) }
         if found is .Some(a) {
             v.link_to(Route.Item { space: space.clone(), name: name.clone(), item: HISTORY_ITEM.clone() }, class: "button") { v => draw_icon(HISTORY, mut v); v.text("History") }
@@ -18,7 +18,7 @@ priv fn draw_one(s: State, space: str, name: str, item: str, mut v: web.View<Msg
     if found is .Some(a) {
         draw_strip(s, a, mut v)
         v.div(class: "notes") { v => draw_lost(s.link, mut v); draw_troubles(s, a, mut v) }
-        draw_tree(a, item, b.now, mut v)
+        draw_tree(s, a, item, mut v)
         if !s.drawer.is_empty() { draw_drawer(s, a, mut v) }
         return
     }
@@ -103,10 +103,9 @@ priv fn draw_command(s: State, command: str, mut v: web.View<Msg>) {
 
 // The tree
 
-/// Only the revisions with pods, and the newest. The history has the others.
-priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
-    let sets: Vec<Rollout> = []
-    for i in 0..a.rollouts.len() { if i == 0 || !a.rollouts[i].pods.is_empty() { sets.push(a.rollouts[i].clone()) } }
+priv fn draw_tree(s: State, a: App, item: str, mut v: web.View<Msg>) {
+    let sets = running(a)
+    let now = s.board.now
     v.section(key: "tree", class: "canvas", label: "What runs now") { v =>
         v.ul(class: "tree", role: "list") { v =>
             v.li { v =>
@@ -117,20 +116,11 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
                     draw_badge("${a.ready} of ${a.wanted}", mut v)
                 }
                 if sets.is_empty() { return }
+                if !s.parts.is_empty() { draw_picked(s, a, item, sets, mut v); return }
                 v.ul(role: "list") { v =>
                     v.each(sets, { r => r.set.clone() }) { r, v =>
                         v.li { v =>
-                            // An empty skin, once something new came out of it.
-                            if r.set != sets[0].set { v.class("shed") }
-                            draw_node(a, item, r.set, r.set, mut v) { v =>
-                                draw_kind(SET, "rs", mut v)
-                                draw_name(r.set, mut v)
-                                v.span(class: "marks") { v =>
-                                    draw_mark(r.health().icon(), r.health().label(), mut v)
-                                    if sets.len() > 1 { v.span { v => v.text(if r.set == sets[0].set { "New" } else { "Being replaced" }) } }
-                                }
-                                draw_badge("Revision ${r.revision}", mut v)
-                            }
+                            draw_set_node(a, item, sets, r, mut v)
                             if r.pods.is_empty() { return }
                             let some = few(r, item)
                             v.ul(role: "list") { v =>
@@ -142,6 +132,32 @@ priv fn draw_tree(a: App, item: str, now: i64, mut v: web.View<Msg>) {
                 }
             }
         }
+    }
+}
+
+/// Only the parts that fit the filters, side by side, and a way back to the others.
+priv fn draw_picked(s: State, a: App, item: str, sets: Vec<Rollout>, mut v: web.View<Msg>) {
+    let rest = count_parts(a, []) - count_parts(a, s.parts)
+    v.ul(role: "list") { v =>
+        for r in sets {
+            if passes(s.parts, { p => part_fits(r.health(), .Set, p) }) { v.li(key: r.set) { v => draw_set_node(a, item, sets, r, mut v) } }
+            for pod in r.pods { if passes(s.parts, { p => part_fits(pod.health(), .Pod, p) }) { v.li(key: pod.name) { v => draw_pod_node(a, item, pod, s.board.now, mut v) } } }
+        }
+        if rest != 0 { v.li(key: "rest") { v => v.button("clear", "Show $rest more", .Cleared, class: "button") } }
+    }
+}
+
+priv fn draw_set_node(a: App, item: str, sets: Vec<Rollout>, r: Rollout, mut v: web.View<Msg>) {
+    // An empty skin, once something new came out of it.
+    if r.set != sets[0].set { v.class("shed") }
+    draw_node(a, item, r.set, r.set, mut v) { v =>
+        draw_kind(SET, "rs", mut v)
+        draw_name(r.set, mut v)
+        v.span(class: "marks") { v =>
+            draw_mark(r.health().icon(), r.health().label(), mut v)
+            if sets.len() > 1 { v.span { v => v.text(if r.set == sets[0].set { "New" } else { "Being replaced" }) } }
+        }
+        draw_badge("Revision ${r.revision}", mut v)
     }
 }
 

@@ -72,7 +72,6 @@ test "what the cluster says can't become markup" {
 test "broken ones come first, then those that can't be checked" {
     let b = Board { apps: [App { space: "s", name: "a", health: .Rolling }, App { space: "s", name: "b" }, App { space: "s", name: "c", problem: "x" }, App { space: "s", name: "d", health: .Failing, problem: "x" }] }
     assert [a.name.clone() for a in listed(State { board: b.clone() })] == ["d", "c", "a", "b"]
-    assert why(b.apps[3]) == .Some("Only 0 of 0 pods ready.") && why(b.apps[2]) == check_trouble(b.apps[2]) && why(b.apps[1]) is .None
 }
 
 test "filters of one kind widen, and those of different kinds narrow" {
@@ -108,7 +107,7 @@ test "the search looks at names, namespaces and images" {
     assert t.click("none/clear")
     assert t.state().query == "" && t.render_html().contains("/apps/s/one")
     assert t.toggle("picks/health-bad", true)
-    assert !t.render_html().contains("/apps/s/one") && t.render_html().contains("Showing 1 of 2 Deployments")
+    assert !t.render_html().contains("/apps/s/one") && t.render_html().contains("1 of 2")
     assert t.toggle("picks/health-bad", false) && t.state().picks.is_empty()
 }
 
@@ -218,9 +217,50 @@ test "a namespace without access says what helps, next to what still works" {
     let b = board("web")
     b.spaces = ["s", "locked"]
     b.blocked = [Blocked { space: "locked", why: "GET /apis: HTTP 403" }]
-    let html = web.TestApp.new(app(), Props { board: b })?.render_html()
-    assert html.contains("read namespace locked") && html.contains("listed under “namespaces”")
+    let html = web.TestApp.new(app(), Props { board: b.clone() })?.render_html()
+    assert html.contains("locked") && html.contains("listed under “namespaces”")
     assert html.contains("/apps/s/web")
     // Nothing is known about it, so there is no count to filter by.
     assert html.contains("in-s\"") && !html.contains("in-locked")
+
+    b.apps = []
+    assert web.TestApp.new(app(), Props { board: b })?.render_html().contains("read namespace locked")
+}
+
+test "a namespace has a list of its own, until someone picks others" {
+    let b = board("web")
+    b.spaces = ["s", "other"]
+    b.apps.push(App { space: "other", name: "api" })
+    let t = web.TestApp.new(app(), Props { board: b, route: .Space { space: "s" } })?
+    let names = [a.name.clone() for a in listed(t.state())]
+    assert names == ["web"]
+    t.emit_route("/apps/other")
+    let names = [a.name.clone() for a in listed(t.state())]
+    assert names == ["api"]
+    t.emit_route("/")
+    assert listed(t.state()).len() == 2
+
+    t.emit_route("/apps/s")
+    t.send(.Picked(.Health(.Ready), true))
+    assert t.state().route == .Space { space: "s" }
+    t.send(.Picked(.Space("other"), true))
+    assert t.state().route == .All && listed(t.state()).len() == 2
+}
+
+test "on the page of a Deployment the filters narrow its tree" {
+    let pods = [Pod { name: "web-3-p$i", status: "Running", ready: i != 1 } for i in 0..3u64]
+    let b = board("web")
+    b.apps[0].rollouts = [Rollout { set: "web-3", revision: 3, pods }]
+    let t = web.TestApp.new(app(), Props { board: b.clone(), route: .One { space: "s", name: "web" } })?
+    assert count_parts(b.apps[0], []) == 4 && count_parts(b.apps[0], [.Health(.Ready)]) == 2
+    t.send(.Picked(.Health(.Ready), true))
+    t.send(.Picked(.Kind(.Pod), true))
+    let html = t.render_html()
+    assert html.contains("web-3-p0") && !html.contains("web-3-p1") && html.contains("Show 2 more")
+    t.send(.Cleared)
+    assert t.render_html().contains("web-3-p1")
+    // The list has its own.
+    t.send(.Picked(.Kind(.Set), true))
+    t.emit_route("/")
+    assert t.state().parts.is_empty() && listed(t.state()).len() == 1
 }

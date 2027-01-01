@@ -6,7 +6,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     draw_side(s, mut v)
     v.main { v =>
         match s.route {
-            .All => draw_all(s, mut v)
+            .All | .Space { .. } => draw_all(s, mut v)
             .One { space, name } => draw_one(s, space, name, "", mut v)
             .Item { space, name, item } => draw_one(s, space, name, item, mut v)
         }
@@ -23,28 +23,48 @@ priv const TAGS: [Tag; 3] = [.Current, .Failed, .Unchecked]
 priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
         v.link("/", class: "brand", label: "molt, all applications") { v => draw_icon(MARK, mut v); v.text("molt") }
-        if s.route is .All { if !s.board.apps.is_empty() { draw_filters(s, mut v) } } else { draw_places(s, mut v) }
+        if s.board.apps.is_empty() { return }
+        let here: Option<App> = .None
+        for a in s.board.apps { if owner(s.route) == .Some(Route.One { space: a.space.clone(), name: a.name.clone() }) { here = .Some(a.clone()) } }
+        draw_filters(s, here, mut v)
     }
 }
 
-priv fn draw_filters(s: State, mut v: web.View<Msg>) {
-    v.button_with("filters", .Filtering, class: "more") { v => v.aria(.Expanded(s.filtering)); v.text(if s.picks.is_empty() { "Filters" } else { "Filters, ${s.picks.len()} on" }) }
+/// For the list, or for the tree of the Deployment on the page. Both start with the same ones.
+priv fn draw_filters(s: State, here: Option<App>, mut v: web.View<Msg>) {
+    v.button_with("filters", .Filtering, class: "more") { v => v.aria(.Expanded(s.filtering)); let on = if here is .Some(_) { s.parts.len() } else { s.picks.len() }; v.text(if on == 0 { "Filters" } else { "Filters, $on on" }) }
     v.el("search", key: "picks", class: if s.filtering { "picks open" } else { "picks" }, label: "Filters") { v =>
-        draw_group("Health", mut v) { v => for h in HEALTHS { draw_pick(s, .Health(h), mut v) } }
+        draw_group("Health", mut v) { v => for h in HEALTHS { draw_pick(s, here, .Health(h), mut v) } }
+        if here is .Some(_) {
+            draw_group("Kind", mut v) { v => draw_pick(s, here, .Kind(.Set), mut v); draw_pick(s, here, .Kind(.Pod), mut v) }
+            return
+        }
         draw_group("Image", mut v) { v =>
             for t in TAGS {
                 // Only for a moment after molt starts.
                 if t == .Unchecked && ![tag_of(a) for a in s.board.apps].contains(t) && !s.picks.contains(.Image(t)) { continue }
-                draw_pick(s, .Image(t), mut v)
+                draw_pick(s, here, .Image(t), mut v)
             }
         }
         draw_group("Namespace", mut v) { v =>
             for space in s.board.spaces {
-                // The notice names it. A count of 0 would be a guess.
-                if [x.space.clone() for x in s.board.blocked].contains(space) && ![a.space.clone() for a in s.board.apps].contains(space) { continue }
-                draw_pick(s, .Space(space.clone()), mut v)
+                let stuck: Option<Blocked> = .None
+                for x in s.board.blocked { if x.space == space { stuck = .Some(x.clone()) } }
+                let known = [a.space.clone() for a in s.board.apps].contains(space)
+                // Without a count: a 0 would be a guess.
+                if stuck is .Some(x) && !known { draw_blocked(x, mut v) } else { draw_pick(s, here, .Space(space.clone()), mut v) }
             }
         }
+    }
+}
+
+/// A namespace that molt can't read, in its place among the others. It says why when opened.
+priv fn draw_blocked(b: Blocked, mut v: web.View<Msg>) {
+    let key = "blocked-${b.space}"
+    v.details(key: key) { v =>
+        v.summary { v => draw_icon(Tag.Failed.icon(), mut v); v.span(class: "text") { v => v.text(b.space) }; v.span(class: "number") { v => v.text("Can't read") } }
+        v.p { v => v.text(blocked_text(b.why)) }
+        v.pre { v => v.code { v => v.text(b.why) } }
     }
 }
 
@@ -52,36 +72,20 @@ priv fn draw_group(name: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) ->
     v.el("fieldset") { v => v.el("legend") { v => v.text(name) }; body(mut v) }
 }
 
-priv fn draw_pick(s: State, p: Pick, mut v: web.View<Msg>) {
-    let (key, text) = match p { .Health(h) => ("health-${h.class()}", h.label()), .Image(t) => ("image-${t.class()}", t.label()), .Space(space) => ("in-$space", space.clone()) }
-    v.label { v =>
-        v.checkbox(key, "", s.picks.contains(p)) { on => .Picked(p.clone(), on) }
-        v.span(class: "text") { v => v.text(text) }
-        v.span(class: "number") { v => v.text("${[1u64 for a in s.board.apps if fits(a, p)].len()}") }
+priv fn draw_pick(s: State, here: Option<App>, p: Pick, mut v: web.View<Msg>) {
+    let (key, text, icon) = match p {
+        .Health(h) => ("health-${h.class()}", h.label(), h.icon())
+        .Image(t) => ("image-${t.class()}", t.label(), t.icon())
+        .Space(space) => ("in-$space", space.clone(), SPACE)
+        .Kind(.Set) => ("kind-set", "ReplicaSets", SET)
+        .Kind(.Pod) => ("kind-pod", "Pods", POD)
     }
-}
-
-priv fn draw_places(s: State, mut v: web.View<Msg>) {
-    v.nav(class: "nav places", label: "Applications") { v =>
-        v.each(s.board.spaces, { x => x.clone() }) { space, v =>
-            let here = [a.clone() for a in s.board.apps if a.space == space]
-            if here.is_empty() { return }
-            v.h2 { v => v.text(space) }
-            v.ul(role: "list") { v =>
-                v.each(here, { a => a.name.clone() }) { a, v =>
-                    let to = Route.One { space: a.space.clone(), name: a.name.clone() }
-                    v.li { v =>
-                        v.link_to(to, title: a.name) { v =>
-                            if owner(s.route) == .Some(to.clone()) { v.aria(.Current("page")) }
-                            draw_icon(a.health.icon(), mut v)
-                            v.span(class: "text") { v => v.text(a.name) }
-                            v.span(class: "hidden") { v => v.text(", ${a.health.label()}") }
-                            if tag_of(a) == .Failed { draw_icon(Tag.Failed.icon(), mut v); v.span(class: "hidden") { v => v.text(", ${Tag.Failed.label()}") } }
-                        }
-                    }
-                }
-            }
-        }
+    let (on, fit) = if here is .Some(a) { (s.parts.contains(p), count_parts(a, [p.clone()])) } else { (s.picks.contains(p), [1u64 for a in s.board.apps if fits(a, p)].len()) }
+    v.label { v =>
+        v.checkbox(key, "", on) { on => .Picked(p.clone(), on) }
+        draw_icon(icon, mut v)
+        v.span(class: "text") { v => v.text(text) }
+        v.span(class: "number") { v => v.text("$fit") }
     }
 }
 
@@ -100,15 +104,28 @@ priv fn draw_loading(mut v: web.View<Msg>) {
     v.div(class: "ghost", decorative: true) { _ => () }
 }
 
+/// Where a page is. Its heading ends the line.
+priv fn draw_trail(space: str, mut v: web.View<Msg>) {
+    v.nav(key: "trail", class: "trail", label: "Breadcrumbs") { v =>
+        v.ol { v =>
+            v.li { v => v.link("/") { v => v.text("Applications") } }
+            if !space.is_empty() { v.li { v => v.link_to(Route.Space { space: space.clone() }) { v => v.text(space) } } }
+        }
+    }
+}
+
 // All Deployments
 
 priv fn draw_all(s: State, mut v: web.View<Msg>) {
     let b = s.board
     let apps = listed(s)
-    let filtered = "Showing ${apps.len()} of ${count(b.apps.len(), "Deployment")}"
+    let fewer = apps.len() != b.apps.len()
+    let filtered = "${apps.len()} of ${b.apps.len()}"
+    let space = space_of(s.route)
     v.header(class: "top") { v =>
-        v.el("h1", key: "heading", tab: .Skip) { v => v.text(if apps.len() == b.apps.len() { "Applications" } else { filtered }) }
-        v.p(class: "hidden", role: "status") { v => if apps.len() != b.apps.len() { v.text(filtered) } }
+        if !space.is_empty() { draw_trail("", mut v) }
+        v.el("h1", key: "heading", tab: .Skip) { v => v.text(if space.is_empty() { "Applications" } else { space }) }
+        v.p(class: "soft", role: "status") { v => if fewer { v.text(filtered) } }
         if !b.loaded || !b.apps.is_empty() {
             v.el("search", class: "search") { v =>
                 draw_icon(SEARCH, mut v)
@@ -120,15 +137,16 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
     v.div(class: "body") { v =>
         draw_lost(s.link, mut v)
         if !b.loaded { draw_loading(mut v); return }
-        v.each(b.blocked, { x => "blocked-${x.space}" }) { stuck, v =>
-            v.div(class: "notice") { v =>
-                draw_icon(Tag.Failed.icon(), mut v)
-                v.p { v => v.strong { v => v.text("Can't read namespace ${stuck.space}") }; v.text(" ${blocked_text(stuck.why)}") }
-                v.details(key: "full") { v => v.summary { v => v.text("Full error") }; v.pre { v => v.code { v => v.text(stuck.why) } } }
-            }
-        }
         if b.apps.is_empty() {
             if b.blocked.is_empty() { draw_empty(b, mut v) }
+            // Next to other applications, the filter for the namespace says it.
+            v.each(b.blocked, { x => "blocked-${x.space}" }) { stuck, v =>
+                v.div(class: "notice") { v =>
+                    draw_icon(Tag.Failed.icon(), mut v)
+                    v.p { v => v.strong { v => v.text("Can't read namespace ${stuck.space}") }; v.text(" ${blocked_text(stuck.why)}") }
+                    v.details(key: "full") { v => v.summary { v => v.text("Full error") }; v.pre { v => v.code { v => v.text(stuck.why) } } }
+                }
+            }
             return
         }
         if apps.is_empty() {
@@ -159,7 +177,6 @@ priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
             }
             fact("Rollout", mut v) { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
         }
-        if why(a) is .Some(text) { v.p(key: "why", class: "why") { v => v.text(text) } }
     }
 }
 

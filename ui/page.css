@@ -10,6 +10,8 @@
   --ground: light-dark(#fff, #141414);
   --card: light-dark(#f6f6f6, #1c1c1c);
   --fill: light-dark(#e9e9e9, #272727);
+  --canvas: light-dark(#f3f3f3, #0f0f0f);
+  --dot: light-dark(#d0d0d0, #2b2b2b);
   --line: light-dark(#e4e4e4, #242424);
   --wire: light-dark(#cfcfcf, #3a3a3a);
   --edge: light-dark(#8a8a8a, #707070);
@@ -29,10 +31,10 @@
 body { background: var(--base); color: var(--ink); font: 15px/20px "Atkinson Hyperlegible Next", system-ui, sans-serif; font-variant-numeric: tabular-nums; }
 .page { display: grid; grid-template-columns: 224px minmax(0, 1fr); min-height: 100dvh; }
 /* The sticky header must not cover what gets the focus. */
-html { scroll-padding-top: 76px; }
+html { scroll-padding-top: 76px; scrollbar-gutter: stable; }
 main { min-width: 0; display: flex; flex-direction: column; min-height: calc(100dvh - var(--frame) * 2); margin: var(--frame) var(--frame) var(--frame) 0; background: var(--ground); border-radius: var(--round); }
 /* Keeps the edge of the sheet in place while the page scrolls under it. */
-main::after { content: ""; position: fixed; z-index: 2; inset: var(--frame) var(--frame) var(--frame) 224px; pointer-events: none; border-radius: var(--round); box-shadow: 0 0 0 1px var(--line), 0 0 0 20px var(--base); outline: 1px solid transparent; }
+main::after { content: ""; position: fixed; z-index: 2; inset: var(--frame) var(--frame) var(--frame) 224px; pointer-events: none; border-radius: var(--round); box-shadow: 0 0 0 20px var(--base); outline: 1px solid transparent; }
 a { color: inherit; text-decoration: none; }
 button, input { font: inherit; color: inherit; border-radius: 6px; }
 button { cursor: pointer; }
@@ -70,13 +72,8 @@ summary { cursor: pointer; }
 .side :focus-visible { outline-offset: -2px; }
 .brand { display: flex; align-items: center; gap: 10px; flex: none; height: 60px; margin-top: var(--frame); padding: 0 12px; font-weight: 600; border-radius: 6px; }
 .brand .icon { width: 16px; height: 16px; }
-.nav a { display: flex; align-items: center; gap: 10px; min-height: 32px; padding: 0 12px; border-radius: 6px; }
-.nav a:hover, .picks label:hover { background: color-mix(in oklab, var(--fill) 50%, var(--base)); }
-.nav [aria-current], .nav [aria-current]:hover { background: var(--fill); }
-.nav .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nav h2, legend { padding: 0; font-size: 13px; line-height: 16px; font-weight: 400; letter-spacing: 0; color: var(--soft); }
-.nav h2 { margin: 16px 12px 4px; }
-.places { flex: 1; padding-bottom: 16px; }
+.picks label:hover { background: color-mix(in oklab, var(--fill) 50%, var(--base)); }
+legend { padding: 0; font-size: 13px; line-height: 16px; font-weight: 400; letter-spacing: 0; color: var(--soft); }
 .picks { flex: 1; padding: 16px 0; }
 fieldset { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
 legend { margin: 0 12px 4px; }
@@ -85,6 +82,12 @@ legend { margin: 0 12px 4px; }
 .picks input::before { content: ""; width: 8px; height: 8px; background: var(--ink); border-radius: 1px; scale: 0; }
 .picks input:checked { border-color: var(--ink); }
 .picks input:checked::before { scale: 1; }
+.picks .icon.line { margin: -1px; color: var(--soft); }
+.picks summary { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px 0 36px; border-radius: 6px; list-style: none; }
+.picks summary::-webkit-details-marker { display: none; }
+.picks summary:hover { background: color-mix(in oklab, var(--fill) 50%, var(--base)); }
+.picks details > :not(summary) { padding: 2px 12px 6px 36px; font-size: 13px; line-height: 18px; color: var(--soft); overflow-wrap: anywhere; }
+.picks pre { font-size: 12px; line-height: 16px; }
 .picks .text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .number { color: var(--soft); }
 .more { display: none; }
@@ -92,7 +95,10 @@ legend { margin: 0 12px 4px; }
 /* The same on all pages */
 
 .top { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; min-height: 60px; padding: 12px var(--gap); position: sticky; z-index: 1; top: var(--frame); background: var(--ground); border-radius: var(--round) var(--round) 0 0; }
-h1 { flex: 1; font-size: 16px; line-height: 24px; }
+/* One line on every page, so that nothing jumps from one to the next. */
+.trail, h1 { font-size: 16px; line-height: 24px; font-weight: 500; }
+.top > .soft:empty { display: none; }
+.top > :last-child { margin-left: auto; }
 .trail ol { display: flex; flex-wrap: wrap; gap: 0 10px; }
 .trail li::after { content: "/"; content: "/" / ""; margin-left: 10px; color: var(--wire); }
 .trail li { color: var(--soft); }
@@ -106,7 +112,7 @@ h1 { flex: 1; font-size: 16px; line-height: 24px; }
 .search input::placeholder { color: var(--soft); opacity: 1; }
 .search kbd { position: absolute; right: 8px; top: 8px; width: 20px; height: 20px; display: grid; place-content: center; font: inherit; font-size: 12px; color: var(--soft); pointer-events: none; }
 .search:focus-within kbd, .search:has(input:not(:placeholder-shown)) kbd { display: none; }
-.button { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; background: var(--card); border-radius: 6px; }
+.button { border: 0; display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; background: var(--card); border-radius: 6px; }
 .button:hover { background: var(--fill); }
 .copy { flex: none; min-height: 24px; padding: 0 6px; font-size: 13px; line-height: 16px; white-space: nowrap; background: none; border: 0; color: var(--soft); }
 .copy:hover { background: var(--fill); color: var(--ink); }
@@ -136,7 +142,6 @@ h1 { flex: 1; font-size: 16px; line-height: 24px; }
 .card header .soft { font-size: 14px; }
 .card dl { display: grid; gap: 4px; margin-top: 10px; }
 .card dl > div { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; }
-.why { margin-top: 10px; color: var(--soft); overflow-wrap: anywhere; }
 /* The whole card opens the Deployment. */
 .card h2 a::after { content: ""; position: absolute; inset: 0; }
 .card h2 a:focus-visible { outline: none; }
@@ -161,7 +166,8 @@ h1 { flex: 1; font-size: 16px; line-height: 24px; }
 .command { display: flex; align-items: start; gap: 8px; max-width: 860px; margin-top: 8px; padding: 6px 6px 6px 12px; color: var(--ink); background: var(--card); border-radius: 6px; }
 .command code { flex: 1; min-width: 0; padding-block: 2px; }
 
-.canvas { container: canvas / inline-size; flex: 1; min-width: 0; overflow-x: auto; padding: 12px var(--gap) 40px; }
+/* A ground of its own, with dots, for what hangs together. They move along when it scrolls. */
+.canvas { --card: light-dark(#fff, #1c1c1c); container: canvas / inline-size; flex: 1; min-width: 0; overflow-x: auto; margin: 16px var(--gap) var(--gap); padding: 20px var(--gap) 28px; background: radial-gradient(circle, var(--dot) 1px, transparent 1.5px) 0 0 / 20px 20px local var(--canvas); border-radius: 8px; }
 .tree { --w: 222px; --half: 20px; width: max-content; }
 .tree li { position: relative; display: flex; align-items: center; padding-block: 12px; }
 .tree li > ul { position: relative; margin-left: calc(var(--half) * 2); }
@@ -182,7 +188,7 @@ a.node:hover { background: var(--fill); }
 .node[aria-current], .node[aria-current]:hover { background: var(--fill); }
 
 /* The old revision is an empty skin. */
-.shed .node { background: none; outline: 1px dashed var(--wire); outline-offset: -1px; color: var(--soft); }
+.shed .node { background: var(--canvas); outline: 1px dashed var(--wire); outline-offset: -1px; color: var(--soft); }
 .shed .node:focus-visible { outline: 2px solid var(--ink); }
 
 @container canvas (inline-size >= 980px) {
@@ -255,12 +261,10 @@ a.node:hover { background: var(--fill); }
   .sheet { inset: 0; width: 100%; border-radius: 0; }
   .side { position: static; height: auto; flex-flow: row wrap; align-items: center; gap: 0 12px; padding: 0 16px; }
   .brand { margin: 0 auto 0 0; padding: 0; }
-  .nav { display: none; }
   .more { display: block; order: 2; min-height: 40px; padding: 0 12px; background: var(--card); border: 0; }
   .picks { display: none; order: 3; flex-basis: 100%; padding: 8px 0; margin-inline: -12px; }
   .picks.open { display: block; }
-  .picks label { min-height: 44px; }
-  .top:has(.search) h1 { flex-basis: 60%; }
+  .picks label, .picks summary { min-height: 44px; }
   .top .search { order: 1; flex: 1 1 100%; }
   .search input { width: 100%; height: 44px; font-size: 16px; }
   .search .icon { top: 15px; }
@@ -279,5 +283,5 @@ a.node:hover { background: var(--fill); }
 @media (forced-colors: active) {
   .icon, .event p:first-child::before, .picks input::before { forced-color-adjust: none; }
   .card, .node, .sheet { border: 1px solid; }
-  .node[aria-current], .nav [aria-current] { outline: 2px solid Highlight; }
+  .node[aria-current] { outline: 2px solid Highlight; }
 }

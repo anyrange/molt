@@ -9,28 +9,38 @@ pub fn tag_of(a: App) -> Tag {
     if !a.problem.is_empty() { .Failed } else if a.checked == 0 { .Unchecked } else { .Current }
 }
 
-/// A ticked filter.
+/// What the tree of a Deployment is made of.
+@derive(Copy, Eq, Show, web.Wire)
+pub enum Kind { Set, Pod }
+
+/// A ticked filter. The list and the tree have those that fit them.
 @derive(Eq, Show, web.Wire)
-pub enum Pick { Health(Health), Image(Tag), Space(str) }
+pub enum Pick { Health(Health), Image(Tag), Space(str), Kind(Kind) }
 
 pub fn fits(a: App, p: Pick) -> bool {
-    match p { .Health(h) => a.health == h, .Image(t) => tag_of(a) == t, .Space(space) => a.space == space }
+    match p { .Health(h) => a.health == h, .Image(t) => tag_of(a) == t, .Space(space) => a.space == space, .Kind(_) => false }
 }
+pub fn part_fits(h: Health, k: Kind, p: Pick) -> bool { match p { .Health(x) => x == h, .Kind(x) => x == k, _ => false } }
 
-/// A Deployment must fit one pick of each kind that has any, and the search.
-pub fn shown(a: App, picks: Vec<Pick>, query: str) -> bool {
+/// Something must fit one pick of each group that has any.
+priv fn passes(picks: Vec<Pick>, fit: (Pick) -> bool) -> bool {
     for p in picks {
         let any = false
-        for other in picks { if alike(p, other) && fits(a, other) { any = true } }
+        for other in picks { if alike(p, other) && fit(other) { any = true } }
         if !any { return false }
     }
+    true
+}
+
+pub fn shown(a: App, picks: Vec<Pick>, query: str) -> bool {
+    if !passes(picks, { p => fits(a, p) }) { return false }
     let text = "${a.space}/${a.name}"
     for i in a.images { text.push(" ${i.image}") }
     std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(query.trim()))
 }
 
 priv fn alike(a: Pick, b: Pick) -> bool {
-    match (a, b) { (.Health(_), .Health(_)) | (.Image(_), .Image(_)) | (.Space(_), .Space(_)) => true, _ => false }
+    match (a, b) { (.Health(_), .Health(_)) | (.Image(_), .Image(_)) | (.Space(_), .Space(_)) | (.Kind(_), .Kind(_)) => true, _ => false }
 }
 
 /// Whether someone has to do something.
@@ -44,6 +54,22 @@ pub fn listed(s: State) -> Vec<App> {
     for a in all { if a.health != .Failing && a.bad() { out.push(a.clone()) } }
     for a in all { if !a.bad() { out.push(a.clone()) } }
     out
+}
+
+/// The revisions with pods, and the newest. The history has the others.
+pub fn running(a: App) -> Vec<Rollout> {
+    let out: Vec<Rollout> = []
+    for i in 0..a.rollouts.len() { if i == 0 || !a.rollouts[i].pods.is_empty() { out.push(a.rollouts[i].clone()) } }
+    out
+}
+/// How many parts of a tree fit the picks.
+pub fn count_parts(a: App, picks: Vec<Pick>) -> u64 {
+    let n: u64 = 0
+    for r in running(a) {
+        if passes(picks, { p => part_fits(r.health(), .Set, p) }) { n += 1 }
+        for pod in r.pods { if passes(picks, { p => part_fits(pod.health(), .Pod, p) }) { n += 1 } }
+    }
+    n
 }
 
 /// What is wrong, and where to look next.
@@ -104,12 +130,6 @@ pub fn check_trouble(a: App) -> Option<str> {
         else if p.contains("HTTP 5") { "The registry has a problem of its own." }
         else { "molt can't check the registry." }
     )
-}
-
-/// The more urgent reason, when there are two.
-pub fn why(a: App) -> Option<str> {
-    if pod_trouble(a) is .Some(t) { return .Some(t.text.clone()) }
-    check_trouble(a)
 }
 
 /// Why molt can't read a namespace, and what helps.

@@ -65,7 +65,7 @@ test "the page's routes" {
         assert get(server, "/assets/nothing.css", "localhost").status == 404
         assert get(server, "/nothing", "localhost").status == 404
         assert server.call(http.TestReq.post("/").host("localhost")).status == 405
-        for path in ["/", "/apps/a/storefront", "/apps/a/storefront/storefront", "/live", "/assets/page.css", "/nothing"] {
+        for path in ["/", "/apps/a", "/apps/a/storefront", "/apps/a/storefront/storefront", "/live", "/assets/page.css", "/nothing"] {
             let refused = get(server, path, "evil.example")
             assert refused.status == 403 && !refused.body_text()?.contains("storefront")
         }
