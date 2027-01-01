@@ -15,6 +15,13 @@ namespaces: []
 # Seconds between polls.
 interval: 60
 
+# A read-only page that shows what molt follows and what it rolled out. It has no login, so it only
+# answers connections that come through Kubernetes itself, and there is nothing to expose:
+#   kubectl -n molt port-forward svc/molt 8080
+# With this on, molt can also list ReplicaSets and pods in the namespaces above.
+ui:
+  enabled: false
+
 resources:
   requests:
     cpu: 5m

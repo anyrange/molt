@@ -9,6 +9,14 @@ rules:
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [list, patch]
+  {{- if $.Values.ui.enabled }}
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+  {{- end }}
   {{- with .pullSecrets }}
   - apiGroups: [""]
     resources: [secrets]
