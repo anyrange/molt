@@ -1,7 +1,7 @@
 # molt Helm chart
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.5.0/molt-0.5.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.6.0/molt-0.6.0.tgz \
   -n molt --create-namespace -f values.yaml
 ```
 
@@ -17,7 +17,9 @@ helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v
 | `namespaces[].name` | Namespace name | — |
 | `namespaces[].pullSecrets` | Pull secret names molt may read in that namespace | `[]` |
 | `interval` | Poll interval in seconds (`1` to `86400`) | `60` |
-| `ui.enabled` | Enable the read-only web page (also grants list access to ReplicaSets, ControllerRevisions, pods, Services, Ingresses, and HTTPRoutes in watched namespaces) | `false` |
+| `sources` | [GitHub directories](../docs/git.md) to sync into watched namespaces | `[]` |
+| `ui.controls` | Allow [changes from the page](../docs/controls.md): check, pause, resume, roll back, restart, delete pods, sync | `false` |
+| `ui.enabled` | Enable the web page (also grants list access to ReplicaSets, ControllerRevisions, pods, Services, Ingresses, and HTTPRoutes in watched namespaces) | `false` |
 | `ui.username` | Login username for the web page | `admin` |
 | `ui.existingSecret` | Secret in molt's namespace with key `password` (at least 16 characters); without it the chart generates a 24-character password and keeps it on upgrades. Name one when something other than Helm itself applies the chart | `""` |
 | `ui.host` | Hostname for the web page (for example `molt.example.com`); creates an Ingress, or an HTTPRoute with `ui.httpRoute.parentRefs`, and requires HTTPS | `""` |

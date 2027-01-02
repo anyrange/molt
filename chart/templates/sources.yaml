@@ -1,0 +1,26 @@
+{{- $names := dict }}
+{{- $spaces := dict }}
+{{- range .Values.namespaces }}{{- $_ := set $spaces .name true }}{{- end }}
+{{- range .Values.sources }}
+{{- if not (hasKey $spaces (required "source needs a namespace" .namespace)) }}
+{{- fail "Git source namespace must be watched" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" (required "source needs a name" .name)) }}
+{{- fail "use a DNS label for the Git source name" }}
+{{- end }}
+{{- if or (gt (len .name) 53) (hasKey $names .name) }}
+{{- fail "Git source names must be unique and at most 53 characters" }}
+{{- end }}
+{{- $_ := set $names .name true }}
+{{- $_ := required "source needs a GitHub owner/repo" .repo }}
+{{- $_ := required "source needs a directory path" .path }}
+{{- if and .selfHeal (hasKey . "auto") (not .auto) }}{{ fail "selfHeal needs auto" }}{{ end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: molt-sync-{{ .name }}
+  namespace: {{ .namespace | quote }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+{{- end }}

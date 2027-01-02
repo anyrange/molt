@@ -1,0 +1,74 @@
+namespace molt
+
+priv const KEY: str = "0123456789abcdef"
+priv const EVENTS: str = "application/vnd.docker.distribution.events.v1+json"
+
+priv fn sign(key: str, body: str) -> str { "sha256=${std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(body)))}" }
+
+priv fn from_github(event: str, signature: str, body: str) -> http.TestReq {
+    http.TestReq.post("/webhook/github").header("X-GitHub-Event", event).header("X-Hub-Signature-256", signature).body_text(body)
+}
+
+priv fn from_registry(body: str) -> http.TestReq {
+    http.TestReq.post("/webhook").header("Authorization", "Bearer $KEY").header("Content-Type", EVENTS).body_text(body)
+}
+
+test "the signature is the one in GitHub's documentation" {
+    let secret = std.Redacted.new("It's a Secret to Everybody")
+    let good = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    assert signed(secret, .Some(good.clone()), std.bytes.of_str("Hello, World!"))
+    assert !signed(secret, .Some(good), std.bytes.of_str("Hello, World?")) && !signed(secret, .None, std.bytes.of_str("Hello, World!"))
+}
+
+test "GitHub needs the right signature of the whole body" {
+    let asked = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move asked)
+    provide { Webhook(asked, std.Redacted.new(KEY.clone())) } {
+        let server = http.TestServer.new()?
+        let body = "{\"action\":\"published\"}"
+        let good = sign(KEY, body)
+        let hex = good[7..good.len()].clone()
+        let bad = ["", "sha256=", hex.clone(), "sha1=$hex", "sha256=${hex}00", "sha256=${hex[0..62]}", "sha256=${hex[0..62]}zz", sign("0123456789abcdeF", body), sign(KEY, "{}")]
+        for signature in bad { assert server.call(from_github("package", signature, body)).status == 401 }
+        assert server.call(from_github("package", good, "$body ")).status == 401 && server.call(from_github("package", good, "")).status == 401
+        // Neither way in opens the other.
+        assert server.call(http.TestReq.post("/webhook/github").header("Authorization", "Bearer $KEY").body_text(body)).status == 401
+        assert server.call(http.TestReq.post("/webhook").header("X-Hub-Signature-256", good).body_text(body)).status == 401
+        assert server.call(from_github("ping", sign(KEY, "{}"), body)).status == 401
+        assert !was_asked(asked)
+        for event in ["package", "registry_package"] { assert server.call(from_github(event, good, body)).status == 202 }
+        assert was_asked(asked) && !was_asked(asked)
+    }
+}
+
+test "GitHub's other events and too long ones ask for nothing" {
+    let asked = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move asked)
+    provide { Webhook(asked, std.Redacted.new(KEY.clone())) } {
+        let server = http.TestServer.new()?
+        assert server.call(from_github("ping", sign(KEY, "{}"), "{}")).status == 200
+        for event in ["push", ""] { assert server.call(from_github(event, sign(KEY, "{}"), "{}")).status == 202 }
+        let long = "x".repeat(GITHUB_MOST + 1)
+        assert server.call(from_github("package", sign(KEY, long), long)).status == 413
+        assert !was_asked(asked)
+    }
+}
+
+test "a registry's events ask for a check only if a tag was pushed" {
+    let asked = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move asked)
+    provide { Webhook(asked, std.Redacted.new(KEY.clone())) } {
+        let server = http.TestServer.new()?
+        let pull = "{\"id\":\"1\",\"action\":\"pull\",\"target\":{\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"size\":9,\"repository\":\"app\",\"tag\":\"latest\"}}"
+        let layer = "{\"id\":\"2\",\"action\":\"push\",\"target\":{\"mediaType\":\"application/octet-stream\",\"digest\":\"sha256:00\",\"repository\":\"app\"}}"
+        let push = "{\"id\":\"3\",\"action\":\"push\",\"target\":{\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"repository\":\"app\",\"tag\":\"latest\"},\"actor\":{}}"
+        for quiet in ["{\"events\":[$pull]}", "{\"events\":[$layer,$pull]}", "{\"events\":[]}"] { assert server.call(from_registry(quiet)).status == 202 }
+        assert !was_asked(asked)
+        for loud in ["{\"events\":[$pull,$layer,$push]}", "not json"] {
+            assert server.call(from_registry(loud)).status == 202
+            assert was_asked(asked)
+        }
+        assert server.call(http.TestReq.post("/webhook").header("Content-Type", EVENTS).body_text("{\"events\":[$push]}")).status == 401
+        assert !was_asked(asked)
+    }
+}

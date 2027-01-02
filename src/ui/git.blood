@@ -1,0 +1,206 @@
+/// How an application from Git does: which commit it has, what differs, and what came before.
+namespace molt.ui
+
+priv fn git_order(x: Source, action: str) -> Order { Order { action: action.clone(), space: x.space.clone(), kind: "Git", name: x.name.clone() } }
+pub fn Source.commit_url(x: Source, revision: str) -> str { "https://github.com/${x.repo}/commit/$revision" }
+
+/// What molt does by itself, in a few words.
+pub fn Source.rules(x: Source) -> str {
+    let out: Vec<str> = [if !x.auto { "Manual sync" } else if x.paused { "Automatic sync, paused" } else { "Automatic sync" }]
+    if x.heal { out.push("self-heal") }
+    if x.prune { out.push("prune") }
+    std.text.join(out, ", ")
+}
+pub fn Source.behind(x: Source) -> Vec<Part> { [p.clone() for p in x.parts if p.drift != .None] }
+
+/// A part in the cluster against the one in Git. After an error, nobody knows.
+pub struct Mark { priv class: str, priv icon: Icon, priv text: str }
+priv fn mark_of(x: Source, p: Part) -> Mark {
+    let ahead = Sync.Behind.icon()
+    match p.drift {
+        .Changed => Mark { class: "warn", icon: ahead, text: "Out of sync" }
+        .Missing => Mark { class: "warn", icon: ahead, text: "Missing" }
+        .Extra => Mark { class: "warn", icon: ahead, text: if x.prune { "To delete" } else { "Not in Git" } }
+        .None => if sync_of(x) == .Synced || sync_of(x) == .Behind { Mark { class: "idle", icon: Sync.Synced.icon(), text: "In sync" } } else { Mark { class: "idle", icon: Sync.Pending.icon(), text: "Not compared" } }
+    }
+}
+priv fn mark_at(g: Group, item: str) -> Option<Mark> {
+    if g.git is .Some(x) && g.part(item) is .Some(p) { .Some(mark_of(x, p)) } else { .None }
+}
+
+/// All there is to say about it in one place, with the buttons for all of it.
+priv fn draw_git(s: State, g: Group, mut v: web.View<Msg>) {
+    v.section(key: "git", class: "card panel git", label: "Overview") { v =>
+        if !g.apps.is_empty() { v.class(g.health().class()) }
+        v.header { v =>
+            v.h2 { v => v.text("Overview") }
+            draw_check(s, g, mut v)
+            if g.git is .Some(x) { draw_git_buttons(s, x, mut v) }
+        }
+        let .Some(x) = g.git else {
+            v.p(class: "note") { v => v.text("These workloads came from Git, but molt's settings no longer have this application. It leaves them as they are.") }
+            return
+        }
+        let behind = x.behind()
+        v.dl { v =>
+            fact("Sync", mut v) { v => draw_sync(sync_of(x), mut v) }
+            fact("Health", mut v) { v => draw_group_health(g, mut v); draw_why_bad(g, mut v) }
+            fact("Commit", mut v) { v => draw_commits(s, x, mut v) }
+            fact("Resources", mut v) { v => v.text(if x.parts.is_empty() { "None yet" } else if behind.is_empty() { "${x.parts.len()}" } else { "${behind.len()} of ${x.parts.len()} differ" }) }
+            fact("Pods", mut v) { v => draw_pod_count(g, mut v) }
+            if !x.repo.is_empty() { fact("Source", mut v) { v => v.link("https://github.com/${x.repo}/tree/${x.branch}/${x.path}") { v => v.text(x.repo) }; v.text(" ${x.branch}, ${x.path}") } }
+            fact("Policy", mut v) { v => v.text(x.rules()) }
+            fact("Last sync", mut v) { v => if x.history.is_empty() { v.text("Not yet") } else { draw_time(x.history[0].at, s.board.now, mut v) } }
+            if g.follows() { fact("Image status", mut v) { v => draw_tag(g.tag(), mut v); draw_why_stuck(g, mut v) } }
+        }
+        draw_git_steps(s, x, mut v)
+        if !x.problem.is_empty() { v.p(key: "problem", class: "note") { v => v.text(x.problem) } }
+        if !behind.is_empty() {
+            v.details(web.Attrs { key: "diff", class: "lines" }, true) { v =>
+                v.summary { v => v.text("Differences from Git"); v.span(class: "number") { v => v.text(" ${behind.len()}") } }
+                draw_part_list(g, x, behind, mut v)
+            }
+        }
+        if x.history.is_empty() { return }
+        v.details(key: "history", class: "lines") { v =>
+            v.summary { v => v.text("Sync history"); v.span(class: "number") { v => v.text(" ${x.history.len()}") } }
+            v.ol(class: "list", role: "list") { v =>
+                for h in x.history {
+                    v.li { v =>
+                        draw_icon(if h.revision == x.applied { Sync.Synced.icon() } else { Sync.Pending.icon() }, mut v)
+                        draw_revision_link(x, h.revision, mut v)
+                        v.span(class: "soft") { v => draw_time(h.at, s.board.now, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_git_buttons(s: State, x: Source, mut v: web.View<Msg>) {
+    if !s.board.controls { return }
+    if x.auto { draw_order(s, "pausing", if x.paused { "Resume automatic sync" } else { "Pause automatic sync" }, git_order(x, if x.paused { RESUME } else { PAUSE }), mut v) }
+    // What a sync deletes, nobody gets back.
+    if x.prune && has_extra(x) { draw_ask(s, "Sync now…", git_order(x, SYNC), mut v) } else { draw_order(s, "sync", "Sync now", git_order(x, SYNC), mut v) }
+}
+priv fn has_extra(x: Source) -> bool { for p in x.parts { if p.drift == .Extra { return true } }; false }
+
+priv fn draw_git_steps(s: State, x: Source, mut v: web.View<Msg>) {
+    let gone = ["${p.kind} ${p.name}" for p in x.parts if p.drift == .Extra]
+    let more = if gone.len() > MANY { " and ${gone.len() - MANY} more" } else { "" }
+    gone.truncate(MANY)
+    draw_weighed(s, git_order(x, SYNC), "Sync ${x.name} with Git?", "Git no longer has ${std.text.join(gone, ", ")}$more. The sync deletes that from ${x.space}.", "Sync and delete", mut v)
+    draw_said(s, key_of(x.space, "Git", x.name), mut v)
+}
+
+/// The one in the cluster, and the newest if that is another.
+priv fn draw_commits(s: State, x: Source, mut v: web.View<Msg>) {
+    if x.revision.is_empty() && x.applied.is_empty() { v.text("Not known yet"); return }
+    v.span(class: "commits") { v =>
+        if x.applied != x.revision && !x.applied.is_empty() && !x.revision.is_empty() {
+            draw_revision_link(x, x.applied, mut v)
+            draw_icon(ARROW, mut v)
+        }
+        let last = if x.revision.is_empty() { x.applied } else { x.revision }
+        draw_revision_link(x, last, mut v)
+        draw_copy(s, last, "commit", mut v)
+    }
+}
+priv fn short_commit(revision: str) -> str { if revision.len() > 7 && revision.is_char_boundary(7) { revision[0..7].clone() } else { revision.clone() } }
+priv fn draw_revision_link(x: Source, revision: str, mut v: web.View<Msg>) {
+    let text = short_commit(revision)
+    if x.repo.is_empty() { v.code(title: revision) { v => v.text(text) } }
+    else { v.link(x.commit_url(revision), title: revision) { v => v.code { v => v.text(text) } } }
+}
+
+priv fn draw_part_list(g: Group, x: Source, parts: Vec<Part>, mut v: web.View<Msg>) {
+    v.ul(class: "list", role: "list") { v =>
+        v.each(parts, { p => part_item(p) }) { p, v =>
+            v.li { v =>
+                let mark = mark_of(x, p)
+                draw_icon(mark.icon, mut v)
+                v.link_to(g.at(part_item(p))) { v => v.text("${p.kind}/${p.name}") }
+                v.span(class: "soft") { v => v.text(if p.drift == .Changed { count(p.fields.len(), "difference") } else { mark.text.clone() }) }
+            }
+        }
+    }
+}
+
+// Its parts in the tree
+
+priv fn draw_loose(g: Group, item: str, mut v: web.View<Msg>) {
+    let all = g.loose()
+    let done: Vec<str> = []
+    for p in all {
+        if done.contains(p.kind) { continue }
+        done.push(p.kind.clone())
+        let here = [q.clone() for q in all if q.kind == p.kind]
+        // Of many, those that differ matter, and the one someone opened.
+        let some = if here.len() <= MANY { here.clone() } else { [q.clone() for q in here if q.drift != .None || part_item(q) == item] }
+        // Nothing hangs on them, so they stand side by side.
+        v.li(key: p.kind, class: "kin") { v =>
+            for q in some { let key = part_item(q); v.div(key: key) { v => draw_part_node(g, item, q, mut v) } }
+            if some.len() == here.len() { return }
+            v.div(key: "rest") { v =>
+                draw_node(g, item, many_item(p.kind), "All ${p.kind}s", mut v) { v =>
+                    draw_kind(kind_icon(p.kind), short_kind(p.kind), mut v)
+                    v.span(class: "name") { v => v.text("${here.len() - some.len()} ${if some.is_empty() { "" } else { "more " }}${p.kind}s") }
+                    v.span(class: "marks") { v => if mark_at(g, part_item([q.clone() for q in here if q.drift == .None][0])) is .Some(m) { draw_icon(m.icon, mut v); v.text(m.text) } }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_part_node(g: Group, item: str, p: Part, mut v: web.View<Msg>) {
+    // There is nothing, or there should be.
+    if p.drift == .Missing || p.drift == .Extra { v.class("shed") }
+    draw_node(g, item, part_item(p), p.name, mut v) { v =>
+        draw_kind(kind_icon(p.kind), short_kind(p.kind), mut v)
+        draw_name(p.name, mut v)
+        v.span(class: "marks") { v => if mark_at(g, part_item(p)) is .Some(m) { draw_icon(m.icon, mut v); v.text(m.text) } }
+    }
+}
+
+// Its parts in the details
+
+/// How something compares with Git, unless it has nothing to do with it.
+priv fn draw_part_state(g: Group, item: str, mut v: web.View<Msg>) {
+    let .Some(x) = g.git else { return }
+    let .Some(p) = g.part(item) else { return }
+    let mark = mark_of(x, p)
+    v.div(key: "git-state", class: "trouble") { v =>
+        draw_status(mark.class, mark.icon, mark.text, mut v)
+        match p.drift {
+            .None => ()
+            .Missing => v.p(class: "soft") { v => v.text("Git has it, and the cluster doesn't. A sync creates it.") }
+            .Extra => v.p(class: "soft") { v => v.text(if x.prune { "Git no longer has it. A sync deletes it." } else { "Git no longer has it. molt leaves it there, as pruning is off." }) }
+            .Changed => {
+                v.p(class: "soft") { v => v.text("A sync would change these fields:") }
+                v.ul(class: "fields-list", role: "list") { v => for f in p.fields { v.li { v => draw_field(f, mut v) } } }
+            }
+        }
+    }
+}
+/// Such as `~/spec/replicas`.
+priv fn draw_field(field: str, mut v: web.View<Msg>) {
+    let known = field.len() > 2 && field.is_char_boundary(1) && field.is_char_boundary(2)
+    let what = if field.starts_with("+") { "Add" } else if field.starts_with("-") { "Remove" } else { "Change" }
+    v.span(class: "soft") { v => v.text(what) }
+    v.code { v => v.text(if known { field[2..field.len()].clone() } else { field.clone() }) }
+}
+
+/// What molt knows only from Git.
+priv fn draw_part(s: State, g: Group, p: Part, mut v: web.View<Msg>) {
+    draw_head(g, p.kind, p.name, mut v)
+    draw_part_state(g, part_item(p), mut v)
+    v.dl { v => fact("Namespace", mut v) { v => v.text(g.space) }; fact("Application", mut v) { v => v.text(g.name) } }
+    if p.drift == .Missing { return }
+    v.h3 { v => v.text("Contents") }
+    draw_command(s, "kubectl -n ${g.space} get ${std.text.ascii_lower_str(p.kind)} ${p.name} -o yaml", mut v)
+}
+
+priv fn draw_many(g: Group, x: Source, kind: str, mut v: web.View<Msg>) {
+    draw_head(g, "From Git", "${kind}s", mut v)
+    draw_part_list(g, x, [p.clone() for p in x.parts if p.kind == kind], mut v)
+}

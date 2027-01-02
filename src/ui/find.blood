@@ -3,22 +3,44 @@ namespace molt.ui
 
 /// How the last check of a workload's images went.
 @derive(Copy, Eq, Show, web.Wire)
-pub enum Tag { Current, Failed, Unchecked }
+pub enum Tag {
+    Current
+    Failed
+    Unchecked
+    Paused
+    /// molt knows a new image and doesn't roll it out.
+    Blocked
+    /// Git says which images run, and molt doesn't look for others.
+    Git
+}
+
+/// Whether someone has to do something before molt goes on.
+pub fn Tag.stuck(t: Tag) -> bool { t == .Failed || t == .Blocked }
 
 pub fn tag_of(a: App) -> Tag {
-    if !a.problem.is_empty() { .Failed } else if a.checked == 0 { .Unchecked } else { .Current }
+    // Without checks, what the last one said means nothing any more.
+    if a.from_git { .Git } else if a.paused { .Paused } else if !a.blocked.is_empty() { .Blocked }
+    else if !a.problem.is_empty() { .Failed } else if a.checked == 0 { .Unchecked } else { .Current }
 }
 
 /// What the tree of an application is made of.
 @derive(Copy, Eq, Show, web.Wire)
-pub enum Kind { Entry, Service, Workload, Set, Pod }
+pub enum Kind { Entry, Service, Config, Workload, Set, Pod }
 
 /// A ticked filter. The list and the tree have those that fit them.
 @derive(Eq, Show, web.Wire)
-pub enum Pick { Health(Health), Image(Tag), Space(str), Kind(Kind) }
+pub enum Pick { Health(Health), Sync(Sync), Image(Tag), Space(str), Kind(Kind) }
 
 pub fn fits(g: Group, p: Pick) -> bool {
-    match p { .Health(h) => g.health() == h, .Image(t) => g.tag() == t, .Space(space) => g.space == space, .Kind(_) => false }
+    match p {
+        .Health(h) => !g.apps.is_empty() && g.health() == h
+        // A paused workload is easy to forget, so one is enough, whatever the others do.
+        .Image(.Paused) => [tag_of(a) for a in g.apps].contains(.Paused)
+        .Image(t) => !g.apps.is_empty() && g.tag() == t
+        .Sync(x) => g.sync() == .Some(x)
+        .Space(space) => g.space == space
+        .Kind(_) => false
+    }
 }
 /// An address and a Service have no health of their own.
 pub fn part_fits(h: Option<Health>, k: Kind, p: Pick) -> bool { match p { .Health(x) => h == .Some(x), .Kind(x) => x == k, _ => false } }
@@ -38,15 +60,23 @@ pub fn shown(g: Group, picks: Vec<Pick>, query: str) -> bool {
     let text = "${g.space}/${g.name}"
     for a in g.apps { text.push(" ${a.name} ${a.kind}") }
     for i in g.images() { text.push(" ${i.image}") }
+    if g.git is .Some(x) { text.push(" ${x.repo}") }
     std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(query.trim()))
 }
 
 priv fn alike(a: Pick, b: Pick) -> bool {
-    match (a, b) { (.Health(_), .Health(_)) | (.Image(_), .Image(_)) | (.Space(_), .Space(_)) | (.Kind(_), .Kind(_)) => true, _ => false }
+    match (a, b) { (.Health(_), .Health(_)) | (.Image(_), .Image(_)) | (.Sync(_), .Sync(_)) | (.Space(_), .Space(_)) | (.Kind(_), .Kind(_)) => true, _ => false }
 }
 
 /// Whether someone has to do something.
-pub fn Group.bad(g: Group) -> bool { g.health() == .Failing || g.tag() == .Failed }
+pub fn Group.bad(g: Group) -> bool { g.health() == .Failing || g.tag().stuck() || g.sync() == .Some(.Failed) }
+
+/// How the last sync with Git went.
+@derive(Copy, Eq, Show, web.Wire)
+pub enum Sync { Synced, Behind, Failed, Pending }
+
+pub fn sync_of(x: Source) -> Sync { match x.state { "Synced" => .Synced, "OutOfSync" => .Behind, "Error" => .Failed, _ => .Pending } }
+pub fn Group.sync(g: Group) -> Option<Sync> { if g.git is .Some(x) { .Some(sync_of(x)) } else { .None } }
 
 /// Broken ones first, then those that can't be checked. The others keep their order, so that nothing
 /// jumps during a rollout.
@@ -64,11 +94,14 @@ pub fn running(a: App) -> Vec<Rollout> {
     for i in 0..a.rollouts.len() { if i == 0 || !a.rollouts[i].pods.is_empty() { out.push(a.rollouts[i].clone()) } }
     out
 }
+priv fn kind_of(p: Part) -> Kind { match p.kind { "ConfigMap" => .Config, "Service" => .Service, "Ingress" => .Entry, _ => .Workload } }
+
 /// How many parts of a tree fit the picks.
 pub fn count_parts(g: Group, picks: Vec<Pick>) -> u64 {
     let n: u64 = 0
     if chosen(picks, .None, .Entry) { n += g.entries.len() }
     if chosen(picks, .None, .Service) { n += g.services.len() }
+    for p in g.loose() { if chosen(picks, .None, kind_of(p)) { n += 1 } }
     for a in g.apps {
         if chosen(picks, .Some(a.health), .Workload) { n += 1 }
         for r in running(a) {
@@ -129,7 +162,7 @@ priv fn explain(a: App, r: Rollout, p: Pod) -> Trouble {
 /// Why molt can't look for a new image.
 pub fn check_trouble(a: App) -> Option<str> {
     let p = a.problem
-    if p.is_empty() { return .None }
+    if p.is_empty() || tag_of(a) != .Failed { return .None }
     .Some(
         if p.starts_with("no image to follow") { "molt finds no image to follow." }
         else if p.starts_with("unknown policy") { "molt doesn't know this update policy." }

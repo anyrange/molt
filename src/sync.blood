@@ -1,0 +1,383 @@
+/// Reconcile one complete snapshot. Plan every object before sending the first write.
+/// The Helm-owned status ConfigMap holds the inventory across controller restarts.
+namespace molt
+
+pub shareable service Objects {
+    fn send(method: http.Method, path: str, body: str, media: str) -> std.json.Value fails { Trouble }
+}
+
+pub layer Kubernetes(move base: str): Objects needs { http.Client, std.sys.Fs } {
+    fn send(method: http.Method, path: str, body: str, media: str) -> std.json.Value fails { Trouble } {
+        let req = http.ClientRequest.new(method, "$base$path")
+        if !body.is_empty() {
+            req = req.with_json_body(body)
+            req = req.with_header("Content-Type", media) catch { _ => fail trouble("invalid content type") }
+        }
+        let response = call(TOKEN, move req)?
+        if response.status == 404 && method == .Get { return .Null }
+        if response.status < 200 || response.status >= 300 { fail trouble("$path HTTP ${response.status}") }
+        response.json<std.json.Value>() catch { _ => fail trouble("invalid Kubernetes response") }
+    }
+}
+
+priv fn get_object(path: str) -> std.json.Value needs { Objects } fails { Trouble } {
+    Objects.send(.Get, path, "", "")?
+}
+
+@derive(std.Json)
+priv struct Tracked { kind: str, name: str, uid: str }
+
+priv struct GitChange { path: str, body: str, create: bool, summary: str }
+priv fn apply(change: GitChange, preview: bool) -> std.json.Value needs { Objects } fails { Trouble } {
+    let suffix = "?fieldManager=molt-git&fieldValidation=Strict${if preview { "&dryRun=All" } else { "" }}"
+    if change.create { return Objects.send(.Post, "${change.path}$suffix", change.body, "application/json")? }
+    // Only a workload with our source marker and the observed resourceVersion reaches this apply.
+    Objects.send(.Patch, "${change.path}${suffix}&force=true", change.body, "application/apply-patch+yaml")?
+}
+
+priv fn require_owner(source: Source, path: str, live: std.json.Value) -> str fails { Trouble } {
+    let meta = field(live, "metadata")
+    if string_at(annotations_of(live), "molt/source") != source.name { fail trouble("$path belongs to another owner") }
+    let uid = string_at(meta, "uid")
+    if uid.is_empty() || string_at(meta, "resourceVersion").is_empty() || meta.get_view("deletionTimestamp") is .Some { fail trouble("$path is being replaced") }
+    uid
+}
+
+priv fn preview_change(source: Source, m: Manifest, live: std.json.Value) -> GitChange needs { Objects } fails { Trouble } {
+    let label = "${m.kind}/${m.name}"
+    if live is .Null {
+        // POST will conflict if somebody creates a namesake between preflight and sync.
+        let change = GitChange { path: m.path[0..m.path.len() - m.name.len() - 1].clone(), body: m.body.clone(), create: true, summary: "+ $label" }
+        let _ = apply(change, true)?
+        return change
+    }
+    let _ = require_owner(source, m.path, live)?
+    let raw = std.json.decode<std.json.Value>(m.body) catch { _ => fail trouble("bad snapshot") }
+    let desired = delegated(raw, live)
+    let metadata = member(field(desired, "metadata"), "resourceVersion", field(field(live, "metadata"), "resourceVersion"))
+    let body = std.json.encode(member(desired, "metadata", metadata))
+    let change = GitChange { path: m.path.clone(), body, create: false, summary: "" }
+    let predicted = apply(change, true)?
+    let paths: Vec<str> = []
+    differences(live, predicted, "", mut paths)
+    if !paths.is_empty() { change.summary = "~ $label ${std.text.join(paths, ", ")}" }
+    change
+}
+
+@derive(std.Json)
+priv struct Preconditions { uid: str, @std.Json(rename: "resourceVersion") version: str }
+@derive(std.Json)
+priv struct Removal { preconditions: Preconditions }
+
+priv fn old_inventory(data: Map<str, str>) -> Vec<Tracked> fails { Trouble } {
+    std.json.decode<Vec<Tracked>>(data.lookup("inventory") ?? "[]") catch { _ => fail trouble("invalid inventory") }
+}
+
+priv fn record(mut data: Map<str, str>, rev: str) needs { std.sys.Clock } {
+    if data.lookup("applied") == .Some(rev.clone()) { return }
+    let rows: Vec<str> = ["${std.time.format_rfc3339(std.sys.Clock.wall())} $rev"]
+    for line in (data.lookup("history") ?? "").split("\n") {
+        if rows.len() < 10 && !line.is_empty() { rows.push(line.clone()) }
+    }
+    data.insert("history", std.text.join(rows, "\n"))
+    data.insert("applied", rev.clone())
+}
+
+/// What the sync last saw of an object. `clean` means that it was as Git describes it.
+priv struct Look { glimpse: Glimpse, clean: bool }
+
+/// Returns how many objects it wrote.
+priv fn reconcile(s: Source, items: Vec<Manifest>, rev: str, request: str, mut data: Map<str, str>, mut looks: Map<str, Look>) -> u64
+    needs { Objects, Sight, std.sys.Clock } fails { Trouble }
+{
+    if items.is_empty() { fail trouble("refusing an empty source") }
+    let manual = !request.is_empty() && (data.lookup("handled") ?? "") != request
+    let sync = manual || (s.auto && (s.heal || data.lookup("applied") != .Some(rev.clone())))
+    let changes: Vec<GitChange> = []
+    let inventory: Vec<Tracked> = []
+    let report: Vec<str> = []
+    let seen = Map.new<str, bool>()
+    for m in items {
+        seen.insert(m.path.clone(), true)
+        let change = GitChange { create: false, path: m.path.clone(), body: "", summary: "" }
+        let uid = ""
+        // What was clean and didn't change since is still clean. Most of the time, that is all of it.
+        if !manual && still_clean(looks, m.path, Sight.look(m.path)) is .Some(known) { uid = known }
+        else {
+            let live = get_object(m.path)?
+            let now = glimpse_of(collection_of(m.path), field(live, "metadata"))
+            uid = now.uid.clone()
+            if live is .Null || manual || still_clean(looks, m.path, .There { glimpse: now.clone() }) is .None { change = preview_change(s, m, live)? }
+            looks.insert(m.path.clone(), Look { glimpse: if live is .Null { Glimpse { mark: "", uid: "" } } else { now }, clean: change.summary.is_empty() })
+        }
+        if !change.summary.is_empty() { report.push(change.summary.clone()) }
+        changes.push(move change)
+        inventory.push(Tracked { kind: m.kind.clone(), name: m.name.clone(), uid })
+    }
+    let removals: Vec<(str, str)> = []
+    for old in old_inventory(data)? {
+        let path = resource_url(s.space, old.kind, old.name)?
+        if seen.contains(path) { continue }
+        seen.insert(path.clone(), true)
+        let live = get_object(path)?
+        if live is .Null { continue }
+        looks.insert(path.clone(), Look { glimpse: glimpse_of(collection_of(path), field(live, "metadata")), clean: false })
+        if require_owner(s, path, live)? != old.uid { fail trouble("$path was replaced, refusing prune") }
+        report.push("- ${old.kind}/${old.name}")
+        let version = string_at(field(live, "metadata"), "resourceVersion")
+        removals.push((path, std.json.encode(Removal { preconditions: Preconditions { uid: old.uid.clone(), version } })))
+        if !s.prune { inventory.push(old.clone()) }
+    }
+    looks.retain { path, _ => seen.contains(path) }
+    if inventory.len() > 512 { fail trouble("inventory larger than 512 objects") }
+    let diff = std.text.join(report, "\n")
+    data.insert("diff", if diff.len() > 32768 { "Diff too large to display" } else { diff.clone() })
+    let wrote: u64 = 0
+    if sync {
+        for i in 0..changes.len() {
+            if changes[i].summary.is_empty() { continue }
+            let saved = apply(changes[i], false)?
+            wrote += 1
+            inventory[i].uid = require_owner(s, items[i].path, saved)?
+            // Its own write is no news. The next check still confirms it.
+            looks.insert(items[i].path.clone(), Look { glimpse: glimpse_of(collection_of(items[i].path), field(saved, "metadata")), clean: false })
+        }
+        if s.prune { for pair in removals { let _ = Objects.send(.Delete, pair.0, pair.1, "application/json")?; let _ = looks.remove(pair.0); wrote += 1 } }
+        data.insert("inventory", std.json.encode(inventory))
+        record(mut data, rev)
+        if manual { data.insert("handled", request.clone()) }
+    }
+    let drift = if sync { !s.prune && !removals.is_empty() } else { !report.is_empty() }
+    data.insert("state", if drift { "OutOfSync" } else { "Synced" })
+    if !drift { data.insert("diff", "") }
+    wrote
+}
+
+/// Returns its uid.
+priv fn still_clean(looks: Map<str, Look>, path: str, now: Glance) -> Option<str> {
+    if looks.get_view(path) is .Some(last) && now is .There { glimpse } {
+        if last.clean && last.glimpse == glimpse { return .Some(glimpse.uid.clone()) }
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct StatusMeta { @std.Json(rename: "resourceVersion") version: str }
+@derive(std.Json)
+priv struct StatusPatch { metadata: StatusMeta, data: Map<str, str> }
+
+/// What one source remembers between its checks.
+priv struct Snapshot {
+    rev: str = ""
+    listing: str = ""
+    items: Vec<Manifest> = []
+    looks: Map<str, Look> = Map.new()
+    /// Why it can't get to the newest commit, or `""`. It keeps to the last good one meanwhile.
+    problem: str = ""
+    /// The status ConfigMap, and its mark.
+    status: std.json.Value = .Null
+    mark: str = ""
+    /// How often a change in the cluster made it write since the last poll.
+    repairs: u64 = 0
+}
+
+/// Something else may insist on another value. Then the two take turns only this often between polls.
+priv const REPAIRS: u64 = 5
+
+/// Where the branches are. Sources that share one ask once for all of them.
+priv struct Branch { repo: str, name: str, secret: str, rev: str = "", etag: str = "", problem: str = "", turn: u64 = 0 }
+
+priv fn head_of(s: Source, token: str, mut branches: Vec<Branch>, turn: u64) -> str needs { Repository } fails { Trouble } {
+    let at = branches.len()
+    for i in 0..branches.len() { if branches[i].repo == s.repo && branches[i].name == s.branch && branches[i].secret == s.secret { at = i } }
+    if at == branches.len() { branches.push(Branch { repo: s.repo.clone(), name: s.branch.clone(), secret: s.secret.clone() }) }
+    if branches[at].turn != turn {
+        branches[at].turn = turn
+        branches[at].problem = ""
+        try {
+            let tip = Repository.head(s, token, branches[at].etag)?
+            if !tip.rev.is_empty() { branches[at].rev = tip.rev.clone() }
+            branches[at].etag = tip.etag.clone()
+        } catch { Trouble { why } => branches[at].problem = why.clone() }
+    }
+    if !branches[at].problem.is_empty() { fail trouble(branches[at].problem) }
+    branches[at].rev.clone()
+}
+
+/// Gets the manifests of a commit, if they aren't here already.
+priv fn fetch(s: Source, token: str, rev: str, mut cache: Snapshot) needs { Repository } fails { Trouble } {
+    if cache.rev == rev { return }
+    let files = Repository.files(s, token, rev, cache.listing)?
+    // Most commits are about something else in the repository.
+    if files.listing.is_empty() || files.listing != cache.listing || cache.items.is_empty() {
+        cache.items = manifests(s, files.texts)?
+        cache.looks = Map.new()
+    }
+    cache.listing = files.listing.clone()
+    cache.rev = rev.clone()
+}
+
+priv fn status_path(s: Source) -> str { "/api/v1/namespaces/${s.space}/configmaps/molt-sync-${s.name}" }
+
+/// Whether someone wrote to the status ConfigMap, where requests and pauses are.
+priv fn is_called(s: Source, cache: Snapshot) -> bool needs { Sight } {
+    match Sight.look(status_path(s)) { .Blind => false, .Gone => !cache.mark.is_empty(), .There { glimpse } => glimpse.mark != cache.mark }
+}
+
+/// Whether the cluster has something that the source hasn't looked at yet.
+priv fn is_stale(s: Source, cache: Snapshot) -> bool needs { Sight } {
+    let paths = cache.looks.keys_view()
+    let looks = cache.looks.values_view()
+    for i in 0..paths.len() {
+        match Sight.look(paths[i]) {
+            .Blind => {}
+            .Gone => if !looks[i].glimpse.mark.is_empty() { return true }
+            .There { glimpse } => if glimpse.mark != looks[i].glimpse.mark { return true }
+        }
+    }
+    false
+}
+
+/// With `woken`, something changed in the cluster, and only a request for a sync is a reason to ask Git.
+priv fn check_source(s: Source, token: str, mut cache: Snapshot, mut branches: Vec<Branch>, mut turn: u64, woken: bool)
+    needs { Repository, Objects, Sight, std.sys.Clock, std.Log } fails { Trouble }
+{
+    let path = status_path(s)
+    let known = if Sight.look(path) is .There { glimpse } { glimpse.mark == cache.mark && cache.status.is_object() } else { false }
+    if !known {
+        cache.status = get_object(path)?
+        cache.mark = string_at(field(cache.status, "metadata"), "resourceVersion")
+    }
+    let version = cache.mark.clone()
+    if version.is_empty() { fail trouble("missing status ConfigMap at $path") }
+    let request = string_at(annotations_of(cache.status), "molt/request")
+    let data = Map.new<str, str>()
+    for key in ["revision", "applied", "state", "history", "handled", "inventory", "diff", "problem", "paused"] {
+        if field(cache.status, "data").get_view(key) is .Some(value) { data.insert(key.clone(), value.as_str() ?? "") }
+    }
+    let before = data.clone()
+    // It still compares, and a request still syncs.
+    let paused = string_at(annotations_of(cache.status), PAUSED) == "true"
+    if paused || data.contains("paused") { data.insert("paused", "$paused") }
+    let s = s.clone()
+    if paused { s.auto = false }
+    data.insert("problem", "")
+    data.insert("diff", "")
+    let asked = !request.is_empty() && (data.lookup("handled") ?? "") != request
+    if !woken || asked {
+        // Who asks for a sync wants the newest commit, and not the one from the last check.
+        if woken { turn += 1 }
+        cache.problem = ""
+        try {
+            let rev = head_of(s, token, mut branches, turn)?
+            data.insert("revision", rev.clone())
+            fetch(s, token, rev, mut cache)?
+        } catch { Trouble { why } => cache.problem = why.clone() }
+    }
+    let problem = cache.problem.clone()
+    if !cache.rev.is_empty() {
+        let rev = cache.rev.clone()
+        // A request stays open until it can be done.
+        let wrote = reconcile(s, cache.items, rev, if problem.is_empty() { request } else { "" }, mut data, mut cache.looks) catch {
+            Trouble { why } => { if problem.is_empty() { problem = why.clone() }; 1 }
+        }
+        if woken && wrote > 0 { cache.repairs += 1 }
+    }
+    if !problem.is_empty() {
+        data.insert("state", "Error")
+        data.insert("problem", problem)
+    }
+    Sight.report(path, data)
+    if data == before { return }
+    let state = data.lookup("state") ?? ""
+    let message = data.lookup("problem") ?? ""
+    let body = std.json.encode(StatusPatch { metadata: StatusMeta { version }, data })
+    // Until the answer says what it is now, it has to be read again.
+    cache.mark = ""
+    let saved = Objects.send(.Patch, path, body, "application/merge-patch+json")?
+    cache.mark = string_at(field(saved, "metadata"), "resourceVersion")
+    cache.status = saved
+    std.Log.info("Git ${s.name}: $state $message")
+}
+
+pub struct GitSettings { priv list: Vec<Source>, priv tokens: Vec<std.Redacted<str>> }
+
+pub fn git_settings(watched: Watched) -> GitSettings needs { std.sys.Env } fails { Trouble } {
+    let list = sources(std.sys.Env.var("MOLT_SOURCES") ?? "[]", watched.spaces)?
+    let tokens: Vec<std.Redacted<str>> = []
+    for i in 0..list.len() {
+        let token = if list[i].secret.is_empty() { "" } else { std.sys.Env.var("MOLT_GIT_TOKEN_$i") ?? fail trouble("missing GitHub token for ${list[i].name}") }
+        tokens.push(std.Redacted.new(move token))
+    }
+    GitSettings { list, tokens }
+}
+
+/// Separate from the registry poll. A slow Git host can't hold up image automation.
+/// `base` is where the Kubernetes API is.
+pub fn git_loop(config: GitSettings, base: str, interval: u64)
+    needs { Repository, Objects, Sight, http.Client, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.tasks.Cancelled }
+{
+    if config.list.is_empty() { return }
+    let watches = collections(config.list)
+    scope {
+        let watching = fork { std.tasks.for_n_bounded(watches.len(), watches.len()) { i => follow(base, watches[i]) catch { std.tasks.Cancelled => () } } }
+        defer std.tasks.Task.cancel(move watching)
+        keep_syncing(config, interval)?
+    }
+}
+
+/// Each watch takes a thread, so there is an end to it. The kinds past that wait for the next check.
+priv const WATCHES: u64 = 48
+
+/// The collections that sources can have objects in, the most common kinds first.
+priv fn collections(list: Vec<Source>) -> Vec<str> {
+    let out: Vec<str> = []
+    for kind in ["configmaps", "deployments", "services", "ingresses", "statefulsets", "daemonsets"] {
+        for s in list {
+            let api = match kind { "configmaps" | "services" => "/api/v1", "ingresses" => "/apis/networking.k8s.io/v1", _ => "/apis/apps/v1" }
+            let path = "$api/namespaces/${s.space}/$kind"
+            if out.len() < WATCHES && !out.contains(path) { out.push(path) }
+        }
+    }
+    out
+}
+
+priv fn keep_syncing(config: GitSettings, interval: u64)
+    needs { Repository, Objects, Sight, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.tasks.Cancelled }
+{
+    let snapshots = [Snapshot {} for _ in config.list]
+    let branches: Vec<Branch> = []
+    let turn: u64 = 0
+    while true {
+        turn += 1
+        for i in 0..config.list.len() {
+            snapshots[i].repairs = 0
+            attend(config, i, mut snapshots[i], mut branches, mut turn, false)
+        }
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() - start < interval * 1_000_000_000 {
+            // Also when it is cancelled.
+            std.tasks.sleep(std.time.seconds(0))?
+            if !Sight.wait(1_000_000_000) { continue }
+            for i in 0..config.list.len() {
+                if is_called(config.list[i], snapshots[i]) {
+                    // A person isn't what the limit is for, so it starts over.
+                    snapshots[i].repairs = 0
+                }
+                else if snapshots[i].rev.is_empty() || snapshots[i].repairs >= REPAIRS || !is_stale(config.list[i], snapshots[i]) { continue }
+                attend(config, i, mut snapshots[i], mut branches, mut turn, true)
+                if snapshots[i].repairs == REPAIRS { std.Log.warn("Git ${config.list[i].name}: something keeps changing its objects, so the next repair waits for the next check") }
+            }
+            // What changes together is looked at together.
+            std.tasks.sleep(std.time.millis(200))?
+        }
+    }
+}
+
+priv fn attend(config: GitSettings, i: u64, mut cache: Snapshot, mut branches: Vec<Branch>, mut turn: u64, woken: bool)
+    needs { Repository, Objects, Sight, std.sys.Clock, std.Log }
+{
+    check_source(config.list[i], config.tokens[i].expose().to_owned(), mut cache, mut branches, mut turn, woken) catch {
+        Trouble { why } => std.Log.warn("Git ${config.list[i].name}: $why")
+    }
+}

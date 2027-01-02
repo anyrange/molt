@@ -1,0 +1,184 @@
+/// The buttons that change something, where molt's settings allow them.
+namespace molt.ui
+
+/// Where the buttons send their orders.
+pub const CONTROL: str = "/control"
+
+/// What one button asks for.
+@derive(Eq, Show, web.Wire)
+pub struct Order {
+    pub action: str
+    pub space: str
+    /// `Deployment` and so on, or `Git`.
+    pub kind: str
+    pub name: str
+    /// Only for a rollback: the version of the workload that someone looked at.
+    pub version: str = ""
+}
+
+/// The order on its way, or what came of the last one. There is one at a time.
+@derive(Eq, Show, Default, web.Wire)
+pub struct Control {
+    /// The key of what it is about.
+    pub about: str = ""
+    /// What someone has to confirm, or `""`: what they saw when they asked for a rollback, or another
+    /// action.
+    pub asked: str = ""
+    pub request: Option<web.RequestId> = .None
+    pub said: str = ""
+    pub failed: bool = false
+}
+
+priv fn key_of(space: str, kind: str, name: str) -> str { "$space/$kind/$name" }
+pub fn App.key(a: App) -> str { key_of(a.space, a.kind, a.name) }
+pub fn Order.key(o: Order) -> str { key_of(o.space, o.kind, o.name) }
+
+/// Whether the page has buttons for a workload. molt itself decides again when one is used.
+pub fn may_control(s: State, a: App) -> bool { s.board.controls && !a.from_git && !a.policy.is_empty() && !a.version.is_empty() }
+
+/// What a rollback is about. Not its version, which also changes while pods only come and go.
+priv fn before(a: App) -> str {
+    "${if a.rollouts.is_empty() { "" } else { a.rollouts[0].set.clone() }} ${std.text.join(["${x.name}=${x.from}=${x.to}" for x in a.undo], " ")}"
+}
+
+priv fn send_order(mut s: State, move order: Order, mut c: web.Cmds<Msg>) {
+    if s.control.request is .Some(_) { return }
+    let fields = web.Form.new()
+    for f in order.fields(s.token) { fields.add(f.0, f.1) }
+    let request = c.fetch(web.Request.post(CONTROL, .Form(fields)).with_timeout(std.time.seconds(90)))
+    s.control = Control { about: order.key(), request: .Some(request) }
+}
+
+priv fn Order.fields(o: Order, token: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("token", token.clone()), ("action", o.action.clone()), ("space", o.space.clone()), ("kind", o.kind.clone()), ("name", o.name.clone())]
+    if o.action == ROLLBACK { out.push(("version", o.version.clone())); out.push(("confirm", o.name.clone())) }
+    out
+}
+
+priv fn replied(mut s: State, id: web.RequestId, move answer: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
+    // The logout. All pages also hear of it through their streams, but this one may have lost that.
+    if s.control.request != .Some(id) { c.reload(); return }
+    s.control.request = .None
+    match move answer {
+        .Ok(r) => s.control.said = r.text()
+        // The login is over, and molt draws a new one in place of any page.
+        .Err(.Status(401, _)) => c.reload()
+        .Err(.Status(status, why)) => {
+            s.control.failed = true
+            s.control.said = if why.is_empty() { "molt answered with HTTP $status. Look at what the page shows before you try again." } else { move why }
+        }
+        .Err(_) => {
+            s.control.failed = true
+            s.control.said = "No answer from molt, so it may or may not have happened. Look at what the page shows before you try again."
+        }
+    }
+}
+
+priv fn draw_order(s: State, key: str, label: str, order: Order, mut v: web.View<Msg>) {
+    // Once the page runs, it sends the order itself. Until then the browser sends the fields.
+    v.form(key, CONTROL, { move _ => .Order(order.clone()) }) { v =>
+        for f in order.fields(s.token) { v.el("input") { v => v.attr("type", "hidden"); v.attr("name", f.0); v.attr("value", f.1) } }
+        v.submit(label, web.Attrs { class: "button", disabled: s.control.request is .Some(_) })
+    }
+}
+
+/// What came of the last order, next to the button for it.
+priv fn draw_said(s: State, about: str, mut v: web.View<Msg>) {
+    let mine = s.control.about == about
+    let text = if !mine { "" } else if s.control.request is .Some(_) { "Asking molt…" } else { s.control.said.clone() }
+    // Always there, as screen readers only announce changes to something they know.
+    v.p(key: "said", class: if mine && s.control.failed { "said failed" } else { "said" }, role: "status") { v => v.text(text) }
+}
+
+/// Whether someone pressed the button for this order, and still has to confirm it.
+priv fn weighs(s: State, o: Order) -> bool { s.control.about == o.key() && s.control.asked == o.action }
+
+/// The first step of an order that takes two.
+priv fn draw_ask(s: State, label: str, o: Order, mut v: web.View<Msg>) {
+    if !weighs(s, o) { v.button("ask-${o.action}", label, .Weigh(o.clone()), class: "button", disabled: s.control.request is .Some(_)) }
+}
+/// The second one, which says what it does.
+priv fn draw_weighed(s: State, o: Order, question: str, text: str, label: str, mut v: web.View<Msg>) {
+    if !weighs(s, o) { return }
+    v.div(key: "confirm", class: "confirm", role: "group", label: question) { v =>
+        v.p { v => v.strong { v => v.text(question) } }
+        v.p(class: "soft") { v => v.text(text) }
+        v.div(class: "buttons") { v =>
+            draw_order(s, o.action, label, o, mut v)
+            v.button("cancel", "Cancel", .Unask, class: "button")
+        }
+    }
+}
+
+priv fn order_for(a: App, action: str) -> Order { Order { action: action.clone(), space: a.space.clone(), kind: a.kind.clone(), name: a.name.clone() } }
+
+/// Asks all registries, as molt knows only one kind of check.
+priv fn check_order(g: Group) -> Order { Order { action: CHECK.clone(), space: g.space.clone(), kind: "", name: g.id.clone() } }
+priv fn draw_check(s: State, g: Group, mut v: web.View<Msg>) {
+    for a in g.apps { if may_control(s, a) && !a.paused { draw_order(s, "check", "Check for updates", check_order(g), mut v); return } }
+}
+
+/// For a pod, whose workload makes a new one.
+priv fn draw_delete(s: State, a: App, p: Pod, mut v: web.View<Msg>) {
+    if !s.board.controls { return }
+    let o = Order { action: DELETE.clone(), space: a.space.clone(), kind: "Pod", name: p.name.clone() }
+    v.div(key: "controls", class: "controls", role: "group", label: "Actions") { v =>
+        if !weighs(s, o) { v.div(class: "buttons") { v => draw_ask(s, "Delete pod…", o, mut v) } }
+        draw_weighed(s, o, "Delete ${p.name}?", "${a.name} makes a new pod in its place. What this one keeps only in memory or on its own disk is lost.", "Delete pod", mut v)
+        draw_said(s, o.key(), mut v)
+    }
+}
+
+priv fn draw_controls(s: State, a: App, mut v: web.View<Msg>) {
+    let updates = may_control(s, a)
+    let restarts = s.board.controls && a.wanted > 0
+    if !updates && !restarts { return }
+    let again = order_for(a, RESTART)
+    let order = Order { action: if a.paused { RESUME.clone() } else { PAUSE.clone() }, space: a.space.clone(), kind: a.kind.clone(), name: a.name.clone() }
+    let asked = s.control.about == a.key() && !s.control.asked.is_empty() && s.control.asked != RESTART
+    v.div(key: "controls", class: "controls", role: "group", label: "Actions") { v =>
+        v.div(class: "buttons") { v =>
+            if restarts { draw_ask(s, "Restart…", again, mut v) }
+            if !updates { return }
+            draw_order(s, "pausing", if a.paused { "Resume updates" } else { "Pause updates" }, order, mut v)
+            if !a.undo.is_empty() && !(asked && s.control.asked == before(a)) { v.button("ask", "Roll back…", .Ask(a.clone()), class: "button", disabled: s.control.request is .Some(_)) }
+        }
+        draw_weighed(s, again, "Restart ${a.name} in ${a.space}?", if a.hold.is_empty() { "New pods replace all ${a.wanted} of the old ones, with the same images." } else { "This marks its pods as out of date, but ${a.hold} keeps them until you delete them." }, "Restart now", mut v)
+        if asked && !a.undo.is_empty() && s.control.asked == before(a) { draw_confirm(s, a, mut v) }
+        else if asked { v.p(class: "said failed", role: "alert") { v => v.text("${a.name} changed while you were looking, so nothing was rolled back. Look at it again first.") } }
+        draw_said(s, a.key(), mut v)
+    }
+}
+
+/// The second step of a rollback, which says what it does.
+priv fn draw_confirm(s: State, a: App, mut v: web.View<Msg>) {
+    let name = "Roll back ${a.name}"
+    v.div(key: "confirm", class: "confirm", role: "group", label: name) { v =>
+        v.p { v => v.strong { v => v.text("Roll back ${a.name} in ${a.space}?") } }
+        for x in a.undo {
+            v.div(class: "change") { v =>
+                v.p(class: "soft") { v => v.text("${x.name}, now and after") }
+                v.p { v => v.code(class: "soft", title: x.from) { v => v.text(short_pin(x.from)) }; draw_icon(ARROW, mut v); v.code(title: x.to) { v => v.text(short_pin(x.to)) } }
+            }
+        }
+        v.p(class: "soft") { v => v.text("This replaces its pods and pauses its updates, until someone resumes them.") }
+        v.div(class: "buttons") { v =>
+            draw_order(s, "rollback", "Roll back now", Order { action: ROLLBACK.clone(), space: a.space.clone(), kind: a.kind.clone(), name: a.name.clone(), version: a.version.clone() }, mut v)
+            v.button("cancel", "Cancel", .Unask, class: "button")
+        }
+    }
+}
+
+/// `web:main 0123456789ab`, from an image with its digest.
+priv fn short_pin(pin: str) -> str {
+    let parts = pin.split("@")
+    if parts.len() == 2 { "${short_image(parts[0])} ${short(parts[1])}" } else { short_image(pin) }
+}
+
+/// With a capital letter at its start and a full stop at its end.
+priv fn sentence(text: str) -> str {
+    if text.is_empty() { return "" }
+    let start = text.clone()
+    if text.is_char_boundary(1) { start = std.text.ascii_upper_str(text[0..1].clone()); start.push(text[1..text.len()]) }
+    if start.ends_with(".") { start } else { "$start." }
+}

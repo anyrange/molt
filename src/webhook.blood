@@ -1,10 +1,17 @@
 /// Lets a registry or a CI job say that it pushed something, so that molt looks right away. It is only
-/// a hint: nothing in the request is read, and molt asks the registry itself, as it does at each poll.
+/// a hint: a request can at most be ignored, never say what to deploy. molt asks the registry itself, as
+/// it does at each poll.
 namespace molt
 
 /// A token this long can't be guessed over the network.
 priv const LEAST: u64 = 16
 priv const PATH: str = "/webhook"
+/// For GitHub, which can't send a token, but signs the body with it.
+priv const GITHUB_PATH: str = "/webhook/github"
+priv const GITHUB: u32 = 1
+/// Without the token, strangers can make molt hold a body before it knows that the signature is wrong.
+/// So this is less than a request with the token may send.
+priv const GITHUB_MOST: u64 = 524_288
 
 pub struct Hook { pub port: u16, pub token: std.Redacted<str> }
 
@@ -24,20 +31,66 @@ priv fn was_asked(asked: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     Shared.with(asked) { a => a.compare_exchange(true, false, .AcqRel, .Acquire).1 }
 }
 
+/// What `X-Hub-Signature-256` holds, or `.None` if it can't be a signature.
+priv fn signature(header: Option<str>) -> Option<Vec<u8>> {
+    let value = header ?? ""
+    if value.len() != 71 || !value.starts_with("sha256=") { return .None }
+    let .Ok(tag) = (try std.enc.hex_decode_vec(value[7..71])) else { return .None }
+    .Some(tag)
+}
+
+/// Whether GitHub signed exactly this body with the token. The comparison takes the same time for any
+/// wrong signature.
+priv fn signed(token: std.Redacted<str>, header: Option<str>, body: [u8]) -> bool {
+    let .Some(tag) = signature(header) else { return false }
+    std.crypto.hmac_sha256_verify(std.bytes.of_str(token.expose()), body, tag)
+}
+
+@derive(std.Json)
+priv struct EventTarget { tag: str = "" }
+@derive(std.Json)
+priv struct RegistryEvent { action: str = "", target: EventTarget = EventTarget {} }
+@derive(std.Json)
+priv struct Envelope { events: Vec<RegistryEvent> = [] }
+
+/// Whether the Docker registry (Distribution) says that no tag changed. It also tells of pulls, and molt's
+/// own checks can count as such: a check for each would lead to the next one, without end. Anything else
+/// that a request says, or that can't be read, asks for a check.
+priv fn is_noise(req: http.Request) -> bool {
+    let kind = std.text.ascii_lower_str(req.header("Content-Type") ?? "")
+    if !kind.starts_with("application/vnd.docker.distribution.events.") { return false }
+    let .Ok(envelope) = (try req.json<Envelope>()) else { return false }
+    // Layers, and the parts of an image for several platforms, come without a tag and before it.
+    for e in envelope.events { if e.action == "push" && !e.target.tag.is_empty() { return false } }
+    true
+}
+
+priv fn unsigned() -> http.Response { http.Response.text(401, "This needs GitHub's header X-Hub-Signature-256, made with molt's token as the secret\n") }
+
 /// Any number of requests during one poll lead to a single one after it.
 pub layer Webhook(asked: std.sync.Shared<std.sync.Atomic<bool>>, move token: std.Redacted<str>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, PATH, 0, .Buffer { max_bytes: .Some(1_048_576) })?
+        b.add_with_plan(.Post, GITHUB_PATH, GITHUB, .Buffer { max_bytes: .Some(GITHUB_MOST) })?
     }
 
-    /// Strangers get their answer before molt reads any more of what they send.
+    /// Strangers get their answer before molt reads any more of what they send. Only a signature needs
+    /// the body first.
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.route_id == GITHUB { return if signature(req.header("X-Hub-Signature-256")) is .Some(_) { .Proceed } else { .Reply(unsigned()) } }
         if token.eq_str(req.bearer() ?? "") { return .Proceed }
         .Reply(http.Response.text(401, "This needs the header Authorization: Bearer <token>\n").with_header("WWW-Authenticate", "Bearer"))
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
+        if req.route_id == GITHUB {
+            if !signed(token, req.header("X-Hub-Signature-256"), req.body_bytes()) { return .Reply(unsigned()) }
+            // The signature doesn't cover this header, which is fine for a hint.
+            let event = req.header("X-GitHub-Event") ?? ""
+            if event == "ping" { return .Reply(http.Response.text(200, "molt hears you\n")) }
+            if event != "package" && event != "registry_package" { return .Reply(http.Response.text(202, "molt only needs the events about packages\n")) }
+        } else if is_noise(req) { return .Reply(http.Response.text(202, "no tag changed\n")) }
         Shared.with(asked) { a => a.store(true, .Release) }
         .Reply(http.Response.text(202, "molt checks the registries now\n"))
     }
@@ -49,6 +102,6 @@ priv fn serve_webhook(port: u16)
 {
     let (server, handle) = http.BoundServer.bind(.{ addr: http.ANY_ADDR, port, max_conns: 16, config: http.Config { idle_ms: 10_000 } })?
     defer handle.release()
-    std.Log.info("the webhook is on port $port, at $PATH")
+    std.Log.info("the webhook is on port $port, at $PATH and $GITHUB_PATH")
     server.run()?
 }

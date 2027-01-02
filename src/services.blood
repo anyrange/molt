@@ -49,14 +49,28 @@ pub struct Workload {
     pub pull_secrets: Vec<str>
     /// What keeps old pods after a change, as [[holds]] says it, or `""`.
     pub hold: str = ""
+    /// Whether someone asked molt to leave it alone.
+    pub paused: bool = false
+    /// Why molt may not update it, or `""`: an annotation that can't be read, or a failed rollout.
+    pub blocked: str = ""
+    /// Whether molt writes images with their digest.
+    pub pin: bool = false
+    /// The pins that molt wrote, as [[pins_in]] reads them. Any other pin is the user's.
+    pub pinned: str = ""
+    /// What the last rollout replaced, as [[changes_in]] reads it.
+    pub previous: str = ""
+    /// Whether its images come from Git, and not from a registry.
+    pub from_git: bool = false
+    /// More annotations for the next save to write.
+    pub notes: Vec<(str, str)> = []
 }
 
 /// What the log calls it. Two kinds can share a name.
 pub fn Workload.label(w: Workload) -> str { if w.kind == .Deployment { "${w.space}/${w.name}" } else { "${w.space}/${w.name} (${w.kind.name()})" } }
 
-/// Another tag for every container that has the image `from`.
+/// Another image for the container `name`, or if that is `""`, for every one that has the image `from`.
 @derive(Eq, Show)
-pub struct Step { pub from: str, pub to: str }
+pub struct Step { pub from: str, pub to: str, pub name: str = "" }
 
 pub shareable service Registry {
     /// The digest that the image's tag points to now.
@@ -70,7 +84,7 @@ pub shareable service Cluster {
     fn workloads(space: str, kind: Kind) -> Vec<Workload> fails { Trouble }
     fn logins(space: str, secret: str) -> Vec<Login> fails { Trouble }
     /// Saves what is deployed. With `restart` it also changes the pods, along with the images that
-    /// `steps` name, all in one write. Fails without a change if the workload isn't at `w.version`
+    /// `steps` name, all in one write, and that of the annotations in `w.notes`. Fails without a change if the workload isn't at `w.version`
     /// any more.
     fn save(w: Workload, deployed: str, restart: Option<str>, steps: Vec<Step>) fails { Trouble }
 }

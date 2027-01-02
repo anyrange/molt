@@ -6,11 +6,20 @@ molt polls container registries and updates Kubernetes Deployments, StatefulSets
 - **Versions** - Or moves to the newest stable version, as far as a policy allows.
 - **Webhook** - An optional endpoint for registries and CI, to check right after a push.
 - **Opt-in** - Only watches workloads you annotate, leaving the rest of the cluster alone.
-- **No database** - State lives on each workload, so restarting molt never restarts your apps.
+- **No database** - Registry state lives on each workload, so restarting molt never restarts your apps.
 - **Registry outages** - If a registry is unreachable, nothing restarts and molt tries again next poll.
 - **Private registries** - Authenticates with the pull secrets your workloads already use.
 - **Namespace-scoped** - Only gets access to the namespaces you list, with no cluster-wide permissions.
-- **Small footprint** - Uses about 8 MB of memory in an 8 MB distroless image, written in [Blood](https://github.com/anomalyco/blood).
+- **Small footprint** - Uses about 9 MB of memory in a 9 MB distroless image, written in [Blood](https://github.com/anomalyco/blood).
+
+## Beyond image updates
+
+All of these are optional:
+
+- [Image safety](docs/image-safety.md) adds pause, digest pins, rollout checks and one-step rollback.
+- [Git applications](docs/git.md) sync plain manifests from GitHub directories, show drift and support opt-in repair and pruning.
+- [Page controls](docs/controls.md) let the signed-in administrator manage updates, syncs and restarts when `ui.controls` is enabled.
+- [Registry webhooks](docs/webhooks.md) include signed GitHub package notifications and Docker Distribution pushes.
 
 ## Install
 
@@ -25,7 +34,7 @@ namespaces:               # must already exist
 Install the chart and view logs:
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.5.0/molt-0.5.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.6.0/molt-0.6.0.tgz \
   -n molt --create-namespace -f values.yaml
 kubectl -n molt logs deploy/molt
 ```
@@ -41,7 +50,7 @@ Annotate a Deployment, StatefulSet or DaemonSet with the updates it should get:
 | `minor` | Changes the tag to the newest `1.x.x` | `1.10.0` |
 | `major` | Changes the tag to the newest version | `3.0.0` |
 
-It applies to all containers and init containers, except digest-pinned images.
+It applies to all containers and init containers, except images you pin yourself. On Git workloads, set `molt/image-owner: registry` to enable it.
 
 ```yaml
 apiVersion: apps/v1
@@ -77,7 +86,7 @@ With `force`, molt follows images with `imagePullPolicy: Always`. The first chec
 - The first check already updates, if there is a newer version.
 - molt changes the image in the cluster, not in your files. Deploying the older tag from there brings it back until the next check.
 - Helm upgrades can conflict with tags changed by molt. Keep your values in sync. If a GitOps controller reconciles the same image field, it can undo molt's updates.
-- To roll back, remove the annotation first, or molt updates again.
+- Before a manual rollback, pause updates or remove the policy so molt leaves the older version in place.
 
 ### StatefulSets and DaemonSets
 
@@ -117,7 +126,7 @@ The port is open only inside the cluster. To reach it from outside, make an Ingr
 
 ## Web page
 
-An optional read-only web page is off by default; turn it on with `ui.enabled: true`. It shows the workloads molt follows, their rollouts, pods, what leads to them (Services, Ingresses, HTTPRoutes), and registry problems. The workloads of one Helm release show as one application. It updates live and has no buttons that change the cluster.
+An optional web page, read-only by default, is off by default; turn it on with `ui.enabled: true`. It shows the workloads molt follows, their rollouts, pods, what leads to them (Services, Ingresses, HTTPRoutes), registry problems, and warnings from Kubernetes. For applications from Git it shows everything they consist of and how it differs. The workloads of one Helm release show as one application. It updates live. Only enable controls for trusted administrators.
 
 With the page off, molt uses an image with no page in it, opens no port unless you turn on the webhook, and has no extra access rights. With it on, the chart uses the image tag ending in `-ui`, and molt may also list ReplicaSets, ControllerRevisions, pods, Services, Ingresses, and HTTPRoutes in the watched namespaces.
 
@@ -163,5 +172,5 @@ The page bundles Atkinson Hyperlegible Next and Commit Mono under the SIL Open F
 ## Limits
 
 - No notifications.
-- The webhook needs its token in the `Authorization` header, which Docker Hub and GitHub can't send by themselves. A CI job can.
+- Docker Hub needs a relay that sets the bearer token. GitHub package events use the signed `/webhook/github` endpoint.
 - Registries must use HTTPS with TLS 1.3 and a publicly trusted certificate.

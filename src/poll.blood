@@ -22,6 +22,8 @@ pub fn poll(spaces: Vec<str>, mut notes: Notes) needs { Cluster, Registry, Check
             let all = Cluster.workloads(space, kind) catch { Trouble { why } => { notes.problem(about, why); if blocked.is_empty() { blocked = why }; continue } }
             notes.fine(about)
             for w in all {
+                // Nobody looked, so there is nothing to say about it.
+                if w.paused || w.from_git { continue }
                 let problem = ""
                 update(w) catch { Trouble { why } => problem = why }
                 if problem.is_empty() { notes.fine(w.label()) } else { notes.problem(w.label(), problem) }
@@ -35,9 +37,10 @@ pub fn poll(spaces: Vec<str>, mut notes: Notes) needs { Cluster, Registry, Check
 /// Any failure ends this before the write, so a workload changes only when everything about all of its
 /// images is known.
 priv fn update(w: Workload) needs { Cluster, Registry, std.sys.Clock, std.Log } fails { Trouble } {
+    if !w.blocked.is_empty() { fail trouble(w.blocked) }
     let .Some(policy) = Policy.parse(w.policy) else { fail trouble("unknown policy `${w.policy}`: use `force`, `patch`, `minor` or `major`") }
     let images: Vec<(str, Image)> = []
-    for text in followed(policy, w.slots) { if Image.parse(text) is .Some(image) { images.push((text.clone(), image)) } }
+    for text in followed(policy, unpinned(w.slots, w.pinned)) { if Image.parse(text) is .Some(image) { images.push((text.clone(), image)) } }
     if images.is_empty() {
         fail trouble(if policy == .Force { "no image to follow: it needs a tag, and `imagePullPolicy: Always`" } else { "no image to follow: `${w.policy}` needs a tag like `1.2.3`" })
     }
@@ -50,44 +53,57 @@ priv fn update(w: Workload) needs { Cluster, Registry, std.sys.Clock, std.Log } 
 priv fn refresh(w: Workload, images: Vec<(str, Image)>, logins: Vec<Login>) needs { Cluster, Registry, std.sys.Clock, std.Log } fails { Trouble } {
     let found: Vec<Found> = []
     for pair in images { found.push(Found { image: pair.0.clone(), digest: Registry.digest(pair.1, logins)? }) }
-    match plan(w.deployed, found) {
-        .Nothing => ()
-        .Adopt { deployed } => adopt(w, deployed)?
-        .RollOut { deployed } => {
-            Cluster.save(w, deployed, .Some(time()), [])?
-            std.Log.info("${w.label()}: rolling out $deployed${held(w)}")
-        }
+    let plan = plan(w.deployed, found)
+    let deployed = saved_as(found)
+    let change = change(w, .Force, Map.new(), found)
+    if plan is .RollOut || change.due {
+        Cluster.save(change.w, deployed, .Some(time()), change.steps)?
+        std.Log.info("${w.label()}: rolling out $deployed${held(w)}")
+        return
     }
+    if plan is .Adopt || kept_pins(w) != w.pinned { adopt(w, deployed)? }
 }
 
 /// Moves to the newest tags that the policy allows. What a tag points to only matters for the page,
 /// as a version isn't supposed to change.
 priv fn upgrade(w: Workload, policy: Policy, images: Vec<(str, Image)>, logins: Vec<Login>) needs { Cluster, Registry, std.sys.Clock, std.Log } fails { Trouble } {
-    let saved = saved_digests(w.deployed)
-    let steps: Vec<Step> = []
+    let recorded = saved_digests(w.deployed)
+    let pinned = pinned_digests(w)
+    let next = Map.new<str, str>()
     let now: Vec<(str, Image)> = []
-    let known = true
+    let moved = false
+    let known = kept_pins(w) == w.pinned
     for pair in images {
         let tag = newest(policy, pair.1.tag, Registry.tags(pair.1, logins)?) ?? pair.1.tag.clone()
         let text = "${pair.0[0..pair.0.len() - pair.1.tag.len()]}$tag"
-        if text != pair.0 { steps.push(Step { from: pair.0.clone(), to: text.clone() }) }
-        if !saved.contains(text) { known = false }
+        next.insert(pair.0.clone(), text.clone())
+        if text != pair.0 { moved = true }
+        if !recorded.contains(text) { known = false }
         // Two versions of an image can end up at the same one.
         if [n.0.clone() for n in now].contains(text) { continue }
         now.push((text, Image { registry: pair.1.registry.clone(), repo: pair.1.repo.clone(), tag }))
     }
-    if steps.is_empty() && known { return }
+    if !moved && known && !(w.pin && lacks_pin(w, policy)) { return }
     // This also makes sure that the registry really has what its list of tags promises.
     let found: Vec<Found> = []
-    for pair in now { found.push(Found { image: pair.0.clone(), digest: Registry.digest(pair.1, logins)? }) }
+    for pair in now {
+        // What already runs stays what it is, also if someone moved its tag.
+        let same = pinned.lookup(pair.0) ?? (if w.pin { recorded.lookup(pair.0) ?? "" } else { "" })
+        found.push(Found { image: pair.0.clone(), digest: if same.is_empty() { Registry.digest(pair.1, logins)? } else { same } })
+    }
     let deployed = saved_as(found)
-    if steps.is_empty() { adopt(w, deployed)?; return }
-    Cluster.save(w, deployed, .Some(time()), steps)?
-    std.Log.info("${w.label()}: updating ${std.text.join(["${s.from} to ${s.to}" for s in steps], ", ")}${held(w)}")
+    let change = change(w, policy, next, found)
+    if !change.due { adopt(w, deployed)?; return }
+    Cluster.save(change.w, deployed, .Some(time()), change.steps)?
+    let said: Vec<str> = []
+    for s in change.steps { let text = "${s.from} to ${s.to}"; if !said.contains(text) { said.push(text) } }
+    std.Log.info("${w.label()}: updating ${std.text.join(said, ", ")}${held(w)}")
 }
 
 priv fn adopt(w: Workload, deployed: str) needs { Cluster, std.Log } fails { Trouble } {
-    Cluster.save(w, deployed, .None, [])?
+    let out = w.clone()
+    out.note(PINNED, w.pinned, kept_pins(w))
+    Cluster.save(out, deployed, .None, [])?
     std.Log.info("${w.label()}: following $deployed")
 }
 

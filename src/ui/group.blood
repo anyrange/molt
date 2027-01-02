@@ -1,15 +1,19 @@
 /// Puts the workloads of a board together as people installed them.
 namespace molt.ui
 
-/// One application on the page: the workloads of a Helm release, or a workload that came with none.
+/// One application on the page: what molt applies from one place in Git, the workloads of a Helm
+/// release, or a workload that came with neither.
 @derive(Eq, Show)
 pub struct Group {
     pub space: str = ""
     pub name: str = ""
     /// Its name in addresses.
     pub id: str = ""
-    /// At least one.
+    /// At least one, except for a Git application that hasn't applied any yet.
     pub apps: Vec<App> = []
+    /// Whether it came from Git, and how its sync does, unless molt no longer has it in its settings.
+    pub from_git: bool = false
+    pub git: Option<Source> = .None
     /// What leads to any of them, each once.
     pub services: Vec<Service> = []
     pub entries: Vec<Entry> = []
@@ -18,21 +22,24 @@ pub struct Group {
 /// In the order of the namespaces, then by name.
 pub fn groups(b: Board) -> Vec<Group> {
     let out: Vec<Group> = []
-    let spaces: Vec<str> = []
+    let spaces = b.spaces.clone()
     for a in b.apps { if !spaces.contains(a.space) { spaces.push(a.space.clone()) } }
+    for x in b.sources { if !spaces.contains(x.space) { spaces.push(x.space.clone()) } }
     for space in spaces {
         let here: Vec<Group> = []
-        let releases = [a.release.clone() for a in b.apps if a.space == space && !a.release.is_empty()]
+        for x in b.sources { if x.space == space { here.push(Group { space: space.clone(), name: x.name.clone(), id: git_id(x.name), from_git: true, git: .Some(x.clone()) }) } }
+        let releases = [a.release.clone() for a in b.apps if a.space == space && a.source.is_empty() && !a.release.is_empty()]
         for a in b.apps {
             if a.space != space { continue }
             // A release has the plain name. Of the others only Deployments do, unless a release took it.
+            let git = !a.source.is_empty()
             let plain = !a.release.is_empty() || a.kind == "Deployment" && !releases.contains(a.name)
-            let name = if a.release.is_empty() { a.name.clone() } else { a.release.clone() }
-            let id = if plain { name.clone() } else { a.item() }
+            let name = if git { a.source.clone() } else if a.release.is_empty() { a.name.clone() } else { a.release.clone() }
+            let id = if git { git_id(name) } else if plain { name.clone() } else { a.item() }
             let known = false
             for g in mut here { if g.id == id { g.add(a); known = true } }
             if known { continue }
-            let g = Group { space: space.clone(), name, id }
+            let g = Group { space: space.clone(), name, id, from_git: git }
             g.add(a)
             here.push(g)
         }
@@ -41,6 +48,9 @@ pub fn groups(b: Board) -> Vec<Group> {
     }
     out
 }
+
+/// Git, Helm and a lone workload can all have the same name, and Kubernetes allows no `~` in one.
+priv fn git_id(name: str) -> str { "git~$name" }
 
 /// Two workloads can share a Service, and one address can lead to several of them.
 priv fn Group.add(mut g: Group, a: App) {
@@ -66,6 +76,23 @@ pub fn Group.route(g: Group) -> Route { Route.One { space: g.space.clone(), name
 /// With the details of one part of it.
 pub fn Group.at(g: Group, item: str) -> Route { Route.Item { space: g.space.clone(), name: g.id.clone(), item: item.clone() } }
 
+/// Whether molt looks for new images of any of it, which Git doesn't choose.
+pub fn Group.follows(g: Group) -> bool { for a in g.apps { if !a.from_git { return true } }; false }
+
+pub fn Group.parts(g: Group) -> Vec<Part> { if g.git is .Some(x) { x.parts.clone() } else { [] } }
+/// How something does against Git, by its name among the parts.
+pub fn Group.part(g: Group, item: str) -> Option<Part> {
+    for p in g.parts() { if part_item(p) == item { return .Some(p.clone()) } }
+    .None
+}
+/// What comes from Git and isn't among the workloads and what leads to them.
+pub fn Group.loose(g: Group) -> Vec<Part> {
+    let known = [a.item() for a in g.apps]
+    for x in g.services { known.push(service_item(x.name)) }
+    for e in g.entries { known.push(entry_item(e)) }
+    [p.clone() for p in g.parts() if !known.contains(part_item(p))]
+}
+
 /// That of its worst workload. One that is scaled to zero on purpose doesn't count against the others.
 pub fn Group.health(g: Group) -> Health {
     let all = [a.health for a in g.apps]
@@ -74,8 +101,8 @@ pub fn Group.health(g: Group) -> Health {
 }
 pub fn Group.tag(g: Group) -> Tag {
     let all = [tag_of(a) for a in g.apps]
-    for t in [Tag.Failed, .Unchecked] { if all.contains(t) { return t } }
-    .Current
+    for t in [Tag.Failed, .Blocked, .Paused, .Unchecked, .Current] { if all.contains(t) { return t } }
+    .Git
 }
 
 pub fn Group.images(g: Group) -> Vec<Tagged> {
@@ -93,6 +120,7 @@ pub fn Group.at_last(g: Group) -> i64 {
 
 /// What it is made of: `Deployment`, `2 Deployments`, or `3 workloads` of more than one kind.
 pub fn Group.kind(g: Group) -> str {
+    if g.apps.is_empty() { return "No workloads yet" }
     if g.apps.len() == 1 { return g.apps[0].kind.clone() }
     for a in g.apps { if a.kind != g.apps[0].kind { return count(g.apps.len(), "workload") } }
     count(g.apps.len(), g.apps[0].kind)

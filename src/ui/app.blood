@@ -20,6 +20,9 @@ pub enum Route {
 }
 
 /// Kubernetes allows no `~` in names.
+priv fn part_item(p: Part) -> str { "${std.text.ascii_lower_str(p.kind)}~${p.name}" }
+/// All of one kind, where the tree has no room for them.
+priv fn many_item(kind: str) -> str { "all~$kind" }
 priv fn service_item(name: str) -> str { "service~$name" }
 priv fn entry_item(e: Entry) -> str { "${if e.kind == "Ingress" { "ingress" } else { "route" }}~${e.name}" }
 
@@ -38,7 +41,14 @@ priv fn space_of(r: Route) -> str { match r { .Space { space } => space.clone(),
 priv fn item_of(r: Route) -> str { match r { .Item { item, .. } => item.clone(), _ => "" } }
 
 @derive(Eq, Show, Default, web.Wire)
-pub struct Props { pub user: str = "", pub board: Board = Board {}, pub route: Route = .All }
+pub struct Props {
+    pub user: str = ""
+    /// Proves that a request to change something comes from this page. It belongs to one login, so it
+    /// isn't on the board, which all of them share.
+    pub token: str = ""
+    pub board: Board = Board {}
+    pub route: Route = .All
+}
 
 @derive(Copy, Eq, Show, Default, web.Wire)
 pub enum Link {
@@ -51,6 +61,8 @@ pub enum Link {
 @derive(Eq, Show, Default, web.Wire)
 pub struct State {
     pub user: str = ""
+    pub token: str = ""
+    pub control: Control = Control {}
     pub theme: str = "system"
     pub board: Board = Board {}
     pub route: Route = .All
@@ -99,7 +111,12 @@ pub enum Msg {
     StoredTheme(Option<str>)
     Theme(str)
     Leave
-    Left
+    Replied(web.RequestId, Result<web.Response, web.NetError>)
+    Ask(App)
+    /// An order that takes a second step.
+    Weigh(Order)
+    Unask
+    Order(Order)
 }
 
 priv const TICK: u64 = 5
@@ -117,7 +134,7 @@ pub fn init(move p: Props) -> State {
     let drawer = item_of(p.route)
     let linked = space_of(p.route)
     let picks: Vec<Pick> = if linked.is_empty() { [] } else { [Pick.Space(linked.clone())] }
-    State { user: move p.user, board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks, parts: [], linked, query: "", zoom: 0, filtering: false, drawer, copying: "", copied: .None }
+    State { user: move p.user, token: move p.token, control: Control {}, board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks, parts: [], linked, query: "", zoom: 0, filtering: false, drawer, copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
@@ -131,7 +148,7 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     }
     if s.route != .Settings && owner(s.route) is .None { sub.shortcut("/", .Find) }
     sub.storage("molt.theme") { move value => .StoredTheme(move value) }
-    sub.responses { _, move _ => .Left }
+    sub.responses { id, move answer => .Replied(id, move answer) }
     sub.clipboard("copy") { done => .Copied(done) }
     if !s.copying.is_empty() { sub.after("copied-${s.copying}", std.time.seconds(2), .Forget) }
     if s.route is .Item { .. } { sub.shortcut("Escape", .Closed, prevent: false) }
@@ -148,8 +165,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .StoredTheme(value) => if value is .Some(theme) && (theme == "light" || theme == "dark") { s.theme = theme.clone() }
         .Theme(theme) => { s.theme = move theme; c.storage_set("molt.theme", s.theme) }
         .Leave => { let _ = c.fetch(web.Request.post("/logout")) }
-        // All its pages also hear of it through their streams. This one may have lost that.
-        .Left => c.reload()
+        .Replied(id, answer) => replied(mut s, id, move answer, mut c)
+        .Ask(a) => s.control = Control { about: a.key(), asked: before(a) }
+        .Weigh(o) => s.control = Control { about: o.key(), asked: o.action.clone() }
+        .Unask => s.control = Control {}
+        .Order(order) => send_order(mut s, move order, mut c)
         .Tick => {
             s.board.now += TICK.to_i64()
             s.quiet += TICK
@@ -208,6 +228,8 @@ priv fn went(mut s: State, move route: Route, mut c: web.Cmds<Msg>) {
     if s.route == route { c.skip_draw(); return }
     let from = s.route.clone()
     s.route = move route
+    // An answer that is still on its way finds its place by itself.
+    if s.control.request is .None { s.control = Control {} }
     let item = item_of(s.route)
     if !item.is_empty() { s.drawer = move item; c.show_modal(drawer_id()) }
     else if owner(from) is .Some(_) && owner(from) == owner(s.route) { c.close_dialog(drawer_id()) }

@@ -3,7 +3,9 @@
 ///     src/ui/build.sh && blood run molt.page.preview.main
 ///
 /// Log in as `admin` with the password `preview`. `-- empty` shows a cluster where nothing follows molt yet, and `-- strain` one with many pods, a pod
-/// that fits nowhere and a namespace that can't be read.
+/// that fits nowhere and a namespace that can't be read. Its buttons work, on the made-up cluster. `-- look`
+/// leaves them out. `-- images` has only workloads that follow a registry, and `-- git` only applications
+/// from Git.
 ///
 /// `-- real URL TOKEN_FILE NAMESPACE...` reads a real Kubernetes API instead. It changes nothing there
 /// and reads no pull secrets, so images that need a login can't be checked.
@@ -26,6 +28,13 @@ priv struct Fake {
     quiet: i64 = 1
     version: u64 = 1
     saved: str = ""
+    /// The Git application that it came with, and whether that also chooses its images.
+    source: str = ""
+    from_git: bool = false
+    paused: bool = false
+    blocked: str = ""
+    pinned: str = ""
+    previous: str = ""
     rollouts: Vec<molt.ui.Rollout> = []
 }
 
@@ -43,6 +52,10 @@ priv fn cluster(now: i64, strain: bool) -> Vec<Fake> {
         Fake { space: "tools", name: "load-test", images: ["ghcr.io/acme/load-test:latest"], replicas: 0 }
         Fake { space: "shop", kind: .StatefulSet, name: "orders-db", images: ["ghcr.io/acme/orders-db:1.4.2"], policy: "minor", replicas: 3 }
         Fake { space: "tools", kind: .DaemonSet, name: "log-agent", images: ["ghcr.io/acme/log-agent:v2.1.0"], policy: "patch", replicas: 3 }
+        Fake { space: "tools", name: "site-web", source: "site", from_git: true, images: ["ghcr.io/acme/site:2.4.0"], policy: "", replicas: 2 }
+        Fake { space: "tools", name: "site-feed", source: "site", images: ["ghcr.io/acme/feed:main"], replicas: 1, paused: true }
+        Fake { space: "tools", kind: .DaemonSet, name: "node-exporter", source: "monitoring", from_git: true, images: ["quay.io/prometheus/node-exporter:v1.9.0"], policy: "", replicas: 3 }
+        Fake { space: "shop", name: "mailer", images: ["ghcr.io/acme/mailer:main"], replicas: 1, blocked: "the last rollout failed: its pods didn't become ready in time. molt waits until this is fixed or rolled back" }
     ]
     if strain {
         apps.push(Fake { space: "shop", name: "thumbnail-workers", images: ["ghcr.io/acme/thumbnails:main"], replicas: 40 })
@@ -51,13 +64,14 @@ priv fn cluster(now: i64, strain: bool) -> Vec<Fake> {
     for a in mut apps {
         let followed = a.images.clone()
         for n in 0..4u64 {
-            let by_molt = n != 0 && n != 2
+            let by_molt = n != 0 && n != 2 && !a.from_git
             let images = [molt.ui.Tagged { image: i.clone(), digest: if by_molt { digest(i, n.to_i64()) } else { "" } } for i in followed]
             let age = (4 - n.to_i64()) * 31_000 + a.name.len().to_i64() * 977
             a.rollouts.push(molt.ui.Rollout { set: "${a.name}-${short(a.name, n)}", revision: n + 1, at: now - age, by_molt, images })
         }
         let last = a.rollouts[3].images.clone()
         a.saved = std.text.join(["${i.image}@${i.digest}" for i in last], " ")
+        a.previous = std.text.join(["app-$n=${last[n].image}@${digest(last[n].image, 1)}=${last[n].image}@${last[n].digest}" for n in 0..last.len()], " ")
     }
     apps
 }
@@ -69,30 +83,47 @@ priv fn digest(image: str, push: i64) -> str {
 priv fn short(name: str, n: u64) -> str { digest(name, n.to_i64())[7..16].clone() }
 priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
+priv fn Fake.slots(a: Fake) -> Vec<molt.Slot> { [molt.Slot { name: "app-$n", image: a.images[n].clone(), pull: "Always" } for n in 0..a.images.len()] }
+priv fn Fake.workload(a: Fake) -> molt.Workload {
+    molt.Workload {
+        kind: a.kind, space: a.space.clone(), name: a.name.clone(), version: "${a.version}", policy: a.policy.clone(), deployed: a.saved.clone(), slots: a.slots(), pull_secrets: []
+        paused: a.paused, blocked: a.blocked.clone(), pinned: a.pinned.clone(), previous: a.previous.clone(), from_git: a.from_git
+    }
+}
+
 priv layer FakeCluster(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): molt.Cluster needs { std.sys.Clock } {
     fn workloads(space: str, kind: molt.Kind) -> Vec<molt.Workload> fails { molt.Trouble } {
         let out: Vec<molt.Workload> = []
         Shared.with_mutex<Vec<Fake>, ()>(state) { mut apps =>
-            for a in apps { if a.space == space && a.kind == kind { out.push(molt.Workload { kind, space: a.space.clone(), name: a.name.clone(), version: "${a.version}", policy: a.policy.clone(), deployed: a.saved.clone(), slots: [molt.Slot { name: i.clone(), image: i.clone(), pull: "Always" } for i in a.images], pull_secrets: [] }) } }
+            for a in apps { if a.space == space && a.kind == kind && !a.policy.is_empty() { out.push(a.workload()) } }
         }
         out
     }
     fn logins(_space: str, _secret: str) -> Vec<molt.Login> fails { molt.Trouble } { [] }
-    fn save(d: molt.Workload, deployed: str, restart: Option<str>, _steps: Vec<molt.Step>) fails { molt.Trouble } {
+    fn save(d: molt.Workload, deployed: str, restart: Option<str>, steps: Vec<molt.Step>) fails { molt.Trouble } {
         let at = now()
+        let late = false
         Shared.with_mutex<Vec<Fake>, ()>(state) { mut apps =>
             for a in mut apps {
                 if a.space != d.space || a.kind != d.kind || a.name != d.name { continue }
+                if d.version != "${a.version}" { late = true; continue }
                 a.version += 1
                 a.saved = deployed.clone()
-                if restart is .None { continue }
+                for note in d.notes {
+                    if note.0 == molt.PAUSED { a.paused = note.1 == "true" }
+                    if note.0 == molt.PINNED { a.pinned = note.1.clone() }
+                    if note.0 == molt.PREVIOUS { a.previous = note.1.clone() }
+                }
+                if restart is .None && steps.is_empty() { continue }
+                a.blocked = ""
+                for n in 0..a.images.len() { for s in steps { if s.from == a.images[n] && (s.name.is_empty() || s.name == "app-$n") { a.images[n] = s.to.clone() } } }
                 let revision = a.rollouts.len() + 1
                 let digests = molt.saved_digests(deployed)
-                let followed = a.images.clone()
-                let images = [molt.ui.Tagged { image: i.clone(), digest: digests.lookup(i) ?? "" } for i in followed]
+                let images = [molt.ui.Tagged { image: s.image.clone(), digest: digests.lookup(s.image) ?? "" } for s in molt.unpinned(a.slots(), a.pinned)]
                 a.rollouts.push(molt.ui.Rollout { set: "${a.name}-${short(a.name, revision)}", revision, at, by_molt: true, images })
             }
         }
+        if late { fail molt.trouble("PATCH ${d.label()}: HTTP 409") }
     }
 }
 
@@ -107,7 +138,7 @@ priv layer FakeRegistry(started: i64): molt.Registry needs { std.sys.Clock } {
 }
 
 /// The real workloads, for looking only.
-priv layer ReadOnly(move base: str, move token_path: str): molt.Cluster needs { http.Client, std.sys.Fs, std.Log } {
+priv layer ReadOnly(move base: str, move token_path: str): molt.Cluster needs { http.Client, std.sys.Clock, std.sys.Fs, std.Log } {
     fn workloads(space: str, kind: molt.Kind) -> Vec<molt.Workload> fails { molt.Trouble } {
         let out: Vec<molt.Workload> = []
         provide { molt.Cluster.Live(base.clone(), token_path.clone(), true) } {
@@ -131,6 +162,71 @@ priv layer FakeInventory(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): mol
     }
 }
 
+/// The repository of `site`: whether its newest commit is in the cluster, and whether syncs are paused.
+priv struct Repo { synced: bool = false, paused: bool = false }
+
+priv layer FakeSources(state: std.sync.Shared<std.sync.Mutex<Repo>>): molt.page.Sources {
+    fn status(of: molt.page.GitApp) -> molt.ui.Source fails { molt.Trouble } {
+        let out = molt.ui.Source { space: of.space.clone(), name: of.name.clone(), state: "Error", problem: "deploy/billing.yaml: unsupported kind `Job`" }
+        if of.name == "billing" { return out }
+        let commits = [digest(of.name, n)[7..47].clone() for n in 0..5i64]
+        out.problem = ""
+        out.state = "Synced"
+        out.revision = commits[0].clone()
+        out.applied = commits[0].clone()
+        out.history = [molt.ui.Synced { at: 1_798_880_000 - n.to_i64() * 93_000, revision: commits[n].clone() } for n in 0..5u64]
+        if of.name == "monitoring" {
+            out.parts = [molt.ui.Part { kind: "ConfigMap", name: "dashboard-$n" } for n in 10..34u64]
+            out.parts.push(molt.ui.Part { kind: "DaemonSet", name: "node-exporter" })
+            return out
+        }
+        let repo = Repo {}
+        Shared.with_mutex<Repo, ()>(state) { mut r => repo = r.clone() }
+        out.paused = repo.paused
+        out.parts = [
+            molt.ui.Part { kind: "ConfigMap", name: "site-banner", drift: .Missing }
+            molt.ui.Part { kind: "ConfigMap", name: "site-config" }
+            molt.ui.Part { kind: "ConfigMap", name: "site-old-theme", drift: .Extra }
+            molt.ui.Part { kind: "Deployment", name: "site-feed" }
+            molt.ui.Part { kind: "Deployment", name: "site-web", drift: .Changed, fields: ["~/spec/replicas", "+/spec/template/spec/containers/0/env"] }
+            molt.ui.Part { kind: "Ingress", name: "site-web" }
+            molt.ui.Part { kind: "Service", name: "site-web" }
+        ]
+        if !repo.synced {
+            out.state = "OutOfSync"
+            out.applied = commits[1].clone()
+            out.history = [h.clone() for h in out.history if h.revision != commits[0]]
+            return out
+        }
+        out.parts = [molt.ui.Part { kind: p.kind.clone(), name: p.name.clone() } for p in out.parts if p.drift != .Extra]
+        out
+    }
+    fn sync(_of: molt.page.GitApp) fails { molt.Trouble } { Shared.with_mutex<Repo, ()>(state) { mut r => r.synced = true } }
+    fn pause(_of: molt.page.GitApp, on: bool) fails { molt.Trouble } { Shared.with_mutex<Repo, ()>(state) { mut r => r.paused = on } }
+}
+
+priv layer FakeHands(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): molt.page.Hands needs { std.sys.Clock } {
+    fn restart(space: str, kind: molt.Kind, name: str) fails { molt.Trouble } {
+        let at = now()
+        Shared.with_mutex<Vec<Fake>, ()>(state) { mut apps =>
+            for a in mut apps {
+                if a.space != space || a.kind != kind || a.name != name { continue }
+                a.version += 1
+                let revision = a.rollouts.len() + 1
+                let images = a.rollouts[revision - 2].images.clone()
+                a.rollouts.push(molt.ui.Rollout { set: "${a.name}-${short(a.name, revision)}", revision, at, restarted: true, images })
+            }
+        }
+    }
+    fn delete_pod(_space: str, _name: str) fails { molt.Trouble } {}
+}
+
+/// Changes nothing on a real cluster.
+priv layer NoHands: molt.page.Hands {
+    fn restart(_space: str, _kind: molt.Kind, _name: str) fails { molt.Trouble } { fail molt.trouble("only looking") }
+    fn delete_pod(_space: str, _name: str) fails { molt.Trouble } { fail molt.trouble("only looking") }
+}
+
 priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
     let rollouts = a.rollouts.clone()
     rollouts.reverse()
@@ -152,29 +248,37 @@ priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
         kind: a.kind.name()
         name: a.name.clone()
         release: a.release.clone()
+        source: a.source.clone()
+        from_git: a.from_git
         policy: a.policy.clone()
+        paused: a.paused
+        blocked: a.blocked.clone()
+        version: if a.policy.is_empty() { "" } else { "${a.version}" }
+        undo: if a.workload().can_rollback() { molt.page.swaps(a.previous) } else { [] }
         images: rollouts[0].images.clone()
         health: if a.replicas == 0 { .Stopped } else if crashing || homeless { .Failing } else if up < a.replicas { .Rolling } else { .Ready }
         ready: if homeless { 0 } else if crashing { a.replicas - 1 } else { a.replicas }
         wanted: a.replicas
+        strategy: "RollingUpdate"
+        warnings: if !crashing { [] } else { [molt.ui.Warning { about: rollouts[0].pods[1].name.clone(), reason: "BackOff", text: "Back-off restarting failed container app-0 in pod ${rollouts[0].pods[1].name}", times: 38, at: now - now % 40 }] }
         rollouts
-        services: if doors(a.name) == 0 { [] } else { [molt.ui.Service { name: a.name.clone(), reach: "ClusterIP", ports: [80], at: 1_790_000_000 }] }
+        services: if doors(a.name) == 0 { [] } else { [molt.ui.Service { name: a.name.clone(), reach: "ClusterIP", ports: [80], targets: ["http 80 to 8080"], ip: "10.43.12.7", at: 1_790_000_000 }] }
         entries: if doors(a.name) < 2 { [] } else {
-            [molt.ui.Entry { name: a.name.clone(), kind: if a.space == "tools" { "HTTPRoute" } else { "Ingress" }, ways: [molt.ui.Way { host: "${a.name}.acme.example", path: "/", service: a.name.clone() }], at: 1_790_000_000 }]
+            [molt.ui.Entry { name: a.name.clone(), kind: if a.space == "tools" && a.source.is_empty() { "HTTPRoute" } else { "Ingress" }, ways: [molt.ui.Way { host: "${a.name}.acme.example", path: "/", service: a.name.clone() }], at: 1_790_000_000 }]
         }
     }
 }
 /// How much of a way there is to it from outside: none, a Service, or also an address.
 priv fn doors(name: str) -> u64 {
-    match name { "storefront" | "checkout-api" | "inbox-server" | "docs" => 2, "inbox-bot" | "search" | "load-test" => 1, _ => 0 }
+    match name { "storefront" | "checkout-api" | "inbox-server" | "docs" | "site-web" => 2, "inbox-bot" | "search" | "load-test" => 1, _ => 0 }
 }
 
 priv fn pod(of: molt.ui.Rollout, n: u64, status: str) -> molt.ui.Pod {
     let started = status != "ContainerCreating" && status != "Pending"
     let ready = status == "Running"
     let restarts: u64 = if started && !ready { 7 } else { 0 }
-    let containers = [molt.ui.Container { name: "app-$i", image: of.images[i].image.clone(), digest: if started { of.images[i].digest.clone() } else { "" }, status: status.clone(), ready, restarts } for i in 0..of.images.len()]
-    molt.ui.Pod { name: "${of.set}-${short("pod $n", of.revision)[0..5]}", status: status.clone(), ready, restarts, at: of.at, node: "worker-${n + 1}", containers }
+    let containers = [molt.ui.Container { name: "app-$i", image: of.images[i].image.clone(), digest: if started { of.images[i].digest.clone() } else { "" }, status: status.clone(), ready, restarts, ended: if restarts == 0 { "" } else { "Error, exit code 1" }, ended_at: of.at } for i in 0..of.images.len()]
+    molt.ui.Pod { name: "${of.set}-${short("pod $n", of.revision)[0..5]}", status: status.clone(), ready, restarts, at: of.at, node: "worker-${n + 1}", ip: if started { "10.42.${n}.${17 + of.revision}" } else { "" }, containers }
 }
 
 pub fn main() fails { std.sys.IoError } {
@@ -183,7 +287,7 @@ pub fn main() fails { std.sys.IoError } {
         defer std.sys.Signals.close(move stop)?
         let args = std.os.args()
         let .Some(real) = real_of(args) else {
-            provide { std.tasks.PoolTasks } { pretend(args.contains("empty"), args.contains("strain"), stop)? }
+            provide { std.tasks.PoolTasks } { pretend(args, stop)? }
             return
         }
         let watched = molt.Watched { spaces: real.spaces.clone(), interval: 60 }
@@ -194,7 +298,7 @@ pub fn main() fails { std.sys.IoError } {
         // Plain HTTP, for a proxy to the API on this machine.
         let config = http.ClientReactorConfig { allow_private_ips: true, allow_http: true }
         provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), molt.Registry.Live } {
-            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.page.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.page.Kept(desk) } {
+            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.page.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.Sight.Live, molt.page.Sources.Live(real.base.clone(), real.token_path.clone()), NoHands, molt.page.Kept(desk) } {
                 molt.page.run_with_page(watched, .None, PORT + 1, SITE, desk, door, stop)?
             }
         }
@@ -218,16 +322,26 @@ priv fn real_of(args: Vec<str>) -> Option<Real> {
     .None
 }
 
-priv fn pretend(empty: bool, strain: bool, stop: std.sys.SignalWatcher) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log } fails { std.sys.IoError } {
+priv fn pretend(args: Vec<str>, stop: std.sys.SignalWatcher) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log } fails { std.sys.IoError } {
+    let (empty, strain, controls) = (args.contains("empty"), args.contains("strain"), !args.contains("look"))
+    let git = !empty && !args.contains("images")
+    let images = !args.contains("git")
     let started = now()
-    let state = Shared.new_mutex<Vec<Fake>>(if empty { [] } else { cluster(started, strain) })
+    let state = Shared.new_mutex<Vec<Fake>>(if empty { [] } else { [a.clone() for a in cluster(started, strain) if (git || a.source.is_empty()) && (images || !a.source.is_empty())] })
     defer Shared.release_mutex(move state)
+    let repo = Shared.new_mutex<Repo>(Repo {})
+    defer Shared.release_mutex(move repo)
     let watched = molt.Watched { spaces: if strain { ["shop", "tools", LOCKED.clone()] } else { ["shop", "tools"] }, interval: 5 }
-    let desk = Shared.new_mutex<molt.page.Desk>(molt.page.Desk.new(watched))
+    let sources: Vec<molt.ui.Source> = if !git { [] } else { [
+        molt.ui.Source { space: "tools", name: "site", repo: "acme/deploy", branch: "main", path: "site/production", prune: true }
+        molt.ui.Source { space: "tools", name: "monitoring", repo: "acme/deploy", branch: "main", path: "monitoring", auto: true, heal: true, prune: true }
+        molt.ui.Source { space: "shop", name: "billing", repo: "acme/billing", branch: "main", path: "deploy", auto: true }
+    ] }
+    let desk = Shared.new_mutex<molt.page.Desk>(molt.page.Desk.new(watched, sources, controls))
     defer Shared.release_mutex(move desk)
     let door = Shared.new_mutex<molt.page.Door>(door())
     defer Shared.release_mutex(move door)
-    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), molt.page.Kept(desk) } {
-        molt.page.run_with_page(watched, .None, PORT, SITE, desk, door, stop)?
+    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), FakeSources(repo), FakeHands(state), molt.page.Kept(desk) } {
+        molt.page.run_with_page(watched, .None, PORT, molt.page.Site { secret: SITE.secret.clone(), assets: SITE.assets.clone(), controls }, desk, door, stop)?
     }
 }

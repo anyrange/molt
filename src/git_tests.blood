@@ -1,0 +1,77 @@
+namespace molt
+
+priv fn demo_source() -> Source { Source { name: "shop", repo: "org/shop", space: "team", path: "prod" } }
+
+test "Git source is restricted to watched namespaces and literal paths" {
+    let s = demo_source()
+    assert (try sources("[${std.json.encode(s)}]", ["team"])) is .Ok
+    assert (try sources("[${std.json.encode(s)}]", ["other"])) is .Err
+    s.path = "prod/../other"
+    assert (try sources("[${std.json.encode(s)}]", ["team"])) is .Err
+}
+
+test "Git manifests are namespaced, typed and tagged" {
+    let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app}\ndata: {value: 'true'}\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web}\nspec: {replicas: 3}"
+    let .Ok(items) = (try manifests(demo_source(), [yaml.clone()])) else { assert false; return }
+    assert items.len() == 2
+    assert items[0].path == "/api/v1/namespaces/team/configmaps/app"
+    assert items[0].body.contains("\"value\":\"true\"") && items[0].body.contains("\"molt/source\":\"shop\"")
+    assert items[1].body.contains("\"replicas\":3")
+    assert (try manifests(demo_source(), [yaml.clone(), yaml.clone()])) is .Err
+    for text in ["", "kind: Namespace\nmetadata: {name: nope}", "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: other}", "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: molt-sync-shop}", "apiVersion: v1\nkind: Service\nmetadata: {name: a, name: b}"] {
+        assert (try manifests(demo_source(), [text.clone()])) is .Err
+    }
+}
+
+priv fn test_json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) catch { _ => .Null } }
+
+test "Git compares predicted fields without metadata noise or values" {
+    let a = test_json("{\"metadata\":{\"generation\":1},\"data\":{\"token\":\"secret\"}}")
+    let b = test_json("{\"data\":{\"token\":\"changed\"},\"metadata\":{\"generation\":2}}")
+    let paths: Vec<str> = []
+    differences(a, b, "", mut paths)
+    assert paths.len() == 1 && paths[0] == "~/data/token"
+}
+test "Git delegates images by name including init containers" {
+    let file = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  annotations: {molt/image-owner: registry, molt/policy: minor}\nspec:\n  template:\n    spec:\n      initContainers: [{name: init, image: 'app:1.0.0'}]"
+    let .Ok(items) = (try manifests(demo_source(), [file.clone()])) else { assert false; return }
+    let a = test_json(items[0].body)
+    let b = test_json("{\"spec\":{\"template\":{\"spec\":{\"initContainers\":[{\"name\":\"init\",\"image\":\"app:1.1.0\"}]}}}}")
+    assert std.json.encode(delegated(a, b)).contains("app:1.1.0")
+    assert delegated(b, a) == b
+}
+
+/// A cluster that permits previews only. Any actual mutation fails the test.
+priv layer PreviewOnly: Objects {
+    fn send(method: http.Method, path: str, body: str, _media: str) -> std.json.Value fails { Trouble } {
+        if method == .Get {
+            if path.ends_with("/old") { return test_json("{\"metadata\":{\"annotations\":{\"molt/source\":\"shop\"},\"resourceVersion\":\"19\",\"uid\":\"replacement\"}}") }
+            if path.ends_with("/foreign") { return test_json("{\"metadata\":{\"annotations\":{\"molt/source\":\"other\"}}}") }
+            return .Null
+        }
+        assert method == .Post && path.contains("dryRun=All")
+        test_json(body)
+    }
+}
+
+test "Git manual mode only previews and prune refuses a recreated namesake" {
+    let s = demo_source()
+    s.auto = false
+    let file = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: settings}"
+    let items = manifests(s, [file.clone()])?
+    let data = Map.new<str, str>()
+    let verified = Map.new<str, Look>()
+    provide { std.sys.Clock.Fixed, Sight.Live, PreviewOnly } {
+        reconcile(s, items, "rev", "", mut data, mut verified)?
+        assert data.lookup("state") == .Some("OutOfSync") && !data.contains("applied")
+        assert data.lookup("diff") == .Some("+ ConfigMap/settings")
+        s.auto = true
+        s.prune = true
+        data.insert("inventory", "[{\"kind\":\"ConfigMap\",\"name\":\"old\",\"uid\":\"original\"}]")
+        assert (try reconcile(s, items, "rev", "", mut data, mut verified)) is .Err
+        assert !data.contains("applied")
+        let foreign = manifests(s, [file.clone(), "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: foreign}"])?
+        data.remove("inventory")
+        assert (try reconcile(s, foreign, "rev", "", mut data, mut verified)) is .Err
+    }
+}

@@ -11,6 +11,7 @@ priv const SERVICE: Icon = Icon { class: "line", path: "M6 2h4v3.5H6ZM1.5 10.5h4
 priv const ENTRY: Icon = Icon { class: "line", path: "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2ZM2 8h12M8 2c-4 4-4 8 0 12 4-4 4-8 0-12" }
 priv const ARROW: Icon = Icon { class: "line", path: "M3 8h10M9 4l4 4-4 4" }
 priv const CLOSE: Icon = Icon { class: "line", path: "M3.5 3.5l9 9M12.5 3.5l-9 9" }
+priv const CONFIG: Icon = Icon { class: "line", path: "M3.5 2h6L12.5 5v9h-9ZM9.5 2v3h3M5.5 8h5M5.5 11h5" }
 priv const SPACE: Icon = Icon { class: "line", path: "M8 2 14 5 8 8 2 5ZM2 8l6 3 6-3M2 11l6 3 6-3" }
 priv const SEARCH: Icon = Icon { class: "line", path: "M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9ZM10.3 10.3 14 14" }
 
@@ -25,14 +26,30 @@ pub fn Health.icon(h: Health) -> Icon {
     }
 }
 
-pub fn Tag.class(t: Tag) -> str { match t { .Current => "good", .Failed => "warn", .Unchecked => "idle" } }
-pub fn Tag.label(t: Tag) -> str { match t { .Current => "Up to date", .Failed => "Can't check", .Unchecked => "Not checked yet" } }
+pub fn Tag.class(t: Tag) -> str { match t { .Current => "good", .Failed => "warn", .Unchecked => "idle", .Paused => "paused", .Blocked => "warn", .Git => "git" } }
+pub fn Tag.label(t: Tag) -> str { match t { .Current => "Up to date", .Failed => "Can't check", .Unchecked => "Not checked yet", .Paused => "Paused", .Blocked => "Held back", .Git => "Set by Git" } }
+/// Its name among the filters. Two of them look alike.
+pub fn Tag.filter_key(t: Tag) -> str { if t == .Blocked { "blocked" } else { t.class() } }
 pub fn Tag.icon(t: Tag) -> Icon {
     match t {
         // The same sign as healthy, without its green: that one stands for health alone.
         .Current => Icon { class: "idle", path: Health.Ready.icon().path }
         .Failed => Icon { class: "warn", path: "M0 0h16v16H0ZM7 3h2v6.2H7ZM7 10.9h2v2.1H7Z" }
         .Unchecked => Icon { class: "idle", path: "M0 0h16v16H0ZM2 2v12h12V2Z" }
+        .Paused => Icon { class: "idle", path: Health.Stopped.icon().path }
+        .Blocked => Icon { class: "warn", path: "M0 0h16v16H0ZM3.5 7v2h9V7Z" }
+        .Git => Icon { class: "idle", path: "M0 0h16v16H0ZM8 4.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" }
+    }
+}
+
+pub fn Sync.class(x: Sync) -> str { match x { .Synced => "good", .Behind => "warn", .Failed => "bad", .Pending => "idle" } }
+pub fn Sync.label(x: Sync) -> str { match x { .Synced => "Synced", .Behind => "Out of sync", .Failed => "Sync failed", .Pending => "Waiting for the first sync" } }
+pub fn Sync.icon(x: Sync) -> Icon {
+    match x {
+        .Synced => Tag.Current.icon()
+        .Behind => Icon { class: "warn", path: Tag.Blocked.icon().path }
+        .Failed => Health.Failing.icon()
+        .Pending => Tag.Unchecked.icon()
     }
 }
 
@@ -47,11 +64,14 @@ pub fn Rollout.health(r: Rollout) -> Health {
     let all = [p.health() for p in r.pods]
     if all.contains(.Failing) { .Failing } else if all.contains(.Rolling) { .Rolling } else { .Ready }
 }
-pub fn Rollout.cause(r: Rollout) -> str { if r.by_molt { "New image" } else { "Changed outside molt" } }
+pub fn Rollout.cause(r: Rollout, a: App) -> str {
+    if r.by_molt { "New image" } else if r.restarted { "Restarted" } else if a.from_git { "Changed configuration" } else { "Changed outside molt" }
+}
 /// What becomes of a revision that isn't the newest.
 priv fn leaving(a: App, r: Rollout) -> str { if r.pods.is_empty() { "Replaced" } else if a.held > 0 && a.health != .Rolling { "Kept by ${a.hold}" } else { "Being replaced" } }
 /// Short, as `kubectl` abbreviates them.
-pub fn App.short_kind(a: App) -> str { match a.kind { "StatefulSet" => "sts", "DaemonSet" => "ds", _ => "deploy" } }
+pub fn short_kind(kind: str) -> str { match kind { "StatefulSet" => "sts", "DaemonSet" => "ds", "ConfigMap" => "cm", "Service" => "svc", "Ingress" => "ing", _ => "deploy" } }
+priv fn kind_icon(kind: str) -> Icon { match kind { "ConfigMap" => CONFIG, "Service" => SERVICE, "Ingress" => ENTRY, _ => DEPLOY } }
 /// What has its pods, for each change.
 pub fn App.set_kind(a: App) -> str { if a.kind == "Deployment" { "ReplicaSet" } else { "ControllerRevision" } }
 priv fn ready_in(r: Rollout) -> u64 { [1u64 for p in r.pods if p.ready].len() }
@@ -68,6 +88,9 @@ priv fn draw_status(class: str, i: Icon, text: str, mut v: web.View<Msg>) {
     v.span(class: "status") { v => v.class(class); draw_icon(i, mut v); v.span(class: "text") { v => v.text(text) } }
 }
 priv fn draw_health(h: Health, mut v: web.View<Msg>) { draw_status(h.class(), h.icon(), h.label(), mut v) }
+priv fn draw_sync(x: Sync, mut v: web.View<Msg>) { draw_status(x.class(), x.icon(), x.label(), mut v) }
+/// One without workloads isn't scaled to zero.
+priv fn draw_group_health(g: Group, mut v: web.View<Msg>) { if g.apps.is_empty() { v.text("No workloads yet") } else { draw_health(g.health(), mut v) } }
 priv fn draw_tag(t: Tag, mut v: web.View<Msg>) { draw_status(t.class(), t.icon(), t.label(), mut v) }
 
 /// Copies what people would otherwise have to select.

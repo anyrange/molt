@@ -1,0 +1,278 @@
+/// What keeps an update from doing harm: pauses, pins, a stop after a failed rollout, and the way back.
+/// All of it lives in annotations on the workload, so a restart of molt forgets nothing.
+namespace molt
+
+/// `true` makes molt leave the workload alone.
+pub const PAUSED: str = "molt/paused"
+/// `true` makes molt write images with their digest.
+pub const PIN: str = "molt/pin"
+/// The pins that molt wrote: `container=image@digest`, separated by spaces.
+pub const PINNED: str = "molt/pinned"
+/// What the last rollout replaced: `container=old image@digest=new image@digest`, separated by spaces.
+pub const PREVIOUS: str = "molt/previous"
+/// On what molt applies from Git.
+pub const SOURCE: str = "molt/source"
+/// `registry` lets molt's policy choose the images of something from Git. Otherwise Git does.
+pub const IMAGE_OWNER: str = "molt/image-owner"
+
+/// What an annotation that is on or off says, or `.None` if it says neither.
+priv fn flag(notes: Map<str, str>, key: str) -> Option<bool> {
+    match notes.lookup(key) ?? "false" { "true" => .Some(true), "false" => .Some(false), _ => .None }
+}
+
+/// Has the next save write an annotation, if that changes it.
+pub fn Workload.note(mut w: Workload, key: str, old: str, new: str) {
+    if old != new { w.notes.push((key.clone(), new.clone())) }
+}
+
+// Pins. An image counts as pinned by molt only if the container has exactly what molt noted for it.
+
+/// What [[PINNED]] says, by container.
+pub fn pins_in(text: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for entry in text.split(" ") {
+        let parts = entry.split("=")
+        if parts.len() == 2 && split_pin(parts[1]) is .Some(_) { out.insert(parts[0].clone(), parts[1].clone()) }
+    }
+    out
+}
+
+/// The image and the digest of `image@digest`, if both are valid.
+priv fn split_pin(text: str) -> Option<(str, str)> {
+    let parts = text.split("@")
+    if parts.len() != 2 || Image.parse(parts[0]) is .None || !is_digest(parts[1]) { return .None }
+    .Some((parts[0].clone(), parts[1].clone()))
+}
+
+/// The containers as if molt had never pinned them. A user's own pin stays, so molt doesn't follow it.
+pub fn unpinned(slots: Vec<Slot>, pinned: str) -> Vec<Slot> {
+    let pins = pins_in(pinned)
+    let out = slots.clone()
+    for s in mut out {
+        if pins.lookup(s.name) != .Some(s.image.clone()) { continue }
+        if split_pin(s.image) is .Some(pin) { s.image = pin.0.clone() }
+    }
+    out
+}
+
+/// What is still true of [[PINNED]]. An old entry must go: later, a user could choose the same pin.
+priv fn kept_pins(w: Workload) -> str {
+    let pins = pins_in(w.pinned)
+    std.text.join(["${s.name}=${s.image}" for s in w.slots if pins.lookup(s.name) == .Some(s.image.clone())], " ")
+}
+
+/// The digests that molt's own pins have.
+priv fn pinned_digests(w: Workload) -> Map<str, str> {
+    let pins = pins_in(w.pinned)
+    saved_digests(std.text.join([s.image.clone() for s in w.slots if pins.lookup(s.name) == .Some(s.image.clone())], " "))
+}
+
+/// The digest of each image as it runs. A pin in the spec says more than an annotation about it.
+priv fn running(w: Workload) -> Map<str, str> {
+    let out = saved_digests(w.deployed)
+    for e in pinned_digests(w).entries() { out.insert(e.0.clone(), e.1.clone()) }
+    out
+}
+
+/// Whether the policy is about a container that molt hasn't pinned.
+priv fn lacks_pin(w: Workload, policy: Policy) -> bool {
+    let slots = unpinned(w.slots, w.pinned)
+    for i in 0..slots.len() { if follows(policy, slots[i]) && slots[i].image == w.slots[i].image { return true } }
+    false
+}
+
+/// What a rollout writes, besides what is deployed.
+priv struct Change {
+    steps: Vec<Step>
+    /// The workload, with the annotations to write.
+    w: Workload
+    /// Whether the containers need it, also if no tag has moved.
+    due: bool
+}
+
+/// `next` has the new image for each one that gets another tag, and `found` the digests of all.
+priv fn change(w: Workload, policy: Policy, next: Map<str, str>, found: Vec<Found>) -> Change {
+    let slots = unpinned(w.slots, w.pinned)
+    let before = running(w)
+    let digests = Map.new<str, str>()
+    for f in found { digests.insert(f.image.clone(), f.digest.clone()) }
+    let steps: Vec<Step> = []
+    let pins: Vec<str> = []
+    let replaced: Vec<str> = []
+    let due = false
+    // Whether something that is replaced has no known digest, so that there is no safe way back.
+    let lost = false
+    for i in 0..slots.len() {
+        let s = slots[i]
+        let real = w.slots[i].image
+        let mine = real != s.image
+        if !follows(policy, s) { if mine { pins.push("${s.name}=$real") }; continue }
+        let to = next.lookup(s.image) ?? s.image.clone()
+        let .Some(digest) = digests.lookup(to) else { continue }
+        let full = "$to@$digest"
+        let want = if w.pin { full.clone() } else { to.clone() }
+        // With `force`, a pin that stays behind its tag would hold back updates for good.
+        if to != s.image || (w.pin && real != want) || (mine && policy == .Force && real != full) { due = true }
+        if w.pin { pins.push("${s.name}=$want") }
+        if real != want { steps.push(Step { from: real.clone(), to: want, name: s.name.clone() }) }
+        if before.lookup(s.image) is .Some(old) { if "${s.image}@$old" != full { replaced.push("${s.name}=${s.image}@$old=$full") } }
+        else if to != s.image { lost = true }
+    }
+    let out = w.clone()
+    out.note(PINNED, w.pinned, std.text.join(pins, " "))
+    // A rollout that only adds pins replaces nothing.
+    if lost { out.note(PREVIOUS, w.previous, "") } else if !replaced.is_empty() { out.note(PREVIOUS, w.previous, std.text.join(replaced, " ")) }
+    Change { steps, w: out, due }
+}
+
+// The way back.
+
+priv struct Replaced { name: str, old: str, new: str }
+
+/// What [[PREVIOUS]] says, or `.None` if any of it is malformed.
+priv fn changes_in(text: str) -> Option<Vec<Replaced>> {
+    let out: Vec<Replaced> = []
+    for entry in text.split(" ") {
+        let parts = entry.split("=")
+        if parts.len() != 3 || parts[0].is_empty() { return .None }
+        let .Some(old) = split_pin(parts[1]) else { return .None }
+        let .Some(new) = split_pin(parts[2]) else { return .None }
+        let (.Some(a), .Some(b)) = (Image.parse(old.0), Image.parse(new.0)) else { return .None }
+        if a.registry != b.registry || a.repo != b.repo || parts[1] == parts[2] { return .None }
+        for earlier in out { if earlier.name == parts[0] { return .None } }
+        out.push(Replaced { name: parts[0].clone(), old: parts[1].clone(), new: parts[2].clone() })
+    }
+    .Some(out)
+}
+
+priv struct Undo { steps: Vec<Step>, pins: str, deployed: str }
+
+/// How to get back to what the last rollout replaced. `.None` unless all its containers still have what
+/// that rollout gave them: whatever someone deployed since then isn't molt's to undo.
+priv fn undo(w: Workload) -> Option<Undo> {
+    if w.from_git || w.previous.is_empty() { return .None }
+    let .Some(changes) = changes_in(w.previous) else { return .None }
+    let slots = unpinned(w.slots, w.pinned)
+    let now = running(w)
+    let steps: Vec<Step> = []
+    let pins: Vec<str> = []
+    let deployed: Vec<str> = []
+    for i in 0..slots.len() {
+        let s = slots[i]
+        let real = w.slots[i].image
+        let digest = now.lookup(s.image) ?? ""
+        let runs = "${s.image}@$digest"
+        let back = false
+        for c in changes {
+            if c.name != s.name { continue }
+            if s.pull == "Never" || runs != c.new { return .None }
+            runs = c.old.clone()
+            back = true
+            steps.push(Step { from: real.clone(), to: c.old.clone(), name: s.name.clone() })
+            pins.push("${s.name}=${c.old}")
+        }
+        if real != s.image && !back { pins.push("${s.name}=$real") }
+        if !digest.is_empty() && !deployed.contains(runs) { deployed.push(runs) }
+    }
+    if steps.len() != changes.len() { return .None }
+    .Some(Undo { steps, pins: std.text.join(pins, " "), deployed: std.text.join(deployed, " ") })
+}
+
+/// Whether [[control]] can go back to the images from before the last rollout.
+pub fn Workload.can_rollback(w: Workload) -> bool { undo(w).is_some() }
+
+/// Does what someone asks for on the page: `pause`, `resume` or `rollback`. Each is a single write, which
+/// fails if the workload has changed since `w` was read.
+pub fn control(w: Workload, action: str) needs { Cluster } fails { Trouble } {
+    let out = w.clone()
+    match action {
+        "pause" => {
+            if w.paused { return }
+            out.notes.push((PAUSED.clone(), "true"))
+            Cluster.save(out, w.deployed, .None, [])?
+        }
+        "resume" => {
+            // With an annotation that can't be read, it isn't paused, but blocked.
+            if !w.paused && w.blocked.is_empty() { return }
+            out.notes.push((PAUSED.clone(), "false"))
+            Cluster.save(out, w.deployed, .None, [])?
+        }
+        "rollback" => {
+            if w.from_git { fail trouble("the images of ${w.label()} come from Git: go back there") }
+            let .Some(undo) = undo(w) else { fail trouble("${w.label()} has no earlier images that are safe to go back to") }
+            // Otherwise the next poll would update it again.
+            out.notes.push((PAUSED.clone(), "true"))
+            out.notes.push((PINNED.clone(), undo.pins.clone()))
+            out.notes.push((PREVIOUS.clone(), ""))
+            Cluster.save(out, undo.deployed, .None, undo.steps)?
+        }
+        _ => fail trouble("unknown action `$action`")
+    }
+}
+
+// Failed rollouts, from what Kubernetes says in the workload itself.
+
+@derive(std.Json)
+priv struct RolloutCondition { r#type: str = "", reason: str = "" }
+/// What all kinds say. Those of a DaemonSet have names of their own.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RolloutStatus {
+    observed_generation: i64 = 0
+    updated_replicas: u64 = 0
+    ready_replicas: u64 = 0
+    current_revision: str = ""
+    update_revision: str = ""
+    conditions: Vec<RolloutCondition> = []
+    desired_number_scheduled: u64 = 0
+    updated_number_scheduled: u64 = 0
+    number_ready: u64 = 0
+}
+
+/// How many seconds a pod may take to become ready, as Kubernetes has it for Deployments.
+priv const PATIENCE: i64 = 600
+priv const FAILED: str = "the last rollout failed: its pods didn't become ready in time. molt waits until this is fixed or rolled back"
+
+/// [[FAILED]], or `""`.
+priv fn failed_rollout(kind: Kind, item: WorkloadItem, now: i64) -> str {
+    let s = item.status
+    // The status is still about an earlier spec.
+    if s.observed_generation < item.metadata.generation { return "" }
+    if kind == .Deployment {
+        for c in s.conditions { if c.r#type == "Progressing" && c.reason == "ProgressDeadlineExceeded" { return FAILED.clone() } }
+        return ""
+    }
+    if out_of_time(kind, item, now) { FAILED.clone() } else { "" }
+}
+
+/// The other kinds have no deadline, so this gives each pod the time that a Deployment would.
+priv fn out_of_time(kind: Kind, item: WorkloadItem, now: i64) -> bool {
+    let s = item.status
+    let strategy = item.spec.update_strategy
+    // Then pods wait for someone to delete them.
+    if strategy.r#type == "OnDelete" { return false }
+    let (wanted, updated, ready) = if kind == .DaemonSet { (s.desired_number_scheduled, s.updated_number_scheduled, s.number_ready) } else { (item.spec.replicas, s.updated_replicas, s.ready_replicas) }
+    let target = wanted - std.num.min(strategy.kept(), wanted)
+    if target == 0 { return false }
+    let unready = wanted - std.num.min(ready, wanted)
+    if updated >= target {
+        // A StatefulSet says when its rollout is over. A DaemonSet doesn't, and a few pods that aren't
+        // ready can just as well be on nodes that went down later.
+        let over = if kind == .StatefulSet { unready == 0 || s.current_revision == s.update_revision } else { unready * 2 <= wanted }
+        if over { return false }
+    }
+    // Any change of the spec starts the clock again, so it can be late, but never early.
+    let since = moment(item.metadata.creation_timestamp)
+    let known = false
+    for e in item.metadata.managed_fields { if e.subresource != "status" { since = std.num.max(since, moment(e.time)); known = true } }
+    if !known { return false }
+    // Kubernetes only goes on once the pods before are ready, so those had their time already.
+    let done = updated - std.num.min(unready, updated)
+    now - since > (PATIENCE + item.spec.min_ready_seconds) * (1 + done.to_i64())
+}
+
+/// 0 for a time that can't be read.
+priv fn moment(text: str) -> i64 {
+    let at = std.time.parse_rfc3339(text) catch { _ => return 0 }
+    at.ns / 1_000_000_000
+}

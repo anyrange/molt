@@ -2,8 +2,8 @@
 namespace molt.page
 
 pub shareable service Inventory {
-    /// The workloads of a namespace that have a policy annotation, with their rollouts and pods, and what
-    /// sends traffic to them.
+    /// The workloads of a namespace that have a policy or come from Git, with their rollouts and pods,
+    /// and what sends traffic to them.
     fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble }
 }
 
@@ -11,7 +11,12 @@ pub layer Inventory.Live(move base: str, move token_path: str): Inventory needs 
     fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble } {
         // Owners first, so that a rollout that starts in between isn't missing its parent.
         let owners: Vec<(molt.Kind, Vec<Running>)> = []
-        for kind in molt.KINDS { owners.push((kind, molt.read<Listed<Running>>(token_path, "$base/apis/apps/v1/namespaces/$space/${kind.plural()}")?.items)) }
+        let watched: Vec<molt.Workload> = []
+        for kind in molt.KINDS {
+            let (list, workloads) = molt.inventory_of<Listed<Running>>(base, token_path, space, kind)?
+            owners.push((kind, list.items))
+            for w in move workloads { watched.push(move w) }
+        }
         let sets = molt.read<Listed<ReplicaSet>>(token_path, "$base/apis/apps/v1/namespaces/$space/replicasets")?
         let revisions = molt.read<Listed<ControllerRevision>>(token_path, "$base/apis/apps/v1/namespaces/$space/controllerrevisions")?
         let pods = molt.read<Listed<PodItem>>(token_path, "$base/api/v1/namespaces/$space/pods")?
@@ -19,7 +24,13 @@ pub layer Inventory.Live(move base: str, move token_path: str): Inventory needs 
         let ingresses = molt.read<Listed<IngressItem>>(token_path, "$base/apis/networking.k8s.io/v1/namespaces/$space/ingresses")?
         // Most clusters don't have the Gateway API.
         let routes = molt.find<Listed<HttpRoute>>(token_path, "$base/apis/gateway.networking.k8s.io/v1/namespaces/$space/httproutes")? ?? Listed<HttpRoute> {}
-        apps_of(owners, Past { sets: sets.items, revisions: revisions.items, pods: pods.items }, now(), Traffic { services: services.items, ingresses: ingresses.items, routes: routes.items })
+        // Without the right to read them, the page does without.
+        let events = molt.find<Listed<Event>>(token_path, "$base/api/v1/namespaces/$space/events?fieldSelector=type%3DWarning&limit=$EVENTS") catch { molt.Trouble { .. } => .None }
+        let apps = apps_of(owners, Past { sets: sets.items, revisions: revisions.items, pods: pods.items }, now(), Traffic { services: services.items, ingresses: ingresses.items, routes: routes.items })
+        // What the poll thinks of them, in its own words.
+        for w in watched { judge(mut apps, w) }
+        if events is .Some(found) { warn(mut apps, found.items) }
+        apps
     }
 }
 
@@ -28,6 +39,8 @@ priv const ROLLOUTS: u64 = 11
 /// Helm puts it on all that it installs.
 priv const RELEASE: str = "meta.helm.sh/release-name"
 priv const REVISION: str = "deployment.kubernetes.io/revision"
+/// What `kubectl rollout restart` leaves on the pods, and so does the page.
+priv const ASKED: str = "kubectl.kubernetes.io/restartedAt"
 /// On the pods of StatefulSets and DaemonSets.
 priv const POD_REVISION: str = "controller-revision-hash"
 /// How long a pod may take to become ready, as Kubernetes has it for Deployments.
@@ -59,7 +72,9 @@ priv struct NotedTemplate { metadata: NotedPod = NotedPod {}, spec: molt.PodSpec
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct RunningSpec { replicas: u64 = 1, template: NotedTemplate = NotedTemplate {}, update_strategy: molt.UpdateStrategy = molt.UpdateStrategy {} }
+priv struct RunningSpec { replicas: u64 = 1, template: NotedTemplate = NotedTemplate {}, strategy: Strategy = Strategy {}, update_strategy: molt.UpdateStrategy = molt.UpdateStrategy {} }
+@derive(std.Json)
+priv struct Strategy { r#type: str = "" }
 /// What all kinds say. Those of a DaemonSet have names of their own.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -91,15 +106,16 @@ priv struct ControllerRevision { metadata: Owned = Owned {}, revision: u64 = 0, 
 priv struct RevisionData { spec: ReplicaSetSpec = ReplicaSetSpec {} }
 
 @derive(std.Json)
-priv struct Reason { reason: str = "" }
+@std.Json(rename_all: "camelCase")
+priv struct Reason { reason: str = "", exit_code: i64 = 0, finished_at: Option<str> = .None }
 @derive(std.Json)
 priv struct ContainerState { running: Option<Reason> = .None, waiting: Option<Reason> = .None, terminated: Option<Reason> = .None }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct ContainerStatus { name: str = "", @std.Json(rename: "imageID") image_id: str = "", ready: bool = false, restart_count: u64 = 0, state: ContainerState = ContainerState {} }
+priv struct ContainerStatus { name: str = "", @std.Json(rename: "imageID") image_id: str = "", ready: bool = false, restart_count: u64 = 0, state: ContainerState = ContainerState {}, last_state: ContainerState = ContainerState {} }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct PodStatus { phase: str = "", reason: str = "", conditions: Vec<Condition> = [], container_statuses: Vec<ContainerStatus> = [], init_container_statuses: Vec<ContainerStatus> = [] }
+priv struct PodStatus { phase: str = "", reason: str = "", @std.Json(rename: "podIP") pod_ip: str = "", conditions: Vec<Condition> = [], container_statuses: Vec<ContainerStatus> = [], init_container_statuses: Vec<ContainerStatus> = [] }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct Placed { node_name: str = "", containers: Vec<Named> = [], init_containers: Vec<Named> = [] }
@@ -109,9 +125,10 @@ priv struct Named { name: str = "", image: str = "" }
 priv struct PodItem { metadata: Owned = Owned {}, spec: Placed = Placed {}, status: PodStatus = PodStatus {} }
 
 @derive(std.Json)
-priv struct ServicePort { port: u64 = 0 }
+@std.Json(rename_all: "camelCase")
+priv struct ServicePort { name: str = "", port: u64 = 0, protocol: str = "", target_port: std.json.Value = .Null }
 @derive(std.Json)
-priv struct ServiceSpec { r#type: str = "", selector: Map<str, str> = Map.new(), ports: Vec<ServicePort> = [] }
+priv struct ServiceSpec { r#type: str = "", @std.Json(rename: "clusterIP") cluster_ip: str = "", selector: Map<str, str> = Map.new(), ports: Vec<ServicePort> = [] }
 @derive(std.Json)
 priv struct ServiceItem { metadata: Owned = Owned {}, spec: ServiceSpec = ServiceSpec {} }
 
@@ -124,10 +141,12 @@ priv struct IngressPath { path: str = "", backend: Backend = Backend {} }
 @derive(std.Json)
 priv struct IngressPaths { paths: Vec<IngressPath> = [] }
 @derive(std.Json)
+priv struct IngressTls { hosts: Vec<str> = [] }
+@derive(std.Json)
 priv struct IngressRule { host: str = "", http: IngressPaths = IngressPaths {} }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct IngressSpec { rules: Vec<IngressRule> = [], default_backend: Backend = Backend {} }
+priv struct IngressSpec { ingress_class_name: str = "", tls: Vec<IngressTls> = [], rules: Vec<IngressRule> = [], default_backend: Backend = Backend {} }
 @derive(std.Json)
 priv struct IngressItem { metadata: Owned = Owned {}, spec: IngressSpec = IngressSpec {} }
 
@@ -145,6 +164,37 @@ priv struct RouteSpec { hostnames: Vec<str> = [], rules: Vec<RouteRule> = [] }
 @derive(std.Json)
 priv struct HttpRoute { metadata: Owned = Owned {}, spec: RouteSpec = RouteSpec {} }
 
+@derive(std.Json)
+priv struct Involved { kind: str = "", name: str = "" }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Series { count: u64 = 0, last_observed_time: Option<str> = .None }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Event { involved_object: Involved = Involved {}, reason: str = "", message: str = "", count: u64 = 0, last_timestamp: Option<str> = .None, event_time: Option<str> = .None, series: Series = Series {} }
+
+priv const EVENTS: u64 = 200
+/// Of each workload. All open pages get them with every change.
+priv const WARNINGS: u64 = 10
+
+priv fn is_about(a: molt.ui.App, kind: str, name: str) -> bool {
+    if kind == "Pod" { has_pod(a, name) } else if kind == "ReplicaSet" { [r.set.clone() for r in a.rollouts].contains(name) } else { kind == a.kind && name == a.name }
+}
+
+/// Adds to the workloads what Kubernetes warned of.
+priv fn warn(mut apps: Vec<molt.ui.App>, events: Vec<Event>) {
+    for a in mut apps {
+        for e in events {
+            let name = e.involved_object.name.clone()
+            if !is_about(a, e.involved_object.kind, name) { continue }
+            let at = std.num.max(std.num.max(seconds(e.last_timestamp ?? ""), seconds(e.series.last_observed_time ?? "")), seconds(e.event_time ?? ""))
+            a.warnings.push(molt.ui.Warning { about: name, reason: e.reason.clone(), text: clipped(e.message), times: std.num.max(std.num.max(e.count, e.series.count), 1), at })
+        }
+        a.warnings.sort_by({ (a: molt.ui.Warning, b: molt.ui.Warning) -> Ordering => b.at.cmp(a.at) })
+        a.warnings.truncate(WARNINGS)
+    }
+}
+
 /// What can lead to the pods of a namespace.
 priv struct Traffic { services: Vec<ServiceItem> = [], ingresses: Vec<IngressItem> = [], routes: Vec<HttpRoute> = [] }
 
@@ -154,10 +204,13 @@ priv struct Past { sets: Vec<ReplicaSet> = [], revisions: Vec<ControllerRevision
 priv fn apps_of(owners: Vec<(molt.Kind, Vec<Running>)>, past: Past, now: i64, traffic: Traffic) -> Vec<molt.ui.App> {
     let out: Vec<molt.ui.App> = []
     for pair in owners { for w in pair.1 {
-        let .Some(policy) = w.metadata.annotations.lookup(molt.POLICY) else { continue }
-        let saved = w.metadata.annotations.lookup(molt.DEPLOYED) ?? ""
-        let images = tagged(policy, w.spec.template.spec, saved)
-        let rollouts = rollouts_of(policy, turns_of(pair.0, w, past), images)
+        let notes = w.metadata.annotations
+        let source = notes.lookup(molt.SOURCE) ?? ""
+        let policy = notes.lookup(molt.POLICY) ?? ""
+        if source.is_empty() && !notes.contains(molt.POLICY) { continue }
+        let from_git = !source.is_empty() && notes.lookup(molt.IMAGE_OWNER) != .Some("registry")
+        let images = if from_git { as_written(w.spec.template.spec) } else { tagged(policy, w.spec.template.spec, notes.lookup(molt.DEPLOYED) ?? "", notes.lookup(molt.PINNED) ?? "") }
+        let rollouts = rollouts_of(if from_git { "" } else { policy }, turns_of(pair.0, w, past), images)
         let services = services_of(w.spec.template.metadata.labels, traffic.services)
         let entries = entries_of(w.metadata.r#namespace, [s.name.clone() for s in services], traffic)
         let pods = counted(pair.0, w)
@@ -165,20 +218,45 @@ priv fn apps_of(owners: Vec<(molt.Kind, Vec<Running>)>, past: Past, now: i64, tr
             space: w.metadata.r#namespace.clone()
             kind: pair.0.name()
             name: w.metadata.name.clone()
-            release: w.metadata.annotations.lookup(RELEASE) ?? ""
+            release: notes.lookup(RELEASE) ?? ""
+            source
+            from_git
             policy
+            paused: notes.lookup(molt.PAUSED) == .Some("true")
             images
             health: health_of(pair.0, w, pods, rollouts, now)
             ready: pods.ready
             wanted: pods.wanted
             held: pods.held
             hold: if pair.0 == .Deployment { "" } else { molt.holds(w.spec.update_strategy) }
+            strategy: strategy_of(pair.0, w.spec)
             rollouts
             services
             entries
         })
     } }
     out.sort_by({ (a: molt.ui.App, b: molt.ui.App) -> Ordering => a.item().cmp(b.item()) })
+    out
+}
+
+/// Adds to a workload of the page what only its updater knows.
+priv fn judge(mut apps: Vec<molt.ui.App>, w: molt.Workload) {
+    for a in mut apps {
+        if a.space != w.space || a.kind != w.kind.name() || a.name != w.name { continue }
+        a.paused = w.paused
+        a.blocked = w.blocked.clone()
+        a.version = w.version.clone()
+        a.undo = if w.can_rollback() { swaps(w.previous) } else { [] }
+    }
+}
+
+/// What a rollback does, from the note that the last rollout left: `container=old=new`.
+pub fn swaps(previous: str) -> Vec<molt.ui.Swap> {
+    let out: Vec<molt.ui.Swap> = []
+    for entry in previous.split(" ") {
+        let parts = entry.split("=")
+        if parts.len() == 3 { out.push(molt.ui.Swap { name: parts[0].clone(), from: parts[2].clone(), to: parts[1].clone() }) }
+    }
     out
 }
 
@@ -211,19 +289,30 @@ priv fn services_of(labels: Map<str, str>, services: Vec<ServiceItem>) -> Vec<mo
         let wanted = s.spec.selector.clone().entries()
         let fits = !wanted.is_empty()
         for w in wanted { if labels.lookup(w.0) != .Some(w.1.clone()) { fits = false } }
-        if fits { out.push(molt.ui.Service { name: s.metadata.name.clone(), reach: s.spec.r#type.clone(), ports: [p.port for p in s.spec.ports], at: seconds(s.metadata.creation_timestamp) }) }
+        if fits { out.push(molt.ui.Service { name: s.metadata.name.clone(), reach: s.spec.r#type.clone(), ports: [p.port for p in s.spec.ports], targets: [target_of(p) for p in s.spec.ports], ip: s.spec.cluster_ip.clone(), at: seconds(s.metadata.creation_timestamp) }) }
     }
     out.sort_by({ (a: molt.ui.Service, b: molt.ui.Service) -> Ordering => a.name.cmp(b.name) })
     out
 }
 
+/// Such as `http 80 to 8080`, with the protocol if it isn't TCP.
+priv fn target_of(p: ServicePort) -> str {
+    let to = p.target_port.as_str() ?? (if p.target_port.as_i64() is .Some(n) { "$n" } else { "" })
+    "${if p.name.is_empty() { "" } else { "${p.name} " }}${p.port}${if to.is_empty() || to == "${p.port}" { "" } else { " to $to" }}${if p.protocol.is_empty() || p.protocol == "TCP" { "" } else { ", ${p.protocol}" }}"
+}
+
+/// A Deployment has its own in another field than the others.
+priv fn strategy_of(kind: molt.Kind, spec: RunningSpec) -> str { if kind == .Deployment { spec.strategy.r#type.clone() } else { spec.update_strategy.r#type.clone() } }
+
 /// Those that lead to one of these Services, with only the addresses that do.
 priv fn entries_of(space: str, services: Vec<str>, traffic: Traffic) -> Vec<molt.ui.Entry> {
     let out: Vec<molt.ui.Entry> = []
     for i in traffic.ingresses {
+        let secure: Vec<str> = []
+        for t in i.spec.tls { for h in t.hosts { secure.push(h.clone()) } }
         let all: Vec<molt.ui.Way> = [molt.ui.Way { service: i.spec.default_backend.service.name.clone() }]
         for r in i.spec.rules { for p in r.http.paths { all.push(molt.ui.Way { host: r.host.clone(), path: p.path.clone(), service: p.backend.service.name.clone() }) } }
-        out.push(molt.ui.Entry { name: i.metadata.name.clone(), kind: "Ingress", ways: [w.clone() for w in all if services.contains(w.service)], at: seconds(i.metadata.creation_timestamp) })
+        out.push(molt.ui.Entry { name: i.metadata.name.clone(), kind: "Ingress", ways: [w.clone() for w in all if services.contains(w.service)], class: i.spec.ingress_class_name.clone(), secure, at: seconds(i.metadata.creation_timestamp) })
     }
     for r in traffic.routes {
         let hosts: Vec<str> = if r.spec.hostnames.is_empty() { [""] } else { r.spec.hostnames.clone() }
@@ -248,11 +337,24 @@ priv fn owns(owner: Owned, child: Owned) -> bool {
 }
 
 /// The images that molt follows, with their digests as an annotation has them.
-priv fn tagged(policy: str, pod: molt.PodSpec, saved: str) -> Vec<molt.ui.Tagged> {
+priv fn tagged(policy: str, pod: molt.PodSpec, saved: str, pinned: str) -> Vec<molt.ui.Tagged> {
+    // Of an old revision of something from Git.
+    if policy.is_empty() { return as_written(pod) }
     let digests = molt.saved_digests(saved)
     // With a policy that molt doesn't know, it follows nothing.
     let .Some(policy) = molt.Policy.parse(policy) else { return [] }
-    [molt.ui.Tagged { image: image.clone(), digest: digests.lookup(image) ?? "" } for image in molt.followed(policy, pod.slots())]
+    [molt.ui.Tagged { image: image.clone(), digest: digests.lookup(image) ?? "" } for image in molt.followed(policy, molt.unpinned(pod.slots(), pinned))]
+}
+
+/// All images of something whose images come from Git, each once, with the digest if it is a part of one.
+priv fn as_written(pod: molt.PodSpec) -> Vec<molt.ui.Tagged> {
+    let out: Vec<molt.ui.Tagged> = []
+    for s in pod.slots() {
+        let parts = s.image.split("@")
+        let image = molt.ui.Tagged { image: parts[0].clone(), digest: if parts.len() == 2 { parts[1].clone() } else { "" } }
+        if !out.contains(image) { out.push(image) }
+    }
+    out
 }
 
 /// One description of a workload's pods, and the pods made from it.
@@ -291,15 +393,19 @@ priv fn made_from(owner: str, revision: str, label: str) -> bool { !label.is_emp
 priv fn rollouts_of(policy: str, turns: Vec<Turn>, now: Vec<molt.ui.Tagged>) -> Vec<molt.ui.Rollout> {
     let out: Vec<molt.ui.Rollout> = []
     let last: i64 = 0
+    let before = ""
     for t in turns {
         let notes = t.template.metadata.annotations
         let restarted = seconds(notes.lookup(molt.RESTARTED) ?? "")
         let by_molt = restarted > last
         last = std.num.max(last, restarted)
         // The digests in a copied annotation can be older than what the pods really run.
-        let images = tagged(policy, t.template.spec, if by_molt { notes.lookup(molt.DEPLOYED) ?? "" } else { "" })
+        let images = tagged(policy, t.template.spec, if by_molt { notes.lookup(molt.DEPLOYED) ?? "" } else { "" }, notes.lookup(molt.PINNED) ?? "")
         if t.last { images = now.clone() }
-        out.push(molt.ui.Rollout { set: t.name.clone(), revision: t.revision, at: if by_molt { restarted } else { t.made }, by_molt, images, pods: t.pods.clone() })
+        let asked = notes.lookup(ASKED) ?? ""
+        let again = !by_molt && !out.is_empty() && !asked.is_empty() && asked != before
+        before = asked
+        out.push(molt.ui.Rollout { set: t.name.clone(), revision: t.revision, at: if by_molt { restarted } else { t.made }, by_molt, restarted: again, images, pods: t.pods.clone() })
     }
     out.reverse()
     out.truncate(ROLLOUTS)
@@ -332,7 +438,7 @@ priv fn pod_of(p: PodItem) -> molt.ui.Pod {
     for c in s.conditions { if c.reason == "Unschedulable" { unplaced = c.message.clone() } }
     let containers = [container_of(c, s.init_container_statuses) for c in p.spec.init_containers]
     for c in p.spec.containers { containers.push(container_of(c, s.container_statuses)) }
-    molt.ui.Pod { name: p.metadata.name.clone(), status, ready, restarts, at: seconds(p.metadata.creation_timestamp), node: p.spec.node_name.clone(), unplaced, containers }
+    molt.ui.Pod { name: p.metadata.name.clone(), status, ready, restarts, at: seconds(p.metadata.creation_timestamp), node: p.spec.node_name.clone(), ip: s.pod_ip.clone(), unplaced, containers }
 }
 
 priv fn container_of(c: Named, all: Vec<ContainerStatus>) -> molt.ui.Container {
@@ -344,6 +450,7 @@ priv fn container_of(c: Named, all: Vec<ContainerStatus>) -> molt.ui.Container {
         if (try s.image_id.find("@")) is .Ok(at) { out.digest = s.image_id[at + 1..s.image_id.len()].clone() }
         if s.state.running is .Some(_) { out.status = "Running" }
         if stuck(s) is .Some(why) { out.status = why }
+        if s.last_state.terminated is .Some(t) { out.ended = "${t.reason}, exit code ${t.exit_code}"; out.ended_at = seconds(t.finished_at ?? "") }
     }
     out
 }

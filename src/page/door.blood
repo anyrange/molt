@@ -46,6 +46,10 @@ pub fn Door.knows(d: Door, token: str, at: i64) -> bool {
     false
 }
 
+/// What a request to change something must bring along with its login. Another website can make a browser
+/// send the cookie, but can't read this, and it doesn't give the cookie away either.
+pub fn form_token(token: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("molt form $token"))) }
+
 /// Notes a stream that belongs to a login, or is false if there is no such login.
 pub fn Door.follow(mut d: Door, token: str, conn: http.ConnId, at: i64) -> bool {
     for s in mut d.sessions { if s.token == token && at < s.until { s.conns.push(conn); return true } }
