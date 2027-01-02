@@ -7,6 +7,9 @@ pub enum Route {
     All
     @web.Route("/settings")
     Settings
+    /// Who is signed in.
+    @web.Route("/profile")
+    Profile
     /// Adds a repository to follow.
     @web.Route("/add")
     Add
@@ -25,20 +28,23 @@ pub enum Route {
 }
 
 /// Kubernetes allows no `~` in names.
-priv fn part_item(p: Part) -> str { "${std.text.ascii_lower_str(p.kind)}~${p.name}" }
+pub fn part_item(p: Part) -> str { "${std.text.ascii_lower_str(p.kind)}~${p.name}" }
 /// All of one kind, where the tree has no room for them.
 priv fn many_item(kind: str) -> str { "all~$kind" }
-priv fn service_item(name: str) -> str { "service~$name" }
-priv fn entry_item(e: Entry) -> str { "${if e.kind == "Ingress" { "ingress" } else { "route" }}~${e.name}" }
+pub fn service_item(name: str) -> str { "service~$name" }
+pub fn entry_item(e: Entry) -> str { "${if e.kind == "Ingress" { "ingress" } else { "route" }}~${e.name}" }
 
 /// The page of the same application without details, or none for the list.
 priv fn owner(r: Route) -> Option<Route> {
     match r {
-        .All | .Settings | .Add | .Space { .. } => .None
+        .All | .Settings | .Profile | .Add | .Space { .. } => .None
         .Edit { space, name } => .Some(Route.One { space: space.clone(), name: git_id(name) })
         .One { space, name } | .Item { space, name, .. } => .Some(Route.One { space: space.clone(), name: name.clone() })
     }
 }
+
+/// Whether an address shows the list, which stays under the form for a new one.
+priv fn lists(r: Route) -> bool { match r { .All | .Space { .. } | .Add => true, _ => false } }
 
 /// The namespace whose list an address shows, or `""`.
 priv fn space_of(r: Route) -> str { match r { .Space { space } => space.clone(), _ => "" } }
@@ -97,6 +103,8 @@ pub struct State {
     pub filtering: bool = false
     /// What the drawer shows. It stays a moment longer than its address, to slide out with it.
     pub drawer: str = ""
+    /// The object behind the details.
+    pub original: Opened = Opened {}
     /// What someone just asked to copy, for a moment.
     pub copying: str = ""
     /// Whether the browser did it, once it said so.
@@ -139,6 +147,7 @@ pub fn app() -> web.App<State, Msg, Props> {
     web.App.from("molt", init, draw, on).listen(listen).on_mount { mut s, _env, mut c =>
         c.storage_get("molt.theme")
         if !item_of(s.route).is_empty() { c.show_modal(drawer_id()) }
+        look_up(mut s, mut c)
     }
 }
 
@@ -146,7 +155,7 @@ pub fn init(move p: Props) -> State {
     let drawer = item_of(p.route)
     let linked = space_of(p.route)
     let picks: Vec<Pick> = if linked.is_empty() { [] } else { [Pick.Space(linked.clone())] }
-    State { user: move p.user, token: move p.token, control: Control {}, board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks, parts: [], linked, query: "", zoom: 0, filtering: false, drawer, copying: "", copied: .None }
+    State { user: move p.user, token: move p.token, control: Control {}, board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks, parts: [], linked, query: "", zoom: 0, filtering: false, drawer, original: Opened {}, copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
@@ -172,13 +181,16 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Heard(event) => {
             // molt draws the login in place of any page.
             if event is .Event { name, .. } { if name == OUT { c.reload(); return } }
+            let before = s.board.clone()
             heard(mut s, move event)
+            // What belongs to the open details may have changed with it.
+            if s.board.apps != before.apps || s.board.sources != before.sources { look_up(mut s, mut c) }
             arrive(mut s, mut c)
         }
         .StoredTheme(value) => if value is .Some(theme) && (theme == "light" || theme == "dark") { s.theme = theme.clone() }
         .Theme(theme) => { s.theme = move theme; c.storage_set("molt.theme", s.theme) }
         .Leave => { let _ = c.fetch(web.Request.post("/logout")) }
-        .Replied(id, answer) => { replied(mut s, id, move answer, mut c); arrive(mut s, mut c) }
+        .Replied(id, answer) => { if s.original.request == .Some(id) { opened(mut s, move answer, mut c); return }; replied(mut s, id, move answer, mut c); arrive(mut s, mut c) }
         .Ask(a) => s.control = Control { about: a.key(), asked: before(a) }
         .Weigh(o) => s.control = Control { about: o.key(), asked: o.action.clone() }
         .Unask => s.control = Control {}
@@ -248,10 +260,11 @@ priv fn went(mut s: State, move route: Route, mut c: web.Cmds<Msg>) {
     if !item.is_empty() { s.drawer = move item; c.show_modal(drawer_id()) }
     else if from == .Add && s.route == .All || owner(from) is .Some(_) && owner(from) == owner(s.route) { c.close_dialog(drawer_id()) }
     else { s.drawer = "" }
+    look_up(mut s, mut c)
     c.set_title(title(s.route))
     if owner(from) != owner(s.route) { s.parts = [] }
     // The list stays as it is under the form.
-    if s.route == .Add && owner(from) is .None && from != .Settings { return }
+    if s.route == .Add && lists(from) { return }
     if from == .Add && s.route == .All { link(mut s); return }
     if owner(from) is .Some(before) {
         if owner(s.route) == .Some(before) {
@@ -261,7 +274,7 @@ priv fn went(mut s: State, move route: Route, mut c: web.Cmds<Msg>) {
             return
         }
     }
-    if s.route != .Settings && owner(s.route) is .None {
+    if lists(s.route) {
         link(mut s)
         // Back to the card that someone came from, not to the top.
         if owner(from) is .Some(one) { c.focus_target(.Select("a[href=\"${web.Route.href(one)}\"]")); return }
@@ -288,6 +301,7 @@ priv fn heard(mut s: State, move event: web.StreamEvent) {
 pub fn title(route: Route) -> str {
     let about = match route {
         .Settings => "Settings"
+        .Profile => "Profile"
         .Add => "New app"
         .Edit { name, .. } => "Edit $name"
         .All => "Applications"

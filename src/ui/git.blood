@@ -31,7 +31,6 @@ priv fn mark_at(g: Group, item: str) -> Option<Mark> {
 /// All there is to say about it in one place, with the buttons for all of it.
 priv fn draw_git(s: State, g: Group, mut v: web.View<Msg>) {
     v.section(key: "git", class: "card panel git", label: "Overview") { v =>
-        if !g.apps.is_empty() { v.class(g.health().class()) }
         v.header { v =>
             v.h2 { v => v.text("Overview") }
             draw_check(s, g, mut v)
@@ -45,7 +44,7 @@ priv fn draw_git(s: State, g: Group, mut v: web.View<Msg>) {
         v.dl { v =>
             fact("Sync", mut v) { v => draw_sync(sync_of(x), mut v) }
             fact("Health", mut v) { v => draw_group_health(g, mut v); draw_why_bad(g, mut v) }
-            fact("Commit", mut v) { v => draw_commits(s, x, mut v) }
+            fact("Commit", mut v) { v => draw_commits(s, x, mut v); draw_about(s, x, mut v) }
             fact("Resources", mut v) { v => v.text(if x.parts.is_empty() { "None yet" } else if behind.is_empty() { "${x.parts.len()}" } else { "${behind.len()} of ${x.parts.len()} differ" }) }
             fact("Pods", mut v) { v => draw_pod_count(g, mut v) }
             if !x.repo.is_empty() { fact("Source", mut v) { v => v.link("https://github.com/${x.repo}/tree/${x.branch}/${x.path}") { v => v.text(x.repo) }; v.text(" ${x.branch}, ${x.path}") } }
@@ -68,7 +67,7 @@ priv fn draw_git(s: State, g: Group, mut v: web.View<Msg>) {
                 for h in x.history {
                     v.li { v =>
                         draw_icon(if h.revision == x.applied { Sync.Synced.icon() } else { Sync.Pending.icon() }, mut v)
-                        draw_revision_link(x, h.revision, mut v)
+                        v.span { v => draw_revision_link(x, h.revision, mut v); if !h.message.is_empty() { v.text(" ${h.message}") } }
                         v.span(class: "soft") { v => draw_time(h.at, s.board.now, mut v) }
                     }
                 }
@@ -105,6 +104,11 @@ priv fn draw_commits(s: State, x: Source, mut v: web.View<Msg>) {
         draw_revision_link(x, last, mut v)
         draw_copy(s, last, "commit", mut v)
     }
+}
+/// What the newest commit is about, and who made it.
+priv fn draw_about(s: State, x: Source, mut v: web.View<Msg>) {
+    if !x.message.is_empty() { v.p(class: "about", title: x.message) { v => v.text(x.message) } }
+    if !x.author.is_empty() { v.p(class: "soft") { v => v.text(x.author); if x.committed != 0 { v.text(", "); draw_time(x.committed, s.board.now, mut v) } } }
 }
 priv fn short_commit(revision: str) -> str { if revision.len() > 7 && revision.is_char_boundary(7) { revision[0..7].clone() } else { revision.clone() } }
 priv fn draw_revision_link(x: Source, revision: str, mut v: web.View<Msg>) {
@@ -165,7 +169,7 @@ priv fn draw_part_node(g: Group, item: str, p: Part, mut v: web.View<Msg>) {
 // Its parts in the details
 
 /// How something compares with Git, unless it has nothing to do with it.
-priv fn draw_part_state(g: Group, item: str, mut v: web.View<Msg>) {
+priv fn draw_part_state(s: State, g: Group, item: str, mut v: web.View<Msg>) {
     let .Some(x) = g.git else { return }
     let .Some(p) = g.part(item) else { return }
     let mark = mark_of(x, p)
@@ -176,10 +180,12 @@ priv fn draw_part_state(g: Group, item: str, mut v: web.View<Msg>) {
             .Missing => v.p(class: "soft") { v => v.text("Git has it, and the cluster doesn't. A sync creates it.") }
             .Extra => v.p(class: "soft") { v => v.text(if x.prune { "Git no longer has it. A sync deletes it." } else { "Git no longer has it. molt leaves it there, as pruning is off." }) }
             .Changed => {
-                v.p(class: "soft") { v => v.text("A sync would change these fields:") }
-                v.ul(class: "fields-list", role: "list") { v => for f in p.fields { v.li { v => draw_field(f, mut v) } } }
+                v.p(class: "soft") { v => v.text(if changes_of(s).is_empty() { "A sync would change these fields:" } else { "A sync would change these lines:" }) }
+                // Until the lines are here, the places have to do.
+                if changes_of(s).is_empty() { v.ul(class: "fields-list", role: "list") { v => for f in p.fields { v.li { v => draw_field(f, mut v) } } } }
             }
         }
+        if p.drift != .None && !changes_of(s).is_empty() { draw_changes(changes_of(s), mut v) }
     }
 }
 /// Such as `~/spec/replicas`.
@@ -193,11 +199,8 @@ priv fn draw_field(field: str, mut v: web.View<Msg>) {
 /// What molt knows only from Git.
 priv fn draw_part(s: State, g: Group, p: Part, mut v: web.View<Msg>) {
     draw_head(g, p.kind, p.name, mut v)
-    draw_part_state(g, part_item(p), mut v)
+    draw_part_state(s, g, part_item(p), mut v)
     v.dl { v => fact("Namespace", mut v) { v => v.text(g.space) }; fact("Application", mut v) { v => v.text(g.name) } }
-    if p.drift == .Missing { return }
-    v.h3 { v => v.text("Contents") }
-    draw_command(s, "kubectl -n ${g.space} get ${std.text.ascii_lower_str(p.kind)} ${p.name} -o yaml", mut v)
 }
 
 priv fn draw_many(g: Group, x: Source, kind: str, mut v: web.View<Msg>) {

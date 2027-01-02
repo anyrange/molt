@@ -39,6 +39,12 @@ pub fn check_sources(list: Vec<Source>, spaces: Vec<str>) fails { Trouble } {
 @derive(std.Json)
 priv struct Entry { name: str, r#type: str, sha: str = "" }
 
+@derive(std.Json)
+priv struct Author { name: str = "", date: str = "" }
+@derive(std.Json)
+priv struct Commit { author: Author = Author {}, message: str = "" }
+priv fn one_line(text: str) -> str { text.trim().split("\n")[0].trim().clone() }
+
 /// A fixed origin, no remote-provided download URLs. Every file in the snapshot must
 /// come from exactly the commit we inspected, even if the branch moves mid-fetch.
 /// With `etag`, the answer can be 304, which doesn't count against GitHub's limit for a token.
@@ -57,11 +63,15 @@ priv fn github(s: Source, suffix: str, token: str, media: str, etag: str = "") -
 /// Where a branch is. `rev` is `""` if it is still where it was at `etag`.
 pub struct Tip { pub rev: str, pub etag: str }
 
+/// Who made a commit, when, and the first line of what they said about it.
+pub struct About { pub by: str = "", pub at: str = "", pub message: str = "" }
+
 /// The manifests of a commit. `listing` names each file with its content's hash.
 pub struct Files { pub listing: str, pub texts: Vec<str> }
 
 pub shareable service Repository {
     fn head(s: Source, token: str, etag: str) -> Tip fails { Trouble }
+    fn about(s: Source, token: str, rev: str) -> About fails { Trouble }
     /// Without the texts if the directory still is as `known` lists it.
     fn files(s: Source, token: str, rev: str, known: str) -> Files fails { Trouble }
 }
@@ -74,6 +84,11 @@ pub layer GitHub: Repository needs { http.Client } {
         let rev = answer.text() catch { _ => fail trouble("invalid commit response") }
         if rev.len() != 40 || !safe_part(rev) { fail trouble("invalid Git revision") }
         Tip { rev, etag: answer.header("ETag") ?? "" }
+    }
+    fn about(s: Source, token: str, rev: str) -> About fails { Trouble } {
+        // Unlike the other address for a commit, this one has none of its changes.
+        let commit = github(s, "git/commits/$rev", token, "json")?.json<Commit>() catch { _ => fail trouble("invalid commit response") }
+        About { by: cut(one_line(commit.author.name), 60), at: one_line(commit.author.date), message: cut(one_line(commit.message), 120) }
     }
     fn files(s: Source, token: str, rev: str, known: str) -> Files fails { Trouble } {
         let path = "contents/${s.path}"

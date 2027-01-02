@@ -15,7 +15,7 @@ namespaces:
 Install the chart and check logs:
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.7.0/molt-0.7.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.8.0/molt-0.8.0.tgz \
   -n molt --create-namespace -f values.yaml
 kubectl -n molt logs deploy/molt
 ```

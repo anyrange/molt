@@ -293,14 +293,14 @@ test "on the page of a Deployment the filters narrow its tree" {
     assert t.state().parts.is_empty() && listed(t.state()).len() == 1
 }
 
-test "a card tells the health by its colour, and in words to those who hear it" {
+test "a card tells the health by its colour and in words" {
     let b = board("one")
     b.apps[0].health = .Failing
     b.apps[0].wanted = 2
     b.apps[0].ready = 1
     let html = web.TestApp.new(app(), Props { board: b })?.render_html()
     let card = html[html.find("<article") ?? 0..html.find("</article>") ?? 0]
-    assert card.contains("card bad") && card.contains("Unhealthy</p>") && !card.contains("1 of 2")
+    assert card.contains("card bad") && card.contains("Health</dt>") && card.contains("Unhealthy") && !card.contains("1 of 2")
 }
 
 test "the tab says first what the page is about" {
@@ -392,16 +392,25 @@ test "the login shows a short command" {
     assert on_one_line("kubectl -n a get secret b -o jsonpath='{.data.password}' | base64 -d") == "kubectl -n a get secret b … | base64 -d"
 }
 
-test "settings have their own page even when there are no filters" {
-    let home = web.TestApp.new(app(), Props {})?
-    assert home.render_html().contains("/settings") && !home.render_html().contains("Log out")
+test "the side leads to the same places from every page" {
+    for (route, here) in [(Route.All, "/"), (.Space { space: "s" }, "/"), (.One { space: "s", name: "web" }, "/"), (.Settings, "/settings"), (.Profile, "/profile")] {
+        let html = web.TestApp.new(app(), Props { user: "admin", board: board("web"), route: route.clone() })?.render_html()
+        for to in ["/", "/settings", "/profile"] { assert html.contains("href=\"$to\"") }
+        seen(html, "aria-current=\"page\"", 1)
+        for link in html.split("<a ") { if link.contains("aria-current=\"page\"") { assert link.contains("href=\"$here\"") } }
+        // Only what has something to filter has filters.
+        assert html.contains("Filters") == (here == "/")
+    }
+}
+
+test "settings and the profile have pages of their own" {
+    let t = web.TestApp.new(app(), Props { user: "admin", route: .Profile })?
+    assert t.render_html().contains("admin") && title(.Profile) == "Profile - Molt"
+    assert t.submit("account/leave", [])
     let t = web.TestApp.new(app(), Props { user: "admin", route: .Settings })?
-    let html = t.render_html()
-    assert html.contains("Back to applications") && !html.contains("Breadcrumbs") && !html.contains("settings-link")
-    assert html.contains("admin") && t.state().theme == "system"
+    assert !t.render_html().contains("Log out") && t.state().theme == "system"
     assert t.click("preferences/dark") && t.state().theme == "dark"
     assert t.click("preferences/system") && t.state().theme == "system"
-    assert t.submit("preferences/leave", [])
 }
 
 test "paused is an image status of its own, with a filter, whatever the health" {
@@ -434,6 +443,9 @@ priv fn controlled() -> Props {
     p
 }
 
+/// What the page asked for, apart from the object behind the open details.
+priv fn orders(t: web.TestApp<State, Msg>) -> Vec<(web.RequestId, web.Request)> { [x.clone() for x in t.fetches() if !x.1.url.starts_with(OBJECT)] }
+
 priv fn sent(r: web.Request) -> str { match r.body { .Form(f) => "${r.url}?${f.to_urlencoded()}", .Bytes(b) => "${r.url}?${std.text.from_utf8_lossy(b)}", .Text(t) => "${r.url}?$t", _ => "" } }
 
 test "a rollback takes two steps, and a page that changed starts over" {
@@ -442,7 +454,7 @@ test "a rollback takes two steps, and a page that changed starts over" {
     let a = t.state().board.apps[0].clone()
     t.send(.Ask(a.clone()))
     let html = t.render_html()
-    assert html.contains("Roll back now") && html.contains("acme/web:main old") && t.fetches().is_empty()
+    assert html.contains("Roll back now") && html.contains("acme/web:main old") && orders(t).is_empty()
     t.send(.Unask)
     assert !t.render_html().contains("Roll back now")
 
@@ -462,18 +474,18 @@ test "an order goes out once, and the page says what came of it" {
     let order = Order { action: ROLLBACK.clone(), space: "s", kind: "Deployment", name: "web", version: "7" }
     t.send(.Order(order.clone()))
     t.send(.Order(order))
-    assert t.fetches().len() == 1 && sent(t.fetches()[0].1) == "/control?token=pass&action=rollback&space=s&kind=Deployment&name=web&version=7&confirm=web"
+    assert orders(t).len() == 1 && sent(orders(t)[0].1) == "/control?token=pass&action=rollback&space=s&kind=Deployment&name=web&version=7&confirm=web"
     assert t.render_html().contains("Asking molt")
-    let id = t.fetches()[0].0
+    let id = orders(t)[0].0
     t.reply_text(id, 409, "web changed in the meantime.")
     assert t.render_html().contains("web changed in the meantime.") && t.state().control.failed && t.reloads() == 0
     t.send(.Order(Order { action: PAUSE.clone(), space: "s", kind: "Deployment", name: "web" }))
-    let id = t.fetches()[1].0
+    let id = orders(t)[1].0
     t.reply_text(id, 200, "Updates are paused.")
     assert t.render_html().contains("Updates are paused.") && !t.state().control.failed
     // The login is over.
     t.send(.Order(Order { action: PAUSE.clone(), space: "s", kind: "Deployment", name: "web" }))
-    let id = t.fetches()[2].0
+    let id = orders(t)[2].0
     t.reply_text(id, 401, "")
     assert t.reloads() == 1
 }
@@ -510,7 +522,7 @@ test "a Git application is none of Helm's, also before it has workloads" {
     b.controls = true
     t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(b) })
     assert t.submit("git/sync", [])
-    assert sent(t.fetches()[0].1) == "/control?token=pass&action=sync&space=s&kind=Git&name=shop"
+    assert sent(orders(t)[0].1) == "/control?token=pass&action=sync&space=s&kind=Git&name=shop"
     // Its settings are gone, but what it applied is still there.
     b.sources = []
     t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(b) })
@@ -540,13 +552,74 @@ test "everything from Git is in the tree, and of many only those that need a loo
     t.emit_route("/apps/s/git~infra/daemonset~agent")
     for text in ["A sync would change these fields", ">spec/template<", ">metadata/labels/x<", "Remove"] { assert t.render_html().contains(text) }
     t.emit_route("/apps/s/git~infra/service~old")
-    assert t.render_html().contains("A sync deletes it") && t.render_html().contains("kubectl -n s get service old -o yaml")
+    assert t.render_html().contains("A sync deletes it") && t.render_html().contains("Reading it from the cluster")
     t.emit_route("/apps/s/git~infra/configmap~new")
-    assert t.render_html().contains("A sync creates it") && !t.render_html().contains("kubectl -n s get configmap new")
+    assert t.render_html().contains("A sync creates it")
     // The filters of the tree count them too.
     t.emit_route("/apps/s/git~infra")
     assert t.toggle("picks/kind-config", true)
     assert t.render_html().contains("configmap~map-29")
+}
+
+test "the details show the object and what a sync would change in it" {
+    let t = web.TestApp.new(app(), from_git())?
+    assert t.fetches().is_empty()
+    t.emit_route("/apps/s/git~infra/daemonset~agent")
+    assert t.fetches().len() == 1 && t.fetches()[0].1.url == "/object/s/daemonset~agent"
+    let id = t.fetches()[0].0
+    t.reply_text(id, 200, std.json.encode(Original { text: "kind: DaemonSet\nreplicas: 1 < 2", changes: ["@", " a: 1", "-b: 1", "+b: <2>"] }))
+    let html = t.render_html()
+    for part in ["kind: DaemonSet", "1 &lt; 2", "<del>-b: 1</del>", "<ins>+b: &lt;2&gt;</ins>", "these lines"] { assert html.contains(part) }
+    // The fields say less than the lines.
+    assert !html.contains(">spec/template<")
+
+    // Another one never has the manifest of the last one, also if its answer is late.
+    t.emit_route("/apps/s/git~infra/configmap~new")
+    let late = t.fetches()[1].0
+    assert !t.render_html().contains("kind: DaemonSet")
+    t.emit_route("/apps/s/git~infra/service~old")
+    t.reply_text(late, 200, std.json.encode(Original { text: "kind: ConfigMap" }))
+    assert !t.render_html().contains("kind: ConfigMap")
+    let id = t.fetches()[2].0
+    t.reply_text(id, 502, "molt can't read it: HTTP 403")
+    assert t.render_html().contains("molt can&#39;t read it: HTTP 403") || t.render_html().contains("molt can't read it: HTTP 403")
+    // A group of many, and the application itself, aren't one object.
+    t.emit_route("/apps/s/git~infra/all~ConfigMap")
+    t.emit_route("/apps/s/git~infra")
+    assert t.fetches().len() == 3
+}
+
+test "the overview says who made the commit and why" {
+    let p = from_git()
+    p.board.now = 7200
+    p.board.sources[0].author = "Robin"
+    p.board.sources[0].committed = 3600
+    p.board.sources[0].message = "fix: <all>"
+    p.board.sources[0].history = [Synced { at: 60, revision: "abc", message: "chore: older" }]
+    let html = web.TestApp.new(app(), p)?.render_html()
+    assert html.contains("fix: &lt;all&gt;") && html.contains("Robin") && html.contains("chore: older")
+}
+
+test "settings list each repository once, and whether molt can read it" {
+    let p = from_git()
+    let x = p.board.sources[0].clone()
+    x.name = "blog"
+    p.board.sources.push(x.clone())
+    x.name = "shop"
+    x.repo = "acme/shop"
+    x.revision = ""
+    x.problem = "GitHub HTTP 404"
+    p.board.sources.push(x.clone())
+    x.name = "later"
+    x.repo = "acme/later"
+    x.problem = ""
+    p.board.sources.push(x)
+    p.route = .Settings
+    let html = web.TestApp.new(app(), p.clone())?.render_html()
+    assert html.contains("https://github.com/acme/deploy") && html.replace("https://github.com/acme/deploy", "").len() + 30 == html.len()
+    for part in ["Connected", "Can't read", "GitHub HTTP 404", "Not read yet", "/apps/s/git~blog\"", "Appearance"] { assert html.contains(part) || html.contains(part.replace("'", "&#39;")) }
+    p.board.sources = []
+    assert web.TestApp.new(app(), p)?.render_html().contains("None yet")
 }
 
 test "a sync that deletes something takes two steps, and a pause one" {
@@ -555,13 +628,13 @@ test "a sync that deletes something takes two steps, and a pause one" {
     let of = Order { action: SYNC.clone(), space: "s", kind: "Git", name: "infra" }
     assert t.render_html().contains("Sync now…") && !t.submit("git/sync", [])
     t.send(.Weigh(of))
-    assert t.render_html().contains("Git no longer has Service old") && t.fetches().is_empty()
+    assert t.render_html().contains("Git no longer has Service old") && orders(t).is_empty()
     assert t.submit("git/confirm/sync", [])
-    assert sent(t.fetches()[0].1) == "/control?token=pass&action=sync&space=s&kind=Git&name=infra"
-    let id = t.fetches()[0].0
+    assert sent(orders(t)[0].1) == "/control?token=pass&action=sync&space=s&kind=Git&name=infra"
+    let id = orders(t)[0].0
     t.reply_text(id, 200, "Sync requested.")
     assert t.render_html().contains("Sync requested.") && !t.render_html().contains("Git no longer has Service old")
-    assert t.submit("git/pausing", []) && sent(t.fetches()[1].1).contains("action=pause&space=s&kind=Git")
+    assert t.submit("git/pausing", []) && sent(orders(t)[1].1).contains("action=pause&space=s&kind=Git")
     // Nothing goes, so there is nothing to confirm.
     p.board.sources[0].prune = false
     p.board.sources[0].paused = true
@@ -575,7 +648,7 @@ test "a restart and the end of a pod take two steps" {
     p.board.apps[0].hold = "OnDelete"
     let t = web.TestApp.new(app(), p)?
     t.send(.Weigh(Order { action: RESTART.clone(), space: "s", kind: "Deployment", name: "web" }))
-    assert t.render_html().contains("OnDelete keeps them") && !t.render_html().contains("Roll back now") && t.fetches().is_empty()
+    assert t.render_html().contains("OnDelete keeps them") && !t.render_html().contains("Roll back now") && orders(t).is_empty()
     t.send(.Unask)
     t.emit_route("/apps/s/web/web-2-a")
     assert t.render_html().contains("Delete pod…")
@@ -626,14 +699,14 @@ test "a repository is added in one form, and its page opens once molt has it" {
     assert !html.contains("checked") && html.contains("Applications</h1>")
     let fields = [("token", "pass"), ("action", SAVE.clone()), ("repo", "acme/deploy"), ("branch", "main"), ("path", "x"), ("name", "new"), ("space", "s")]
     assert t.submit("drawer/save", fields)
-    assert sent(t.fetches()[0].1).contains("action=save&repo=acme%2Fdeploy") && t.render_html().contains("Reading the repository")
+    assert sent(orders(t)[0].1).contains("action=save&repo=acme%2Fdeploy") && t.render_html().contains("Reading the repository")
     // One at a time.
-    assert t.submit("drawer/save", fields) && t.fetches().len() == 1
-    let id = t.fetches()[0].0
+    assert t.submit("drawer/save", fields) && orders(t).len() == 1
+    let id = orders(t)[0].0
     t.reply_text(id, 422, "Nothing was saved. GitHub doesn't accept the token.")
     assert t.render_html().contains("doesn&#39;t accept the token") && t.navigations().is_empty()
     assert t.submit("drawer/save", fields)
-    let id = t.fetches()[1].0
+    let id = orders(t)[1].0
     t.reply_text(id, 200, "Saved.")
     assert t.navigations().is_empty() && t.render_html().contains("Saved.")
     b.sources = [Source { space: "s", name: "new", repo: "acme/deploy", branch: "main", path: "x", added: true, token: true }, Source { space: "s", name: "fixed" }]
@@ -650,10 +723,10 @@ test "a repository is added in one form, and its page opens once molt has it" {
     assert t.render_html().contains("Leave empty to keep the current one") && t.render_html().contains("name=\"old\"")
     let gone = Order { action: REMOVE.clone(), space: "s", kind: "Git", name: "new" }
     t.send(.Weigh(gone))
-    assert t.render_html().contains("Remove new from molt?") && t.fetches().len() == 2
+    assert t.render_html().contains("Remove new from molt?") && orders(t).len() == 2
     assert t.submit("drawer/remove/confirm/remove", [])
-    assert sent(t.fetches()[2].1) == "/control?token=pass&action=remove&space=s&kind=Git&name=new&confirm=new"
-    let id = t.fetches()[2].0
+    assert sent(orders(t)[2].1) == "/control?token=pass&action=remove&space=s&kind=Git&name=new&confirm=new"
+    let id = orders(t)[2].0
     t.reply_text(id, 200, "Removed.")
     assert t.navigations()[1].0 == "/"
 }

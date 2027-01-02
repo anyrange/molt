@@ -1,0 +1,178 @@
+/// How the page shows an object: as YAML, and as the lines that a sync would change.
+namespace molt
+
+/// Replaces a member where it stands, or leaves it out when the value is null.
+priv fn swapped(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != key { out.push(keys.get(i), values.get(i)) } else if !(value is .Null) { out.push(key, value) }
+        }
+    }
+    out.finish()
+}
+
+/// Without what only Kubernetes and its tools write for themselves.
+priv fn tidy(v: std.json.Value) -> std.json.Value {
+    let meta = swapped(field(v, "metadata"), "managedFields", .Null)
+    let notes = swapped(field(meta, "annotations"), "kubectl.kubernetes.io/last-applied-configuration", .Null)
+    if field(meta, "annotations").is_object() { meta = swapped(meta, "annotations", if notes == std.json.object().finish() { .Null } else { notes }) }
+    swapped(v, "metadata", meta)
+}
+
+/// Without what Git has no say in either.
+priv fn wanted_part(v: std.json.Value) -> std.json.Value {
+    let meta = field(v, "metadata")
+    for key in ["generation", "resourceVersion", "creationTimestamp", "uid"] { meta = swapped(meta, key, .Null) }
+    tidy(swapped(swapped(v, "status", .Null), "metadata", meta))
+}
+
+/// An object as `kubectl get -o yaml` shows it. In a list, Kubernetes leaves out what kind it is.
+pub fn manifest_of(v: std.json.Value, api: str, kind: str) -> str {
+    let out = std.json.object()
+    out.push("apiVersion", json_text(api))
+    out.push("kind", json_text(kind))
+    if tidy(v) is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != "apiVersion" && keys.get(i) != "kind" { out.push(keys.get(i), values.get(i)) } }
+    }
+    std.text.join(yaml_lines(out.finish()), "\n")
+}
+
+priv fn yaml_lines(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Null { return out }
+    lay_out(v, "", mut out)
+    out
+}
+
+priv fn lay_out(v: std.json.Value, pad: str, mut out: Vec<str>) {
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() { lay_entry("$pad${plain_text(keys.get(i))}:", values.get(i), pad, mut out) }
+        .List { items } => for i in 0..items.len() {
+            let item = items.get(i)
+            if !is_block(item) { lay_entry("$pad-", item, pad, mut out); continue }
+            let inner: Vec<str> = []
+            lay_out(item, "$pad  ", mut inner)
+            for n in 0..inner.len() { out.push(if n == 0 { "$pad- ${inner[0][pad.len() + 2..inner[0].len()]}" } else { inner[n].clone() }) }
+        }
+        _ => out.push("$pad${scalar(v)}")
+    }
+}
+
+/// Whether it needs lines of its own.
+priv fn is_block(v: std.json.Value) -> bool {
+    match v { .Object { keys, .. } => keys.len() > 0, .List { items } => items.len() > 0, _ => false }
+}
+
+priv fn lay_entry(lead: str, v: std.json.Value, pad: str, mut out: Vec<str>) {
+    if is_block(v) {
+        out.push(lead.clone())
+        // A list stands right below its key, as kubectl has it.
+        lay_out(v, if v is .List { .. } { pad } else { "$pad  " }, mut out)
+        return
+    }
+    if v is .Str { value } {
+        if is_text(value) {
+            let ends = value.ends_with("\n")
+            out.push("$lead ${if ends { "|" } else { "|-" }}")
+            let lines = value.split("\n")
+            let many = if ends { lines.len() - 1 } else { lines.len() }
+            for i in 0..many { out.push(if lines[i].is_empty() { "" } else { "$pad  ${lines[i]}" }) }
+            return
+        }
+    }
+    out.push("$lead ${scalar(v)}")
+}
+
+/// Whether a text of several lines can stand as it is.
+priv fn is_text(s: str) -> bool {
+    if !s.contains("\n") || s.starts_with(" ") || s.starts_with("\n") || s.ends_with("\n\n") || s.contains(" \n") { return false }
+    for i in 0..s.len() { let b = s.byte(i); if b < ' ' && b != '\n' { return false } }
+    true
+}
+
+priv fn scalar(v: std.json.Value) -> str {
+    match v { .Str { value } => plain_text(value), .Object { .. } => "{}", .List { .. } => "[]", _ => std.json.encode(v) }
+}
+
+/// With quotes only if it would mean something else without them.
+priv fn plain_text(s: str) -> str {
+    let quoted = s.is_empty() || s.starts_with(" ") || s.ends_with(" ") || s.ends_with(":") || s.contains(": ") || s.contains(" #")
+    if !quoted {
+        let first = s.byte(0)
+        quoted = first >= '0' && first <= '9' || "!&*?|>@`\"'%#{}[],:-+.=~".contains(s[0..if first < 128 { 1 } else { s.len() }])
+        for i in 0..s.len() { if s.byte(i) < ' ' { quoted = true } }
+        for word in ["null", "true", "false", "yes", "no", "on", "off", "y", "n"] { if word == std.text.ascii_lower_str(s) { quoted = true } }
+    }
+    if quoted { std.json.encode(json_text(s)) } else { s.clone() }
+}
+
+/// What a sync would do to an object, a line each: `+`, `-` or a space, and then the line. `@` stands
+/// for lines left out. `live` is null if the object isn't there.
+priv fn changed_lines(live: std.json.Value, planned: std.json.Value) -> Vec<str> { compared(yaml_lines(if live is .Null { live } else { wanted_part(live) }), yaml_lines(wanted_part(planned))) }
+
+/// Lines around each change, and the most that are shown of one object.
+priv const AROUND: u64 = 3
+priv const MOST_LINES: u64 = 240
+priv const WIDEST: u64 = 400
+
+priv fn compared(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let start: u64 = 0
+    while start < a.len() && start < b.len() && a[start] == b[start] { start += 1 }
+    let (a_end, b_end) = (a.len(), b.len())
+    while a_end > start && b_end > start && a[a_end - 1] == b[b_end - 1] { a_end -= 1; b_end -= 1 }
+    let all = [" $line" for line in a[0..start]]
+    between(a[start..a_end].to_vec(), b[start..b_end].to_vec(), mut all)
+    for line in a[a_end..a.len()] { all.push(" $line") }
+    folded(all)
+}
+
+/// The fewest changed lines, by the longest row of lines that both have. Of very long ones, all.
+priv fn between(a: Vec<str>, b: Vec<str>, mut out: Vec<str>) {
+    let wide = b.len() + 1
+    if (a.len() + 1) * wide > 1_000_000 {
+        for line in a { out.push("-$line") }
+        for line in b { out.push("+$line") }
+        return
+    }
+    let same: Vec<u32> = [0 for _ in 0..(a.len() + 1) * wide]
+    for back in 0..a.len() {
+        let i = a.len() - 1 - back
+        for other in 0..b.len() {
+            let j = b.len() - 1 - other
+            same[i * wide + j] = if a[i] == b[j] { same[(i + 1) * wide + j + 1] + 1 } else { std.num.max(same[(i + 1) * wide + j], same[i * wide + j + 1]) }
+        }
+    }
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] { out.push(" ${a[i]}"); i += 1; j += 1 }
+        else if i < a.len() && (j == b.len() || same[(i + 1) * wide + j] >= same[i * wide + j + 1]) { out.push("-${a[i]}"); i += 1 }
+        else { out.push("+${b[j]}"); j += 1 }
+    }
+}
+
+priv fn folded(all: Vec<str>) -> Vec<str> {
+    let near = [false for _ in 0..all.len()]
+    for i in 0..all.len() {
+        if all[i].starts_with(" ") { continue }
+        for n in (if i > AROUND { i - AROUND } else { 0 })..std.num.min(i + AROUND + 1, all.len()) { near[n] = true }
+    }
+    let out: Vec<str> = []
+    let skipped = false
+    for i in 0..all.len() {
+        if !near[i] { skipped = true; continue }
+        if skipped { out.push("@"); skipped = false }
+        if out.len() >= MOST_LINES { out.push("@"); return out }
+        out.push(cut(all[i], WIDEST))
+    }
+    if skipped && !out.is_empty() { out.push("@") }
+    out
+}
+
+/// At most this many bytes of a text.
+priv fn cut(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = most
+    while !text.is_char_boundary(end) { end -= 1 }
+    "${text[0..end]}…"
+}

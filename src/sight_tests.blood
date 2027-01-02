@@ -95,6 +95,7 @@ priv layer Simulated(world: std.sync.Shared<std.sync.Mutex<Town>>): Objects, Rep
         if broken { fail trouble("GitHub unavailable") }
         out
     }
+    fn about(_s: Source, _token: str, rev: str) -> About fails { Trouble } { About { by: "Ann", at: "2026-01-02T03:04:05Z", message: "Commit $rev" } }
     fn files(_s: Source, _token: str, _rev: str, known: str) -> Files fails { Trouble } {
         let out = Files { listing: "", texts: [] }
         Shared.with_mutex<Town, ()>(world) { mut w =>

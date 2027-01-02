@@ -64,7 +64,7 @@ To stop automatic syncs for a while, pause them on the page or set `molt/paused:
 
 To roll back, revert the commit in Git.
 
-The ConfigMap `molt-sync-<name>` holds the status, the differences and the last 10 commits applied. Differences list field names, never values.
+The ConfigMap `molt-sync-<name>` holds the status, the differences and the last 10 commits applied. It lists the fields that differ, never their values. The [web page](ui.md#git-applications) shows the values to whoever is logged in.
 
 ### What to expect
 

@@ -174,7 +174,10 @@ priv layer FakeSources(state: std.sync.Shared<std.sync.Mutex<Repo>>): molt.page.
         out.state = "Synced"
         out.revision = commits[0].clone()
         out.applied = commits[0].clone()
-        out.history = [molt.ui.Synced { at: 1_798_880_000 - n.to_i64() * 93_000, revision: commits[n].clone() } for n in 0..5u64]
+        out.history = [molt.ui.Synced { at: 1_798_880_000 - n.to_i64() * 93_000, revision: commits[n].clone(), message: SAID[n].clone() } for n in 0..5u64]
+        out.author = "Robin Vega"
+        out.committed = 1_798_884_000
+        out.message = SAID[0].clone()
         if of.name == "monitoring" {
             out.parts = [molt.ui.Part { kind: "ConfigMap", name: "dashboard-$n" } for n in 10..34u64]
             out.parts.push(molt.ui.Part { kind: "DaemonSet", name: "node-exporter" })
@@ -204,6 +207,25 @@ priv layer FakeSources(state: std.sync.Shared<std.sync.Mutex<Repo>>): molt.page.
     fn sync(_of: molt.page.GitApp) fails { molt.Trouble } { Shared.with_mutex<Repo, ()>(state) { mut r => r.synced = true } }
     fn pause(_of: molt.page.GitApp, on: bool) fails { molt.Trouble } { Shared.with_mutex<Repo, ()>(state) { mut r => r.paused = on } }
 }
+
+/// Something to read for each thing on the page.
+priv layer FakeOriginals: molt.page.Originals {
+    fn read(space: str, of: molt.page.Thing) -> str fails { molt.Trouble } {
+        if of.name == "site-banner" { return "" }
+        let head = "apiVersion: ${if of.kind == "Deployment" { "apps/v1" } else { "v1" }}\nkind: ${of.kind}\nmetadata:\n  name: ${of.name}\n  namespace: $space\n  annotations:\n    molt/source: site\n  labels:\n    app: ${of.name}\n  resourceVersion: \"48213\"\n"
+        if of.kind == "ConfigMap" { return "${head}data:\n  LOG_LEVEL: info\n  PORT: \"8080\"\n  greeting: |\n    Welcome to Acme.\n    Have a look around." }
+        "${head}spec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: ${of.name}\n  template:\n    metadata:\n      labels:\n        app: ${of.name}\n    spec:\n      containers:\n      - name: app\n        image: ghcr.io/acme/${of.name}:main\n        ports:\n        - containerPort: 8080\n        resources:\n          requests:\n            cpu: 10m\n            memory: 64Mi\nstatus:\n  observedGeneration: 4\n  readyReplicas: 2"
+    }
+    fn planned(_space: str, of: molt.page.Thing) -> Vec<str> {
+        match of.name {
+            "site-web" if of.kind == "Deployment" => ["@", "   labels:", "     app: site-web", " spec:", "-  replicas: 2", "+  replicas: 3", "   selector:", "     matchLabels:", "       app: site-web", "@", "       containers:", "       - name: app", "         image: ghcr.io/acme/site-web:main", "+        env:", "+        - name: CACHE_URL", "+          value: redis://cache:6379", "         ports:", "         - containerPort: 8080", "         resources:", "@"]
+            "site-banner" => ["+apiVersion: v1", "+kind: ConfigMap", "+metadata:", "+  name: site-banner", "+  namespace: tools", "+data:", "+  text: Winter sale"]
+            _ => []
+        }
+    }
+}
+
+priv const SAID: [str; 5] = ["feat: add the winter banner and a cache", "fix(feed): read the feed over HTTPS", "chore: update the base images", "Move the old theme into its own ConfigMap", "Initial import"]
 
 priv layer FakeHands(state: std.sync.Shared<std.sync.Mutex<Vec<Fake>>>): molt.page.Hands needs { std.sys.Clock } {
     fn restart(space: str, kind: molt.Kind, name: str) fails { molt.Trouble } {
@@ -306,7 +328,7 @@ pub fn main() fails { std.sys.IoError } {
         // Plain HTTP, for a proxy to the API on this machine.
         let config = http.ClientReactorConfig { allow_private_ips: true, allow_http: true }
         provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), molt.Registry.Live } {
-            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.page.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.Sight.Live, molt.page.Sources.Live(real.base.clone(), real.token_path.clone()), NoHands, FakeRepositories, molt.page.Kept(desk) } {
+            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.page.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.Sight.Live, molt.page.Sources.Live(real.base.clone(), real.token_path.clone()), NoHands, FakeRepositories, molt.page.Originals.Live(real.base.clone(), real.token_path.clone()), molt.page.Kept(desk) } {
                 molt.page.run_with_page(watched, .None, PORT + 1, SITE, desk, door, stop)?
             }
         }
@@ -349,7 +371,7 @@ priv fn pretend(args: Vec<str>, stop: std.sys.SignalWatcher) needs { std.tasks.T
     defer Shared.release_mutex(move desk)
     let door = Shared.new_mutex<molt.page.Door>(door())
     defer Shared.release_mutex(move door)
-    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), FakeSources(repo), FakeHands(state), FakeRepositories, molt.page.Kept(desk) } {
+    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), FakeSources(repo), FakeHands(state), FakeRepositories, FakeOriginals, molt.page.Kept(desk) } {
         molt.page.run_with_page(watched, .None, PORT, molt.page.Site { secret: SITE.secret.clone(), assets: SITE.assets.clone(), controls }, desk, door, stop)?
     }
 }

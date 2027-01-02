@@ -16,6 +16,7 @@ priv fn draw_one(s: State, space: str, name: str, item: str, mut v: web.View<Msg
             draw_lost(s.link, mut v)
             if g.from_git { draw_git(s, g, mut v) } else { draw_active(s, g, mut v) }
             if g.apps.is_empty() && g.parts().is_empty() { return }
+            draw_filters(s, .Some(g.clone()), mut v)
             draw_tree(s, g, item, mut v)
             draw_rollouts(s, g, mut v)
         }
@@ -40,7 +41,6 @@ priv fn draw_active(s: State, g: Group, mut v: web.View<Msg>) {
     let a = g.apps[0]
     let name = if alone { "Active rollout" } else { "Active rollouts" }
     v.section(key: "active", class: "card panel", label: name) { v =>
-        v.class(g.health().class())
         v.header { v =>
             v.h2 { v => v.text(name) }
             if alone && !a.rollouts.is_empty() { v.p(class: "soft") { v => v.text("Revision ${a.rollouts[0].revision}") } }
@@ -350,20 +350,10 @@ priv fn draw_mark(i: Icon, label: str, mut v: web.View<Msg>) { draw_icon(i, mut 
 priv fn draw_drawer(s: State, g: Group, mut v: web.View<Msg>) {
     let item = s.drawer
     if item == EDITING { if g.git is .Some(x) { draw_edit(s, x, mut v) }; return }
-    let now = s.board.now
     v.el("dialog", key: "drawer", class: "drawer", label: "Details") { v =>
         v.div(class: "sheet") { v =>
-            for x in g.services { if service_item(x.name) == item { draw_service(g, x, now, mut v); return } }
-            for e in g.entries { if entry_item(e) == item { draw_entry(g, e, now, mut v); return } }
-            for a in g.apps {
-                if a.item() == item { draw_workload(s, g, a, mut v); return }
-                for r in a.rollouts {
-                    if r.set == item { draw_revision(s, g, a, r, mut v); return }
-                    for p in r.pods { if p.name == item { draw_pod(s, g, a, r, p, mut v); return } }
-                }
-            }
-            for p in g.parts() { if part_item(p) == item { draw_part(s, g, p, mut v); return } }
             if g.git is .Some(x) { for p in x.parts { if many_item(p.kind) == item { draw_many(g, x, p.kind, mut v); return } } }
+            if draw_part_details(s, g, item, mut v) { draw_original(s, mut v); return }
             draw_head(g, "Gone", item, mut v)
             draw_status("idle", Health.Stopped.icon(), "No longer exists", mut v)
             v.p(class: "soft") { v => v.text("Each rollout replaces the pods, and Kubernetes drops the oldest revisions.") }
@@ -372,6 +362,22 @@ priv fn draw_drawer(s: State, g: Group, mut v: web.View<Msg>) {
         // It comes last, so that the focus starts in the sheet.
         v.link_to(g.route(), class: "outside", tab: .Skip) { v => v.attr("aria-hidden", "true") }
     }
+}
+
+/// Returns whether the page knows it.
+priv fn draw_part_details(s: State, g: Group, item: str, mut v: web.View<Msg>) -> bool {
+    let now = s.board.now
+    for x in g.services { if service_item(x.name) == item { draw_service(s, g, x, now, mut v); return true } }
+    for e in g.entries { if entry_item(e) == item { draw_entry(s, g, e, now, mut v); return true } }
+    for a in g.apps {
+        if a.item() == item { draw_workload(s, g, a, mut v); return true }
+        for r in a.rollouts {
+            if r.set == item { draw_revision(s, g, a, r, mut v); return true }
+            for p in r.pods { if p.name == item { draw_pod(s, g, a, r, p, mut v); return true } }
+        }
+    }
+    for p in g.parts() { if part_item(p) == item { draw_part(s, g, p, mut v); return true } }
+    false
 }
 
 priv fn draw_revision(s: State, g: Group, a: App, r: Rollout, mut v: web.View<Msg>) {
@@ -437,7 +443,7 @@ priv fn draw_head(g: Group, what: str, name: str, mut v: web.View<Msg>) {
 priv fn draw_workload(s: State, g: Group, a: App, mut v: web.View<Msg>) {
     draw_head(g, a.kind, a.name, mut v)
     draw_health(a.health, mut v)
-    draw_part_state(g, a.item(), mut v)
+    draw_part_state(s, g, a.item(), mut v)
     draw_troubles(s, g, a, mut v)
     draw_controls(s, a, mut v)
     v.dl { v =>
@@ -477,11 +483,11 @@ priv fn draw_warnings(a: App, about: str, now: i64, mut v: web.View<Msg>) {
     }
 }
 
-priv fn draw_service(g: Group, x: Service, now: i64, mut v: web.View<Msg>) {
+priv fn draw_service(s: State, g: Group, x: Service, now: i64, mut v: web.View<Msg>) {
     let (ready, wanted): (u64, u64) = (0, 0)
     for a in g.apps { if [s.name.clone() for s in a.services].contains(x.name) { ready += a.ready; wanted += a.wanted } }
     draw_head(g, "Service", x.name, mut v)
-    draw_part_state(g, service_item(x.name), mut v)
+    draw_part_state(s, g, service_item(x.name), mut v)
     v.dl { v =>
         fact("Type", mut v) { v => v.text(x.reach) }
         if !x.ip.is_empty() { fact("Address", mut v) { v => v.code { v => v.text(x.ip) } } }
@@ -492,9 +498,9 @@ priv fn draw_service(g: Group, x: Service, now: i64, mut v: web.View<Msg>) {
     }
 }
 
-priv fn draw_entry(g: Group, e: Entry, now: i64, mut v: web.View<Msg>) {
+priv fn draw_entry(s: State, g: Group, e: Entry, now: i64, mut v: web.View<Msg>) {
     draw_head(g, e.kind, e.name, mut v)
-    draw_part_state(g, entry_item(e), mut v)
+    draw_part_state(s, g, entry_item(e), mut v)
     v.dl { v =>
         if !e.class.is_empty() { fact("Class", mut v) { v => v.text(e.class) } }
         if !e.secure.is_empty() { fact("TLS", mut v) { v => v.text(std.text.join(e.secure, ", ")) } }

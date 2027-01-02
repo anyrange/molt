@@ -201,9 +201,14 @@ pub struct Part {
     pub fields: Vec<str> = []
 }
 
-/// A sync that changed the commit in the cluster.
+/// A sync that changed the commit in the cluster, and what that commit says about itself.
 @derive(Eq, Show, web.Wire, std.Json)
-pub struct Synced { pub at: i64 = 0, pub revision: str = "" }
+pub struct Synced { pub at: i64 = 0, pub revision: str = "", pub message: str = "" }
+
+/// An object as it is in the cluster, and the lines that a sync would change. Not on the board: only
+/// who opens its details gets it.
+@derive(Eq, Show, Default, web.Wire, std.Json)
+pub struct Original { pub text: str = "", pub changes: Vec<str> = [] }
 
 /// An application that molt applies from Git, as its last sync left it. Only what people need to see:
 /// neither the values in the files nor the credentials.
@@ -230,6 +235,10 @@ pub struct Source {
     /// The newest commit that molt saw, and the one that the cluster has.
     pub revision: str = ""
     pub applied: str = ""
+    /// Who made the newest one, when, and the first line of its message.
+    pub author: str = ""
+    pub committed: i64 = 0
+    pub message: str = ""
     /// Why it couldn't sync, or `""`.
     pub problem: str = ""
     /// Newest first.

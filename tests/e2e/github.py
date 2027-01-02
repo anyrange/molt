@@ -28,6 +28,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             body = sha
+        elif path in (f"/repos/org/shop/git/commits/{sha}", f"/repos/org/extra/git/commits/{sha}"):
+            body = json.dumps({"author": {"name": "Robin", "date": "2027-01-01T00:00:10Z"}, "message": f"commit {version}\n\nmore"})
         elif path == f"/repos/org/shop/contents/prod?ref={sha}":
             body = json.dumps([{"name": "app.yaml", "type": "file", "sha": sha}])
         elif path == f"/repos/org/shop/contents/prod/app.yaml?ref={sha}":

@@ -132,6 +132,7 @@ value safe
 k patch cm settings --type merge -p '{"data":{"mode":"manual"}}'
 until_ok state OutOfSync
 value manual
+[ "$(k get cm molt-sync-shop -o jsonpath='{.data.author} {.data.message}')" = "Robin commit a" ]
 if [ "${UI:-0}" = 1 ]; then
   k scale deployment web --replicas=1
   # Without a time, as Kubernetes also has them.
@@ -146,7 +147,7 @@ message: something is odd
 YAML
   before="$(until_ok k get pod -l app=web -o name; k get pod -l app=web -o name | head -1)"
   docker run --rm -i --network="container:$id" python:3.14-alpine python - <<'PYTHON'
-import http.client, urllib.parse, re, time
+import http.client, json, urllib.parse, re, time
 def call(path, form, cookie=''):
     conn = http.client.HTTPConnection('127.0.0.1', 8080)
     conn.request("POST" if form else "GET", path, urllib.parse.urlencode(form), {
@@ -175,11 +176,20 @@ assert call('/control', form)[0] == 401
 result = call('/control', form, cookie)
 assert result[0] == 200, result
 form.update(name="web", kind="Deployment", action="pause")
-result = call('/control', form, cookie)
+# The restart and the sync still change it, and molt then asks to look again first.
+for _ in range(20):
+    result = call('/control', form, cookie)
+    if result[0] != 409: break
+    time.sleep(0.5)
 assert result[0] == 200, result
 for path in ['/apps/default/git~shop', '/apps/default/git~shop/configmap~settings']:
     status, _, html = call(path, {}, cookie)
     assert status == 200 and 'ConfigMap' in html and 'org/shop' in html, path
+# The details have the object itself, and nothing that the page doesn't show.
+assert call('/object/default/configmap~settings', {})[0] == 401
+for item, want in [('configmap~settings', 'mode: '), ('deployment~web', 'image: example.org/web'), ('configmap~molt-sync-shop', None), ('secret~test', None)]:
+    status, _, text = call('/object/default/' + item, {}, cookie)
+    assert (want in json.loads(text)['text'] and 'managedFields' not in text) if want else status == 404, (item, status, text)
 PYTHON
   k get deployment web -o json | jq -e '.spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"]'
   [ -z "$(k get "$before" --ignore-not-found -o name)" ]
