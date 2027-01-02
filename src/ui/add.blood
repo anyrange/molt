@@ -1,0 +1,151 @@
+/// The form for an application from a repository, and the same for one that someone added before. It
+/// slides over the page and asks for the same things in the same order as Argo CD.
+namespace molt.ui
+
+/// What the order of this form is about, whichever repository it is.
+priv const REPOSITORY: str = "repository"
+
+priv fn edit_route(x: Source) -> Route { Route.Edit { space: x.space.clone(), name: x.name.clone() } }
+priv fn source_route(x: Source) -> Route { Route.One { space: x.space.clone(), name: git_id(x.name) } }
+
+priv fn save_source(mut s: State, form: web.Form, mut c: web.Cmds<Msg>) {
+    if s.control.request is .Some(_) { return }
+    let name = form.get("old") ?? form.get("name") ?? ""
+    let going = web.Route.href(Route.One { space: form.get("space") ?? "", name: git_id(name.trim()) })
+    let request = c.fetch(web.Request.post(CONTROL, .Form(form.clone())).with_timeout(std.time.seconds(90)))
+    s.control = Control { about: REPOSITORY.clone(), request: .Some(request), going }
+}
+
+/// Opens what an order led to, once the board has it.
+priv fn arrive(mut s: State, mut c: web.Cmds<Msg>) {
+    // Someone who closed the form wants to stay where they are.
+    if item_of(s.route) != ADDING && item_of(s.route) != EDITING { return }
+    if s.control.going.is_empty() || s.control.failed || s.control.request is .Some(_) { return }
+    let going = s.control.going.clone()
+    if going != "/" && group_at(s.board, web.Route.parse<Route>(going) ?? Route.All) is .None { return }
+    s.control.going = ""
+    c.navigate(going)
+}
+
+priv fn draw_add(s: State, mut v: web.View<Msg>) {
+    draw_panel(s, "New app", mut v) { v =>
+        if s.board.adds { draw_source_form(s, .None, mut v); return }
+        draw_bar(s, "New app", "", mut v)
+        v.p { v => v.text("This page can't make applications yet. Set ui.repositories to true in the values of the chart, or list repositories there under sources.") }
+    }
+}
+
+priv fn draw_edit(s: State, x: Source, mut v: web.View<Msg>) {
+    draw_panel(s, "Edit ${x.name}", mut v) { v =>
+        if x.added && s.board.adds { draw_source_form(s, .Some(x.clone()), mut v); draw_remove(s, x, mut v); return }
+        draw_bar(s, "Edit ${x.name}", "", mut v)
+        v.p { v => v.text("${x.name} comes from the values of the chart. Change it there, under sources.") }
+    }
+}
+
+priv fn draw_panel(s: State, name: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.el("dialog", key: "drawer", class: "drawer", label: name) { v =>
+        v.div(class: "sheet maker") { v => body(mut v) }
+        v.link_to(below(s.route), class: "outside", tab: .Skip) { v => v.attr("aria-hidden", "true") }
+    }
+}
+
+/// Stays in view while the form scrolls, and says what came of it.
+priv fn draw_bar(s: State, name: str, action: str, mut v: web.View<Msg>) {
+    v.div(key: "bar", class: "bar-top") { v =>
+        v.h2 { v => v.text(name) }
+        if !action.is_empty() { v.submit(action, web.Attrs { class: "button main", disabled: s.control.request is .Some(_) }) }
+        v.link_to(below(s.route), class: "button") { v => v.text("Cancel") }
+        let mine = s.control.about == REPOSITORY
+        let text = if !mine { "" } else if s.control.request is .Some(_) { "Reading the repository…" } else { s.control.said.clone() }
+        v.p(key: "said", class: if mine && s.control.failed { "said failed" } else { "said" }, role: "status") { v => v.text(text) }
+    }
+}
+
+priv fn draw_source_form(s: State, old: Option<Source>, mut v: web.View<Msg>) {
+    let x = old ?? Source { branch: "main" }
+    let fresh = old is .None
+    v.form("save", CONTROL, { move f => .Save(move f) }) { v =>
+        v.class("form")
+        hidden("token", s.token, mut v)
+        hidden("action", SAVE, mut v)
+        if !fresh { hidden("old", x.name, mut v); hidden("space", x.space, mut v) }
+        draw_bar(s, if fresh { "New app" } else { "Edit ${x.name}" }, if fresh { "Create" } else { "Save" }, mut v)
+        v.section { v =>
+            v.h3 { v => v.text("General") }
+            if fresh { draw_input("name", "Application name", "", "shop", mut v) { v => v.attr("required", ""); v.attr("autofocus", "") } }
+            v.el("label") { v =>
+                v.text("Sync policy")
+                v.select(web.Attrs { key: "auto" }) { v => v.attr("name", "auto"); v.option("", "Manual", !x.auto); v.option("on", "Automatic", x.auto) }
+            }
+            draw_tick("prune", "Prune resources", "A sync deletes what Git no longer has.", x.prune, mut v)
+            draw_tick("heal", "Self heal", "Puts back what someone changed in the cluster.", x.heal, mut v)
+        }
+        v.section { v =>
+            v.h3 { v => v.text("Source") }
+            draw_input("repo", "Repository URL", if x.repo.is_empty() { "" } else { "https://github.com/${x.repo}" }, "https://github.com/acme/deploy", mut v) { v => v.attr("required", ""); v.attr("list", "repositories") }
+            v.el("datalist", id: "repositories") { v =>
+                let known: Vec<str> = []
+                for other in s.board.sources { if !other.repo.is_empty() && !known.contains(other.repo) { known.push(other.repo.clone()) } }
+                for repo in known { v.option("https://github.com/$repo", repo) }
+            }
+            draw_input("branch", "Revision", x.branch, "main", mut v) { v => v.attr("required", "") }
+            v.p(class: "soft hint") { v => v.text("A branch to follow, or a tag.") }
+            draw_input("path", "Path", x.path, "apps/shop", mut v) { v => v.attr("required", "") }
+            v.p(class: "soft hint") { v => v.text("A directory with plain YAML or JSON files. molt doesn't render Helm charts or Kustomize.") }
+            draw_input("credential", "Access token", "", if x.token { "Leave empty to keep the current one" } else { "Only for a private repository" }, mut v) { v => v.attr("type", "password") }
+            v.p(class: "soft hint") { v =>
+                if fresh { v.text("Not needed again if another app here already uses this repository. ") }
+                v.link("https://github.com/settings/personal-access-tokens/new") { v => v.text("Create one on GitHub") }
+                v.text(" that can read its contents.")
+            }
+        }
+        v.section { v =>
+            v.h3 { v => v.text("Destination") }
+            if !fresh { v.p { v => v.text("Namespace ${x.space}") }; return }
+            v.el("label") { v =>
+                v.text("Namespace")
+                v.select(web.Attrs { key: "space" }) { v => v.attr("name", "space"); for space in s.board.spaces { v.option(space, space) } }
+            }
+        }
+    }
+}
+
+priv fn hidden(name: str, value: str, mut v: web.View<Msg>) { v.el("input") { v => v.attr("type", "hidden"); v.attr("name", name); v.attr("value", value) } }
+
+/// The browser keeps what someone types until the form is sent.
+priv fn draw_input(name: str, label: str, value: str, hint: str, mut v: web.View<Msg>, more: (mut web.View<Msg>) -> ()) {
+    v.el("label") { v =>
+        v.text(label)
+        v.el("input", key: name) { v =>
+            v.attr("name", name)
+            v.attr("autocomplete", "off")
+            v.attr("autocapitalize", "none")
+            v.attr("spellcheck", "false")
+            v.attr("placeholder", hint)
+            if !value.is_empty() { v.attr("value", value) }
+            more(mut v)
+        }
+    }
+}
+
+priv fn draw_tick(name: str, label: str, more: str, on: bool, mut v: web.View<Msg>) {
+    v.el("label", key: name, class: "tick") { v =>
+        v.el("input") { v => v.attr("type", "checkbox"); v.attr("name", name); v.attr("value", "on"); if on { v.attr("checked", "") } }
+        v.span { v => v.text(label) }
+        v.span(class: "soft") { v => v.text(more) }
+    }
+}
+
+priv fn draw_remove(s: State, x: Source, mut v: web.View<Msg>) {
+    let o = git_order(x, REMOVE)
+    v.section(key: "remove", class: "controls") { v =>
+        v.h3 { v => v.text("Remove") }
+        if !weighs(s, o) {
+            v.p(class: "soft") { v => v.text("molt stops following this repository. What it deployed stays in ${x.space}.") }
+            v.div(class: "buttons") { v => draw_ask(s, "Remove ${x.name}…", o, mut v) }
+        }
+        draw_weighed(s, o, "Remove ${x.name} from molt?", "Its workloads keep running, and molt also forgets the token and the sync history.", "Remove", mut v)
+        draw_said(s, o.key(), mut v)
+    }
+}

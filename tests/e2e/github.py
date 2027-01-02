@@ -13,7 +13,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer test":
             return self.send_error(401)
         path = re.sub(r"^/repos/org/app-[0-9]+/", "/repos/org/shop/", self.path)
-        if path == "/repos/org/shop/commits/main":
+        # A repository that somebody adds on the page, which always has the same.
+        if path == "/repos/org/extra/commits/main":
+            body = sha
+        elif path == f"/repos/org/extra/contents/prod?ref={sha}":
+            body = json.dumps([{"name": "app.yaml", "type": "file", "sha": "e" * 40}])
+        elif path == f"/repos/org/extra/contents/prod/app.yaml?ref={sha}":
+            body = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: extra}\ndata: {mode: extra}"
+        elif path == "/repos/org/shop/commits/main":
             # As GitHub does it: only the hash, and nothing at all if the client has it already.
             assert self.headers.get("Accept") == "application/vnd.github.sha"
             if self.headers.get("If-None-Match") == f'"{sha}"':

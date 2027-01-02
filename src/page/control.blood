@@ -31,7 +31,7 @@ pub layer Hands.Live(move base: str, move token_path: str): Hands needs { http.C
 }
 
 /// On a thread of its own, unlike the rest of the page.
-pub layer Orders(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.WorkerHandler needs { molt.Cluster, Sources, Hands, std.sys.Clock, std.Log } {
+pub layer Orders(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.WorkerHandler needs { molt.Cluster, Sources, Repositories, Hands, std.sys.Clock, std.Log } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(control(desk, door, asked, site, req)) }
 }
 
@@ -39,7 +39,7 @@ pub layer Orders(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Sha
 priv struct Refused { status: u16, why: str }
 priv fn refused(status: u16, why: str) -> Refused { Refused { status, why: why.clone() } }
 
-priv fn control(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, site: Site, req: http.Request) -> http.Response needs { molt.Cluster, Sources, Hands, std.sys.Clock, std.Log } {
+priv fn control(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, site: Site, req: http.Request) -> http.Response needs { molt.Cluster, Sources, Repositories, Hands, std.sys.Clock, std.Log } {
     let form = http.Form.parse(std.text.from_utf8_lossy(req.body_bytes()))
     try {
         if !site.controls { fail refused(404, "This page only shows things.") }
@@ -75,8 +75,9 @@ priv fn admitted(door: std.sync.Shared<std.sync.Mutex<Door>>, site: Site, req: h
 priv fn field_of(form: Vec<(str, str)>, name: str) -> str { http.Form.get_cloned(form, name) ?? "" }
 
 /// Returns what to tell the user.
-priv fn carry_out(desk: std.sync.Shared<std.sync.Mutex<Desk>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, form: Vec<(str, str)>, user: str) -> str needs { molt.Cluster, Sources, Hands, std.Log } fails { Refused } {
+priv fn carry_out(desk: std.sync.Shared<std.sync.Mutex<Desk>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, form: Vec<(str, str)>, user: str) -> str needs { molt.Cluster, Sources, Repositories, Hands, std.Log } fails { Refused } {
     let (action, space, kind, name) = (field_of(form, "action"), field_of(form, "space"), field_of(form, "kind"), field_of(form, "name"))
+    if action == molt.ui.SAVE || action == molt.ui.REMOVE { return arrange(desk, form, user)? }
     let board = view(desk, 0)
     if action == molt.ui.CHECK {
         Shared.with(asked) { a => a.store(true, .Release) }

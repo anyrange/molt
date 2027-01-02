@@ -27,6 +27,8 @@ pub struct Control {
     pub request: Option<web.RequestId> = .None
     pub said: str = ""
     pub failed: bool = false
+    /// The address to open once it worked, or `""`.
+    pub going: str = ""
 }
 
 priv fn key_of(space: str, kind: str, name: str) -> str { "$space/$kind/$name" }
@@ -46,11 +48,12 @@ priv fn send_order(mut s: State, move order: Order, mut c: web.Cmds<Msg>) {
     let fields = web.Form.new()
     for f in order.fields(s.token) { fields.add(f.0, f.1) }
     let request = c.fetch(web.Request.post(CONTROL, .Form(fields)).with_timeout(std.time.seconds(90)))
-    s.control = Control { about: order.key(), request: .Some(request) }
+    s.control = Control { about: order.key(), request: .Some(request), going: if order.action == REMOVE { "/" } else { "" } }
 }
 
 priv fn Order.fields(o: Order, token: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = [("token", token.clone()), ("action", o.action.clone()), ("space", o.space.clone()), ("kind", o.kind.clone()), ("name", o.name.clone())]
+    if o.action == REMOVE { out.push(("confirm", o.name.clone())) }
     if o.action == ROLLBACK { out.push(("version", o.version.clone())); out.push(("confirm", o.name.clone())) }
     out
 }

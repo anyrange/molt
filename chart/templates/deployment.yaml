@@ -65,6 +65,10 @@ spec:
             - name: MOLT_UI_CONTROLS
               value: "true"
             {{- end }}
+            {{- if .Values.ui.repositories }}
+            - name: MOLT_UI_REPOSITORIES
+              value: {{ printf "%s/%s-repositories" .Release.Namespace .Release.Name | quote }}
+            {{- end }}
             - name: MOLT_UI_PORT
               value: "8080"
             {{- with .Values.ui.host }}

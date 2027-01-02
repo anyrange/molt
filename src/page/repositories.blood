@@ -1,0 +1,144 @@
+/// Repositories that people add on the page. A Secret next to molt has them, so that they are still there
+/// after a restart. It exists from the start, so molt needs no right to make or list Secrets.
+namespace molt.page
+
+pub shareable service Repositories {
+    /// Reads all of it once, and returns how many objects it has.
+    fn inspect(source: molt.Source, token: str) -> u64 fails { molt.Trouble }
+    fn save(source: molt.Source, token: str) fails { molt.Trouble }
+    fn remove(name: str) fails { molt.Trouble }
+    /// The token that a source already has, or `""`.
+    fn token_of(name: str) -> str
+}
+
+@derive(std.Json)
+priv struct SavedRepositories { data: Map<str, str> = Map.new() }
+@derive(std.Json)
+priv struct RepositoryChange { data: Map<str, Option<str>> }
+
+/// `secret` is `namespace/name`, or `""` without the setting for it.
+pub layer Repositories.Live(move base: str, move token_path: str, move secret: str, shelf: std.sync.Shared<std.sync.Mutex<molt.Shelf>>): Repositories needs { molt.Repository, http.Client, std.sys.Fs } {
+    fn inspect(source: molt.Source, token: str) -> u64 fails { molt.Trouble } { molt.inspect(source, token)? }
+    fn save(source: molt.Source, token: str) fails { molt.Trouble } {
+        let text = std.enc.base64_str(std.bytes.of_str(molt.store(source, token)), .Standard)
+        change(base, token_path, secret, source.name, .Some(text))?
+        Shared.with_mutex<molt.Shelf, ()>(shelf) { mut s => s.put(source, token) }
+    }
+    fn remove(name: str) fails { molt.Trouble } {
+        change(base, token_path, secret, name, .None)?
+        Shared.with_mutex<molt.Shelf, ()>(shelf) { mut s => s.drop(name) }
+    }
+    fn token_of(name: str) -> str {
+        let out = ""
+        Shared.with_mutex<molt.Shelf, ()>(shelf) { s => out = s.token_of(name) }
+        out
+    }
+}
+
+priv fn secret_url(base: str, secret: str) -> str fails { molt.Trouble } {
+    let parts = secret.split("/")
+    if parts.len() != 2 { fail molt.trouble("MOLT_UI_REPOSITORIES must be the namespace and name of a Secret") }
+    "$base/api/v1/namespaces/${parts[0]}/secrets/${parts[1]}"
+}
+
+/// Only its own key, so it never overwrites another one.
+priv fn change(base: str, token_path: str, secret: str, name: str, value: Option<str>) needs { http.Client, std.sys.Fs } fails { molt.Trouble } {
+    let data = Map.new<str, Option<str>>()
+    data.insert(name.clone(), value.clone())
+    molt.write(token_path, http.ClientRequest.patch("${secret_url(base, secret)?}?fieldManager=molt-ui"), std.json.encode(RepositoryChange { data }))?
+}
+
+/// What was added before molt started. One that can't be used doesn't keep the others from working.
+pub fn restore(base: str, token_path: str, secret: str, spaces: Vec<str>, shelf: std.sync.Shared<std.sync.Mutex<molt.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { http.Client, std.sys.Fs, std.Log } fails { molt.Trouble } {
+    let saved = molt.read<SavedRepositories>(token_path, secret_url(base, secret)?) catch { molt.Trouble { why } => fail molt.trouble("can't read the repositories from the Secret $secret: $why") }
+    let names = saved.data.keys()
+    names.sort()
+    for name in names {
+        let why = ""
+        Shared.with_mutex<molt.Shelf, ()>(shelf) { mut s =>
+            try {
+                let source = s.restore(name, opened(saved.data.lookup(name) ?? "")?, spaces)?
+                let token = !s.token_of(name).is_empty()
+                Shared.with_mutex<Desk, ()>(desk) { mut d => d.follow(shown_source(source, token)) }
+            } catch { molt.Trouble { why: w } => why = w }
+        }
+        if !why.is_empty() { std.Log.warn("Git $name: molt doesn't follow this repository from the page: $why") }
+    }
+}
+
+priv fn opened(text: str) -> str fails { molt.Trouble } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { _ => fail molt.trouble("it can't be read") }
+    std.text.from_utf8(bytes) catch { _ => fail molt.trouble("it can't be read") }
+}
+
+priv fn shown_source(s: molt.Source, token: bool) -> molt.ui.Source {
+    molt.ui.Source { space: s.space.clone(), name: s.name.clone(), repo: s.repo.clone(), branch: s.branch.clone(), path: s.path.clone(), auto: s.auto, heal: s.heal, prune: s.prune, added: s.added, token }
+}
+
+/// Adds a repository, changes one, or removes it from here. Returns what to tell the user.
+priv fn arrange(desk: std.sync.Shared<std.sync.Mutex<Desk>>, form: Vec<(str, str)>, user: str) -> str needs { Repositories, std.Log } fails { Refused } {
+    let board = view(desk, 0)
+    if !board.adds { fail refused(404, "molt's settings don't allow repositories from this page.") }
+    let old = field_of(form, "old")
+    let name = (if old.is_empty() { field_of(form, "name") } else { old }).trim().clone()
+    let known: Option<molt.ui.Source> = .None
+    for x in board.sources { if x.name == name { known = .Some(x.clone()) } }
+    if field_of(form, "action") == molt.ui.REMOVE || !old.is_empty() {
+        let .Some(x) = known else { fail refused(404, "molt has no Git application with this name.") }
+        if !x.added { fail refused(409, "$name comes from the values of the chart. Change it there.") }
+    } else if known is .Some(x) { fail refused(409, "There is already an application called $name in ${x.space}. Choose another name.") }
+    if field_of(form, "action") == molt.ui.REMOVE {
+        if field_of(form, "confirm") != name { fail refused(400, "This needs a confirmation.") }
+        Repositories.remove(name) catch { molt.Trouble { why } => fail failed("Git application $name", "remove it", why) }
+        Shared.with_mutex<Desk, ()>(desk) { mut d => d.unfollow(name) }
+        std.Log.info("Git application $name: $user removed it")
+        return "Removed. What it deployed is still there."
+    }
+    let space = if known is .Some(x) { x.space.clone() } else { field_of(form, "space") }
+    let source = molt.Source {
+        name: name.clone(), space: space.clone(), repo: repo_in(field_of(form, "repo")), path: trimmed(field_of(form, "path")), branch: trimmed(field_of(form, "branch"))
+        auto: field_of(form, "auto") == "on", heal: field_of(form, "heal") == "on" && field_of(form, "auto") == "on", prune: field_of(form, "prune") == "on", added: true
+    }
+    if !molt.fits_name(name) { fail refused(400, "The name can have lowercase letters, digits and hyphens, up to 53 characters, and no hyphen at either end.") }
+    if !board.spaces.contains(space) { fail refused(400, "molt doesn't watch this namespace.") }
+    if source.repo.split("/").len() != 2 { fail refused(400, "The repository must be like acme/deploy, or its address on GitHub.") }
+    if source.path.is_empty() { fail refused(400, "Name the path of a directory with manifests. The top of a repository doesn't work.") }
+    if source.branch.is_empty() { source.branch = "main" }
+    molt.check_sources([source.clone()], board.spaces) catch { _ => fail refused(400, "The repository, revision and path can have letters, digits, periods, underscores and hyphens, and slashes between them.") }
+    let token = field_of(form, "credential").trim().clone()
+    if token.is_empty() && !old.is_empty() { token = Repositories.token_of(name) }
+    // Whoever added it here before had access to the repository, and this page has a single user.
+    if token.is_empty() && old.is_empty() { for x in board.sources { if token.is_empty() && x.added && x.token && x.repo == source.repo { token = Repositories.token_of(x.name) } } }
+    if !token.is_empty() { source.secret = "page:$name" }
+    let count = Repositories.inspect(source, token) catch { molt.Trouble { why } => fail refused(422, "Nothing was saved. ${git_words(why, token.is_empty())}") }
+    Repositories.save(source, token) catch { molt.Trouble { why } => fail failed("Git application $name", "save it", why) }
+    Shared.with_mutex<Desk, ()>(desk) { mut d => d.follow(shown_source(source, !token.is_empty())) }
+    std.Log.info("Git application $name: $user saved ${source.repo}, ${source.branch}, ${source.path} for $space")
+    "Saved, with ${if count == 1 { "1 object" } else { "$count objects" }}. Its first check is on the way."
+}
+
+/// People paste the address of the repository as often as its name.
+priv fn repo_in(text: str) -> str {
+    let out = text.trim().clone()
+    for start in ["https://", "http://", "git@", "www.", "github.com/", "github.com:"] { if out.starts_with(start) { out = out[start.len()..out.len()].clone() } }
+    out = trimmed(out)
+    if out.ends_with(".git") { out[0..out.len() - 4].clone() } else { out }
+}
+
+/// Without spaces and slashes around it.
+priv fn trimmed(text: str) -> str {
+    let (start, end): (u64, u64) = (0, text.len())
+    while start < end && (text.byte(start) == '/' || text.byte(start) == ' ') { start += 1 }
+    while end > start && (text.byte(end - 1) == '/' || text.byte(end - 1) == ' ') { end -= 1 }
+    text[start..end].clone()
+}
+
+/// Why molt can't use a repository. None of this is about the cluster, so the rest can say what it is.
+priv fn git_words(why: str, open: bool) -> str {
+    if why.contains("HTTP 401") { return "GitHub doesn't accept the token." }
+    if why.contains("HTTP 403") || why.contains("HTTP 429") { return if open { "GitHub refused, maybe because too many requests came without a token. Add one, or try again later." } else { "GitHub refused. The token may not have access to this repository, or has made too many requests." } }
+    if why.contains("HTTP 404") || why.contains("HTTP 422") { return if open { "GitHub has no such repository, revision or path. If it is private, molt needs a token." } else { "GitHub has no such repository, revision or path, or the token can't read it." } }
+    if why == "GitHub unavailable" || why.contains("GitHub HTTP") { return "GitHub doesn't answer right now. Try again." }
+    if why == "expected a directory" { return "This path is a file. molt needs a directory with manifests." }
+    "molt can't use these files: $why."
+}

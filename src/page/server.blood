@@ -19,8 +19,8 @@ pub struct Desk {
 }
 
 /// With `controls`, the page has buttons that change the cluster.
-pub fn Desk.new(watched: molt.Watched, sources: Vec<molt.ui.Source> = [], controls: bool = false) -> Desk {
-    Desk { board: molt.ui.Board { version: molt.VERSION.clone(), spaces: watched.spaces.clone(), interval: watched.interval, controls, sources: sources.clone() }, checks: Map.new() }
+pub fn Desk.new(watched: molt.Watched, sources: Vec<molt.ui.Source> = [], controls: bool = false, adds: bool = false) -> Desk {
+    Desk { board: molt.ui.Board { version: molt.VERSION.clone(), spaces: watched.spaces.clone(), interval: watched.interval, controls, adds: controls && adds, sources: sources.clone() }, checks: Map.new() }
 }
 
 pub fn Desk.check(mut desk: Desk, about: str, problem: str, at: i64) {
@@ -31,6 +31,27 @@ pub fn Desk.check(mut desk: Desk, about: str, problem: str, at: i64) {
 
 /// Has [[watch]] read the cluster at once, as someone just changed something there.
 pub fn Desk.hurry(mut desk: Desk) { desk.hurried = true }
+
+/// Shows an application from Git, or its new settings.
+pub fn Desk.follow(mut desk: Desk, source: molt.ui.Source) {
+    for x in mut desk.board.sources { if x.name == source.name { x = settled(x, source); return } }
+    desk.board.sources.push(source.clone())
+}
+pub fn Desk.unfollow(mut desk: Desk, name: str) { desk.board.sources = [x.clone() for x in desk.board.sources if x.name != name] }
+
+/// How a sync went, with the settings from elsewhere, as the cluster doesn't have those.
+priv fn settled(status: molt.ui.Source, settings: molt.ui.Source) -> molt.ui.Source {
+    let out = status.clone()
+    out.repo = settings.repo.clone()
+    out.branch = settings.branch.clone()
+    out.path = settings.path.clone()
+    out.auto = settings.auto
+    out.heal = settings.heal
+    out.prune = settings.prune
+    out.added = settings.added
+    out.token = settings.token
+    out
+}
 
 /// The board as the browser gets it.
 pub fn Desk.view(desk: Desk, now: i64) -> molt.ui.Board {
@@ -109,17 +130,11 @@ priv fn look(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Inventory, Sou
             // Its last known state, with why it may be old.
             molt.Trouble { why } => { let last = x.clone(); last.problem = "molt can't read how the last sync went: $why"; last }
         }
-        // Those are in molt's settings, and not in the cluster.
-        now.repo = x.repo.clone()
-        now.branch = x.branch.clone()
-        now.path = x.path.clone()
-        now.auto = x.auto
-        now.heal = x.heal
-        now.prune = x.prune
         sources.push(now)
     }
     Shared.with_mutex<Desk, ()>(desk) { mut d =>
-        d.board.sources = sources.clone()
+        // Someone may have added or removed one in the meantime.
+        for x in mut d.board.sources { for now in sources { if now.name == x.name && now.space == x.space { x = settled(now, x) } } }
         d.board.apps = apps.clone()
         d.board.blocked = blocked.clone()
         d.board.loaded = true
@@ -160,6 +175,8 @@ priv const LOGOUT: u32 = 7
 priv const LOGIN_PAGE: u32 = 8
 priv const SETTINGS: u32 = 9
 priv const CONTROL: u32 = 10
+priv const ADD: u32 = 11
+priv const EDIT: u32 = 12
 
 pub struct Site {
     /// The name the page also answers to, over HTTPS, or empty.
@@ -172,10 +189,12 @@ pub struct Site {
     pub controls: bool = false
 }
 
-pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.Exchange needs { molt.Cluster, Sources, Hands, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } {
+pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.Exchange needs { molt.Cluster, Sources, Repositories, Hands, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ALL)?
         b.add(.Get, "/settings", SETTINGS)?
+        b.add(.Get, "/add", ADD)?
+        b.add(.Get, "/edit/{space}/{name}", EDIT)?
         b.add(.Get, "/apps/{space}", SPACE)?
         b.add(.Get, "/apps/{space}/{name}", ONE)?
         b.add(.Get, "/apps/{space}/{name}/{item}", ITEM)?
@@ -295,7 +314,7 @@ priv fn without_port(host: str) -> str {
 
 /// Polls until a signal, like [[run]], with the page beside it on threads of its own.
 pub fn run_with_page(watched: molt.Watched, hook: Option<molt.Hook>, port: u16, site: Site, desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, stop: std.sys.SignalWatcher)
-    needs { molt.Cluster, molt.Registry, molt.Checks, Inventory, Sources, Hands, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log }
+    needs { molt.Cluster, molt.Registry, molt.Checks, Inventory, Sources, Repositories, Hands, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log }
     fails { std.sys.IoError }
 {
     let asked = Shared.new_atomic<bool>(false)

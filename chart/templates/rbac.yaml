@@ -1,7 +1,8 @@
 {{- range .Values.namespaces }}
 {{- $space := .name }}
-{{- $git := false }}
-{{- $delete := false }}
+{{- /* Someone may add a repository for any of the namespaces. Its end also deletes its status. */}}
+{{- $git := $.Values.ui.repositories }}
+{{- $delete := $.Values.ui.repositories }}
 {{- range $.Values.sources }}
 {{- if eq .namespace $space }}
 {{- $git = true }}

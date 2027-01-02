@@ -1,0 +1,63 @@
+namespace molt
+
+test "the page's repositories survive a restart, and only where molt may follow them" {
+    let s = demo_source()
+    s.added = true
+    let shelf = Shelf.new(GitSettings { list: [], tokens: [] }, true)
+    shelf.put(s, "secret")
+    assert shelf.turn == 1 && shelf.fresh == [s.clone()] && shelf.token_of("shop") == "secret"
+    // Another directory, and the same application.
+    let changed = s.clone()
+    changed.path = "other"
+    shelf.put(changed, "")
+    assert shelf.find("shop") == .Some(changed) && shelf.git.list.len() == 1 && shelf.fresh.len() == 1 && shelf.token_of("shop") == ""
+    shelf.drop("nothing")
+    assert shelf.turn == 2
+    shelf.drop("shop")
+    assert shelf.turn == 3 && shelf.git.tokens.is_empty() && shelf.fresh.len() == 2
+
+    let text = store(s, "secret")
+    let later = Shelf.new(GitSettings { list: [], tokens: [] }, true)
+    assert (try later.restore("shop", text, ["other"])) is .Err && (try later.restore("else", text, ["team"])) is .Err && (try later.restore("shop", "{", ["team"])) is .Err
+    assert later.restore("shop", text, ["team"])? == s && later.token_of("shop") == "secret"
+    // One from the chart goes first.
+    assert (try later.restore("shop", text, ["team"])) is .Err
+    for name in ["a", "a-1", "9"] { assert fits_name(name) }
+    for name in ["", "-a", "a-", "A", "a.b", "a_b", "a/b", std.text.join(["a" for _ in 0..54u64], "")] { assert !fits_name(name) }
+}
+
+test "the sync goes on with what it knows, except for a repository that changed" {
+    let s = demo_source()
+    let other = demo_source()
+    other.name = "other"
+    let before = GitSettings { list: [s.clone(), other.clone()], tokens: [std.Redacted.new("x"), std.Redacted.new("y")] }
+    let old: Vec<Snapshot> = [Snapshot { rev: "a" }, Snapshot { rev: "b" }]
+    let now = before.to_copy()
+    now.list.reverse()
+    now.tokens.reverse()
+    assert kept(before, old, now, 0).rev == "b" && kept(before, old, now, 1).rev == "a"
+    now.list[0].path = "elsewhere"
+    now.tokens[1] = std.Redacted.new("new")
+    assert kept(before, old, now, 0).rev == "" && kept(before, old, now, 1).rev == ""
+}
+
+test "a repository from the page gets its status from molt, and leaves none behind" {
+    let world = Shared.new_mutex<Town>(Town {})
+    defer Shared.release_mutex(move world)
+    let s = demo_source()
+    let branches: Vec<Branch> = []
+    let turn: u64 = 1
+    provide { std.sys.Clock.Fixed, std.Log.Null, Sight.Live, Simulated(world) } {
+        let cache = Snapshot {}
+        // The chart makes it for those that it knows.
+        assert (try check_source(s, "", mut cache, mut branches, mut turn, false)) is .Err
+        s.added = true
+        let cache = Snapshot {}
+        check_source(s, "", mut cache, mut branches, mut turn, false)?
+        assert mode(world) == "safe" && string_at(field(cache.status, "data"), "state") == "Synced"
+        forget(s)
+        let known = true
+        Shared.with_mutex<Town, ()>(world) { mut w => known = w.objects.contains(status_path(s)) }
+        assert !known && mode(world) == "safe" && Sight.reported(status_path(s)) == .Some(Map.new())
+    }
+}

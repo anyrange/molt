@@ -18,6 +18,7 @@ All of these are optional:
 
 - [Image safety](docs/image-safety.md) adds pause, digest pins, rollout checks and one-step rollback.
 - [Git applications](docs/git.md) sync plain manifests from GitHub directories, show drift and support opt-in repair and pruning.
+- [New app](docs/git.md#add-a-repository-on-the-page) adds a repository on the page, with a form like in Argo CD, when `ui.repositories` is enabled.
 - [Page controls](docs/controls.md) let the signed-in administrator manage updates, syncs and restarts when `ui.controls` is enabled.
 - [Registry webhooks](docs/webhooks.md) include signed GitHub package notifications and Docker Distribution pushes.
 
@@ -34,7 +35,7 @@ namespaces:               # must already exist
 Install the chart and view logs:
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.6.0/molt-0.6.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.7.0/molt-0.7.0.tgz \
   -n molt --create-namespace -f values.yaml
 kubectl -n molt logs deploy/molt
 ```

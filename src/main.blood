@@ -1,6 +1,6 @@
 namespace molt
 
-pub const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.7.0"
 priv const ACCOUNT: str = "/var/run/secrets/kubernetes.io/serviceaccount"
 pub const TOKEN: str = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
@@ -93,7 +93,8 @@ pub fn main() -> u8 {
         try {
             if std.sys.Env.var("MOLT_UI_PORT") is .Some(_) { fail trouble("MOLT_UI_PORT is set, but this molt comes without the page: use the image whose tag ends with -ui") }
             let settings = settings()?
-            let git = git_settings(settings.watched)?
+            let git = Shared.new_mutex<Shelf>(Shelf.new(git_settings(settings.watched)?))
+            defer Shared.release_mutex(move git)
             let hook = hook()?
             // Before other threads start, so that they don't take the signals. As a container's first
             // process, molt wouldn't stop on SIGTERM by itself.

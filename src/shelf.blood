@@ -1,0 +1,90 @@
+/// The Git sources that molt follows: those from its settings, and those that people add on the page
+/// while it runs.
+namespace molt
+
+pub struct GitSettings { priv list: Vec<Source>, priv tokens: Vec<std.Redacted<str>> }
+
+pub fn GitSettings.to_copy(g: GitSettings) -> GitSettings {
+    GitSettings { list: g.list.clone(), tokens: [std.Redacted.new(t.expose().to_owned()) for t in g.tokens] }
+}
+
+pub struct Shelf {
+    priv git: GitSettings
+    /// Came or went since the sync last looked. Whatever an earlier one of the same name left behind
+    /// isn't about them.
+    priv fresh: Vec<Source> = []
+    /// Another one after each change.
+    priv turn: u64 = 0
+    /// Whether anything can change it.
+    priv open: bool
+}
+
+pub fn Shelf.new(move git: GitSettings, open: bool = false) -> Shelf { Shelf { git, open } }
+
+priv fn Shelf.place(s: Shelf, name: str) -> Option<u64> {
+    for i in 0..s.git.list.len() { if s.git.list[i].name == name { return .Some(i) } }
+    .None
+}
+pub fn Shelf.find(s: Shelf, name: str) -> Option<Source> { if s.place(name) is .Some(i) { .Some(s.git.list[i].clone()) } else { .None } }
+pub fn Shelf.token_of(s: Shelf, name: str) -> str { if s.place(name) is .Some(i) { s.git.tokens[i].expose().to_owned() } else { "" } }
+
+/// Adds a source, or replaces the one with its name.
+pub fn Shelf.put(mut s: Shelf, source: Source, token: str) {
+    if s.place(source.name) is .Some(i) {
+        s.git.list[i] = source.clone()
+        s.git.tokens[i] = std.Redacted.new(token.clone())
+    } else {
+        s.git.list.push(source.clone())
+        s.git.tokens.push(std.Redacted.new(token.clone()))
+        s.fresh.push(source.clone())
+    }
+    s.turn += 1
+}
+
+pub fn Shelf.drop(mut s: Shelf, name: str) {
+    let .Some(gone) = s.find(name) else { return }
+    let rest = GitSettings { list: [], tokens: [] }
+    for i in 0..s.git.list.len() {
+        if s.git.list[i].name == name { continue }
+        rest.list.push(s.git.list[i].clone())
+        rest.tokens.push(std.Redacted.new(s.git.tokens[i].expose().to_owned()))
+    }
+    s.git = rest
+    s.fresh.push(gone)
+    s.turn += 1
+}
+
+/// What the Secret has for each source that was added on the page.
+@derive(std.Json)
+priv struct Stored { source: Source, token: str = "" }
+
+pub fn store(source: Source, token: str) -> str { std.json.encode(Stored { source: source.clone(), token: token.clone() }) }
+
+/// Takes in what [[store]] wrote. What molt may no longer follow stays where it is, and out of here.
+pub fn Shelf.restore(mut s: Shelf, name: str, text: str, spaces: Vec<str>) -> Source fails { Trouble } {
+    let old = std.json.decode<Stored>(text) catch { _ => fail trouble("it can't be read") }
+    let source = old.source.clone()
+    source.added = true
+    if source.name != name { fail trouble("it has another name inside") }
+    if s.find(name) is .Some(_) { fail trouble("molt's settings have one with this name") }
+    check_sources([source.clone()], spaces)?
+    s.git.list.push(source.clone())
+    s.git.tokens.push(std.Redacted.new(old.token.clone()))
+    source
+}
+
+/// Whether Kubernetes takes it as part of a name, with room for what molt puts before it.
+pub fn fits_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 53 || name.starts_with("-") || name.ends_with("-") { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') { return false } }
+    true
+}
+
+/// Reads all of it once, and returns how many objects it has.
+pub fn inspect(source: Source, token: str) -> u64 needs { Repository } fails { Trouble } {
+    let tip = Repository.head(source, token, "")?
+    let files = Repository.files(source, token, tip.rev, "")?
+    let items = manifests(source, files.texts)?
+    if items.is_empty() { fail trouble("no manifests in this directory") }
+    items.len()
+}

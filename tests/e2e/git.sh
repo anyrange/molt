@@ -97,8 +97,8 @@ docker run -d --name "$id-git" --network "$id" --network-alias api.github.com -v
 docker run -d --name "$id-api" --network "$id" --privileged --tmpfs /run --tmpfs /var/run \
   "${K3S_IMAGE:-rancher/k3s:v1.36.2-k3s1}" server --disable-agent --disable traefik,servicelb,local-storage,metrics-server,coredns --tls-san "$id-api" >/dev/null
 until_ok k get --raw /readyz
-helm template molt "$here/../../chart" -s templates/serviceaccount.yaml -s templates/rbac.yaml -s templates/sources.yaml \
-  --set ui.enabled="$([ "${UI:-0}" = 1 ] && echo true || echo false)" --set ui.controls="$([ "${UI:-0}" = 1 ] && echo true || echo false)" -f ../values.json | k apply -f -
+helm template molt "$here/../../chart" -s templates/serviceaccount.yaml -s templates/rbac.yaml -s templates/sources.yaml $([ "${UI:-0}" = 1 ] && echo -s templates/repositories.yaml) \
+  --set ui.enabled="$([ "${UI:-0}" = 1 ] && echo true || echo false)" --set ui.controls="$([ "${UI:-0}" = 1 ] && echo true || echo false)" --set ui.repositories="$([ "${UI:-0}" = 1 ] && echo true || echo false)" -f ../values.json | k apply -f -
 k create token molt > ../account/token
 docker exec "$id-api" cat /var/lib/rancher/k3s/server/tls/server-ca.crt > ../account/ca.crt
 chmod 644 ../account/* ../ca.crt
@@ -115,6 +115,7 @@ for i in {0..19}; do echo "MOLT_GIT_TOKEN_$i=test"; done > ../tokens
 if [ "${UI:-0}" = 1 ]; then
   echo "MOLT_UI_PASSWORD=testonly-password" >> ../tokens
   echo "MOLT_UI_CONTROLS=true" >> ../tokens
+  echo "MOLT_UI_REPOSITORIES=default/molt-repositories" >> ../tokens
 fi
 run false
 if [ "${SCALE:-0}" = 1 ]; then
@@ -232,4 +233,52 @@ value safe
 before="$(docker logs "$id-git" 2>&1 | grep -c commits/main)"
 sleep 5
 [ "$(docker logs "$id-git" 2>&1 | grep -c commits/main)" = "$before" ]
+if [ "${UI:-0}" = 1 ]; then
+  cat > "$work/page.py" <<'PYTHON'
+import http.client, re, sys, urllib.parse
+def call(path, form, cookie=''):
+    conn = http.client.HTTPConnection('127.0.0.1', 8080, timeout=90)
+    conn.request("POST" if form else "GET", path, urllib.parse.urlencode(form), {
+        "Cookie": cookie, "Origin": "http://127.0.0.1:8080", "Content-Type": "application/x-www-form-urlencoded"})
+    r = conn.getresponse()
+    return r.status, r.getheader('Set-Cookie'), r.read().decode()
+cookie = call('/login', dict(username="admin", password="testonly-password"))[1].split(';')[0]
+html = call('/add', {}, cookie)[2]
+token = re.search(r'name="token"[^>]*value="([0-9a-f]+)"', html).group(1)
+want, form = int(sys.argv[1]), dict(urllib.parse.parse_qsl(sys.argv[2]))
+status, _, text = call('/control', {"token": token, **form}, cookie)
+assert status == want, (status, text)
+page = call('/apps/default/git~extra', {}, cookie)[2] + call('/edit/default/extra', {}, cookie)[2]
+assert 'value="test"' not in page and 'org/extra' in page or status != 200 or form['action'] == 'remove', page
+PYTHON
+  page() { docker run --rm -i --network="container:$id" python:3.14-alpine python - "$@" < "$work/page.py"; }
+  add='action=save&name=extra&space=default&repo=https://github.com/org/extra.git&branch=main&path=/prod/'
+  page 422 "$add&credential=wrong"
+  page 409 "${add/name=extra/name=shop}&credential=test"
+  page 400 "${add/space=default/space=kube-system}&credential=test"
+  page 200 "$add&credential=test"
+  extra() { [ "$(k get cm molt-sync-extra -o jsonpath='{.data.state}')" = "$1" ]; }
+  until_ok extra OutOfSync
+  [ -z "$(k get cm extra --ignore-not-found -o name)" ]
+  # The same name can't be added twice, and the token stays when it isn't sent again.
+  page 409 "$add&credential=test"
+  page 200 "$add&old=extra&auto=on&heal=on"
+  until_ok extra Synced
+  k get cm extra
+  # Both come back with molt, and the new one is watched like the other.
+  docker rm -f "$id" >/dev/null
+  run true 3600
+  until_ok k annotate cm molt-sync-extra molt/request=now --overwrite
+  sleep 5
+  k delete cm extra
+  for i in {1..50}; do k get cm extra >/dev/null 2>&1 && break; sleep 0.1; done
+  k get cm extra
+  page 409 'action=remove&kind=Git&space=default&name=shop&old=shop&confirm=shop'
+  page 200 'action=remove&kind=Git&space=default&name=extra&confirm=extra'
+  gone() { [ -z "$(k get cm molt-sync-extra --ignore-not-found -o name)" ]; }
+  until_ok gone
+  k get cm extra molt-sync-shop
+  [ "$(k get secret molt-repositories -o json | jq '.data // {} | length')" = 0 ]
+  state Synced
+fi
 echo "Git sync, manual repair, restart, self-healing, prune, empty-source guard and immediate repairs passed"

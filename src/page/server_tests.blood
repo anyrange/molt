@@ -27,6 +27,12 @@ priv layer NoSources: Sources {
     fn sync(_of: GitApp) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
     fn pause(_of: GitApp, _on: bool) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
 }
+priv layer NoRepositories: Repositories {
+    fn inspect(_source: molt.Source, _token: str) -> u64 fails { molt.Trouble } { fail molt.trouble("GitHub HTTP 404") }
+    fn save(_source: molt.Source, _token: str) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
+    fn remove(_name: str) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
+    fn token_of(_name: str) -> str { "" }
+}
 priv layer NoHands: Hands {
     fn restart(_space: str, _kind: molt.Kind, _name: str) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
     fn delete_pod(_space: str, _name: str) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
@@ -81,7 +87,7 @@ test "the page's routes" {
     defer Shared.release_mutex(move door)
     let asked = Shared.new_atomic<bool>(false)
     defer Shared.release_atomic(move asked)
-    provide { std.sys.Host, molt.Log.Stderr, NoCluster, NoSources, NoHands, http.SseHub.Memory(.{}), Page(desk, door, asked, Site { public: "molt.example", secret: "tools/molt-login", assets: "src/ui" }) } {
+    provide { std.sys.Host, molt.Log.Stderr, NoCluster, NoSources, NoRepositories, NoHands, http.SseHub.Memory(.{}), Page(desk, door, asked, Site { public: "molt.example", secret: "tools/molt-login", assets: "src/ui" }) } {
         let server = http.TestServer.new()?
         // Without a login, no page tells more than which one was asked for.
         for path in PATHS {

@@ -1,21 +1,29 @@
 namespace molt
 
-@derive(std.Json)
+@derive(Eq, std.Json)
 pub struct Source {
-    name: str
-    @std.Json(rename: "namespace") space: str
-    repo: str
-    path: str
-    branch: str = "main"
-    auto: bool = true
-    @std.Json(rename: "selfHeal") heal: bool = false
-    prune: bool = false
-    @std.Json(rename: "existingSecret") secret: str = ""
+    pub name: str
+    @std.Json(rename: "namespace") pub space: str
+    pub repo: str
+    pub path: str
+    pub branch: str = "main"
+    pub auto: bool = true
+    @std.Json(rename: "selfHeal") pub heal: bool = false
+    pub prune: bool = false
+    /// Only tells sources apart that read the same branch with different credentials.
+    @std.Json(rename: "existingSecret") pub secret: str = ""
+    /// Whether someone added it on the page. The chart then doesn't know it, and molt makes its status.
+    pub added: bool = false
 }
 
 /// The namespace and credentials are supplied by the operator, never by the repository.
 priv fn sources(raw: str, spaces: Vec<str>) -> Vec<Source> fails { Trouble } {
     let list = std.json.decode<Vec<Source>>(raw) catch { _ => fail trouble("invalid MOLT_SOURCES") }
+    check_sources(list, spaces)?
+    list
+}
+
+pub fn check_sources(list: Vec<Source>, spaces: Vec<str>) fails { Trouble } {
     let names: Vec<str> = []
     for s in list {
         let repo = s.repo.split("/")
@@ -26,7 +34,6 @@ priv fn sources(raw: str, spaces: Vec<str>) -> Vec<Source> fails { Trouble } {
         }
         names.push(s.name.clone())
     }
-    list
 }
 
 @derive(std.Json)

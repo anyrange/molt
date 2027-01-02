@@ -21,6 +21,7 @@ Everyone who knows the page's password can then use them, as the page has a sing
 | Delete a pod | `pods` | `delete` |
 | Git status | ConfigMaps named `molt-sync-<name>` | `get` |
 | Sync now, pause automatic sync | ConfigMaps named `molt-sync-<name>` | `patch` |
+| Add, edit and remove repositories, only with `ui.repositories` | The Secret `<release>-repositories` | `get`, `patch` |
 
 The chart gives the right to delete pods only with `ui.controls`. Deleting a pod or syncing something away asks for a confirmation first, and so do a restart and a rollback.
 
@@ -67,7 +68,9 @@ Each entry of `MOLT_SOURCES` is an application of its own, also before its first
 
 Its page shows the status, the commits with links to GitHub, the policy, the differences and the sync history. The tree has everything that came from Git, also ConfigMaps, and marks what differs, is missing, or is no longer in Git. Of many ConfigMaps, it shows only those that need a look, and the rest behind one link. The details of each part name the fields that a sync would change, and never their values. This works without controls.
 
-The page shows the repository, branch, directory and policy from `MOLT_SOURCES`, and not which Secret has the token.
+The page shows the repository, branch, directory and policy, but never a token or which Secret has it.
+
+With `ui.repositories`, you can [add repositories on the page](git.md#add-a-repository-on-the-page).
 
 If molt has no Git applications, the page has none of this, and only follows images. If everything comes from Git, the filters and buttons for images are gone instead.
 
