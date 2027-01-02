@@ -326,3 +326,18 @@ test "a StatefulSet and a Deployment of the same name have pages of their own" {
     t.emit_route("/apps/s/db")
     assert !t.render_html().contains("db-2")
 }
+
+test "the login shows a short command" {
+    assert on_one_line("kubectl -n a get secret b -o jsonpath='{.data.password}' | base64 -d | pbcopy") == "kubectl -n a get secret b … | pbcopy"
+    assert on_one_line("kubectl -n a get secret b -o jsonpath='{.data.password}' | base64 -d") == "kubectl -n a get secret b … | base64 -d"
+}
+
+test "settings have their own page even when there are no filters" {
+    let home = web.TestApp.new(app(), Props {})?
+    assert home.render_html().contains("/settings") && !home.render_html().contains("Log out")
+    let t = web.TestApp.new(app(), Props { user: "admin", route: .Settings })?
+    assert t.render_html().contains("admin") && t.state().theme == "system"
+    assert t.click("preferences/dark") && t.state().theme == "dark"
+    assert t.click("preferences/system") && t.state().theme == "system"
+    assert t.submit("preferences/leave", [])
+}

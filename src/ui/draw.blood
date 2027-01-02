@@ -4,8 +4,9 @@ priv fn heading_id() -> web.Id { web.Id.root().child("heading") }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
     draw_side(s, mut v)
-    v.main { v =>
+    v.main(class: s.theme) { v =>
         match s.route {
+            .Settings => draw_settings(s, mut v)
             .All | .Space { .. } => draw_all(s, mut v)
             .One { space, name } => draw_one(s, space, name, "", mut v)
             .Item { space, name, item } => draw_one(s, space, name, item, mut v)
@@ -24,15 +25,43 @@ priv const TAGS: [Tag; 3] = [.Current, .Failed, .Unchecked]
 priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
         v.link("/", class: "brand", label: "molt, all applications") { v => v.strong { v => v.text("molt") }; if !s.board.version.is_empty() { v.span { v => v.text("v${s.board.version}") } } }
-        let here: Option<App> = .None
-        for a in s.board.apps { if owner(s.route) == .Some(Route.One { space: a.space.clone(), name: a.id() }) { here = .Some(a.clone()) } }
-        if !s.board.apps.is_empty() { draw_filters(s, here, mut v) }
-        draw_leave(mut v)
+        if s.route != .Settings && !s.board.apps.is_empty() {
+            let here: Option<App> = .None
+            for a in s.board.apps { if owner(s.route) == .Some(Route.One { space: a.space.clone(), name: a.id() }) { here = .Some(a.clone()) } }
+            draw_filters(s, here, mut v)
+        }
+        v.link_to(Route.Settings, class: "settings-link") { v =>
+            if s.route == .Settings { v.aria(.Current("page")) }
+            v.text("Settings")
+        }
     }
 }
 
-priv fn draw_leave(mut v: web.View<Msg>) {
-    v.form("leave", "/logout", { move _ => .Leave }) { v => v.submit("Log out") }
+priv fn draw_settings(s: State, mut v: web.View<Msg>) {
+    v.header(class: "top") { v =>
+        draw_trail("", mut v)
+        v.el("h1", key: "heading", tab: .Skip) { v => v.text("Settings") }
+    }
+    v.div(key: "preferences", class: "settings") { v =>
+        v.h2 { v => v.text("Account") }
+        v.div(class: "setting") { v =>
+            v.span { v => v.text(s.user) }
+            v.form("leave", "/logout", { move _ => .Leave }) { v => v.submit("Log out") }
+        }
+        v.h2 { v => v.text("Appearance") }
+        v.div(class: "setting") { v =>
+            v.span { v => v.text("Theme") }
+            v.div(class: "themes", role: "group", label: "Theme") { v =>
+                draw_theme(s, "system", "System", mut v)
+                draw_theme(s, "light", "Light", mut v)
+                draw_theme(s, "dark", "Dark", mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_theme(s: State, theme: str, name: str, mut v: web.View<Msg>) {
+    v.button_with(theme, .Theme(theme.clone())) { v => v.aria(.Pressed(s.theme == theme)); v.text(name) }
 }
 
 /// For the list, or for the tree of the workload on the page. Both start with the same ones.

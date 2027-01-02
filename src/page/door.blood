@@ -21,6 +21,8 @@ pub struct Door {
     priv left: Vec<http.ConnId>
 }
 
+pub fn Door.username(d: Door) -> str { d.user.clone() }
+
 pub fn Door.new(user: str, move password: std.Redacted<str>) -> Door {
     Door { user: user.clone(), password: move password, sessions: [], left: [] }
 }

@@ -7,6 +7,8 @@ helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v
 
 ## Values
 
+These values describe the chart on `main`. The published 0.2.0 image supports only Deployments with `force`. To try the new features before 0.3.0, build the image from this checkout, set `image.repository` and `image.tag` to your build, and install the local chart. Use the `ui` build target when enabling the dashboard.
+
 | Parameter | Description | Default |
 | --- | --- | --- |
 | `image.repository` | Container image repository | `ghcr.io/anyrange/molt` |

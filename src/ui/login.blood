@@ -1,4 +1,4 @@
-/// The only page without WebAssembly: a plain form, drawn by molt alone.
+/// The only page without WebAssembly: a plain form, whose one script copies a command.
 namespace molt.ui
 
 pub struct Login {
@@ -6,6 +6,8 @@ pub struct Login {
     pub to: str = "/"
     pub user: str = ""
     pub problem: str = ""
+    /// Gets the password out of the cluster, or empty.
+    pub command: str = ""
 }
 
 pub fn draw_login(l: Login, mut v: web.View<()>) {
@@ -23,8 +25,20 @@ pub fn draw_login(l: Login, mut v: web.View<()>) {
                 v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "to"); v.attr("value", l.to) }
                 v.submit("Log in")
             }
+            if !l.command.is_empty() {
+                v.tap_button(.Copy { text: l.command.clone() }, web.Attrs { class: "hint", label: "Copy the command that gets the password", title: l.command }) { v =>
+                    // An element, as a bare text would change to "Copied".
+                    v.span { v => v.text(on_one_line(l.command)) }
+                }
+            }
         }
     }
+}
+
+/// A command on one line: its start and its last step, without the options and steps between them.
+priv fn on_one_line(command: str) -> str {
+    let steps = command.split(" | ")
+    "${command.split(" -o ")[0]} … | ${steps[steps.len() - 1]}"
 }
 
 /// The canvas of the tree, where the login stands in for the workload: what leads to it on the left,

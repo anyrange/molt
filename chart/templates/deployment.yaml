@@ -56,6 +56,9 @@ spec:
             {{- end }}
             - name: MOLT_UI_USER
               value: {{ .Values.ui.username | quote }}
+            # Only its name, for the login to tell where the password is.
+            - name: MOLT_UI_SECRET
+              value: {{ printf "%s/%s" .Release.Namespace (.Values.ui.existingSecret | default (printf "%s-login" .Release.Name)) | quote }}
             - name: MOLT_UI_PASSWORD
               valueFrom:
                 secretKeyRef:

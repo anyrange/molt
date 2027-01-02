@@ -318,10 +318,15 @@ secret="$(password)"
 ui_on
 [ "$(password)" = "$secret" ] || fail "the password changed"
 ! curl -s "$page/" | grep -q public || fail "the page shows something without a login"
+curl -s "$page/" > "$work/login"
+grep -q "kubectl -n molt get secret molt-login " "$work/login" || fail "the login doesn't say where the password is"
+! grep -qF "$secret" "$work/login" || fail "the login has the password"
 log_in() { code "$page/login" -c "$work/cookies" --data-urlencode username=admin --data-urlencode "password=$1"; }
 [ "$(log_in wrong)" = 401 ] || fail "a wrong password is fine"
 [ "$(log_in "$secret")" = 303 ] || fail "the password is refused"
 answers 200 || fail "the login doesn't hold"
+curl -fsS -b "$work/cookies" "$page/settings" > "$work/settings"
+grep -q 'Appearance' "$work/settings" && grep -q 'Log out' "$work/settings" || fail "Settings lacks appearance or logout"
 ! k -n molt logs deploy/molt | grep -qF "$secret" || fail "the log has the password"
 [ "$(code -H "Host: evil.example" "$page/")" = 403 ] || fail "another name is answered"
 [ "$(code "$page/assets/page.wasm")" = 200 ] || fail "the page has no WebAssembly"
@@ -384,6 +389,7 @@ mode error
 until_ok 45 shown "manifests/latest: HTTP 503"
 mode ok
 [ "$(code -X POST "$page/logout")" = 303 ] && answers 401 || fail "there is no way out"
+[ "$(code "$page/settings")" = 401 ] || fail "Settings still works after logout"
 until_ok 15 shown "^event: out"
 ! grep -qE "secret|dXNlcjpzZWNyZXQ=|$secret" "$work/live" || fail "the page shows a login"
 

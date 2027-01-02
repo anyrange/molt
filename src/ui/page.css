@@ -93,9 +93,22 @@ legend { margin: 0 12px 4px; }
 .number { color: var(--soft); }
 .more { display: none; }
 
-.side form { flex: none; margin-top: auto; padding: 8px 0 16px; }
-.side form button { display: block; width: 100%; min-height: 32px; padding: 0 12px; text-align: left; font: inherit; color: var(--soft); background: none; border: 0; border-radius: 6px; cursor: pointer; }
-.side form button:hover { background: color-mix(in oklab, var(--fill) 50%, var(--base)); color: var(--ink); }
+.settings button { border: 0; background: none; }
+.settings-link { display: flex; align-items: center; border-radius: 6px; flex: none; margin: auto 0 12px; min-height: 40px; padding: 0 12px; text-align: left; color: var(--soft); }
+.settings-link[aria-current], .settings-link:hover, .settings button:hover { background: var(--fill); color: var(--ink); }
+
+:root:has(main.light) { color-scheme: light; }
+:root:has(main.dark) { color-scheme: dark; }
+.settings { width: min(100%, 680px); padding: 0 var(--gap) var(--gap); }
+.setting { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-block: 1px solid var(--line); }
+.settings h2 { margin: 12px 0 8px; color: var(--soft); font-size: 14px; }
+.setting + h2 { margin-top: 28px; }
+.setting span { overflow-wrap: anywhere; }
+.setting button { min-height: 36px; padding: 0 10px; }
+.setting form button { background: var(--card); }
+.themes { display: flex; padding: 3px; background: var(--card); border-radius: 8px; }
+.themes button { color: var(--soft); }
+.themes [aria-pressed=true] { background: var(--ground); color: var(--ink); font-weight: 600; box-shadow: 0 0 0 1px var(--wire); }
 
 /* The login, on the same canvas as the tree and in place of its Deployment. */
 
@@ -126,6 +139,15 @@ legend { margin: 0 12px 4px; }
 .login button { height: 44px; font: inherit; font-weight: 500; color: var(--ground); background: var(--ink); border: 0; border-radius: 10px; cursor: pointer; }
 .login button:hover { background: color-mix(in oklab, var(--ink) 88%, var(--ground)); }
 .problem { min-height: 20px; color: var(--bad); text-align: center; }
+/* The foot of the card, which copies its text. Only the text itself reacts, line by line. */
+.login .hint { height: auto; margin: 14px -24px -24px; padding: 12px 24px 13px; font: 9px/15px var(--mono); color: var(--soft); text-align: left; overflow-wrap: anywhere; border-radius: 0 0 16px 16px; }
+.login .hint, .login .hint:hover { background: light-dark(#f8f8f8, #171717); }
+.hint span { padding: 1px 3px; margin: 0 -3px; border-radius: 4px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.hint:hover span, .hint:focus-visible span { color: var(--ink); }
+.hint:active span, .hint:focus-visible span { background: light-dark(#e2e2e2, #333); }
+.hint[data-bw-copied] span { animation: copied .5s ease-out; }
+.hint:focus-visible { outline: none; }
+@keyframes copied { from { background: light-dark(#e2e2e2, #333); } }
 
 /* The same on all pages */
 
@@ -327,9 +349,8 @@ a.node:hover { background: var(--fill); }
   .more { display: block; order: 2; min-height: 40px; padding: 0 12px; background: var(--card); border: 0; }
   .picks { display: none; order: 3; flex-basis: 100%; padding: 8px 0; margin-inline: -12px; }
   .picks.open { display: block; }
-  .side form { display: none; order: 4; flex-basis: 100%; margin: 0 -12px; padding: 0 0 8px; }
-  .picks.open + form { display: block; }
-  .side form button { min-height: 44px; }
+  .settings-link { margin: 0; padding: 0 4px; min-height: 44px; }
+  .setting button { min-height: 44px; padding-inline: 8px; }
   .picks label, .picks summary { min-height: 44px; }
   .top .search { order: 1; flex: 1 1 100%; }
   .search input { width: 100%; height: 44px; font-size: 16px; }

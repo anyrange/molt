@@ -14,6 +14,8 @@ molt polls container registries and updates Kubernetes Deployments, StatefulSets
 
 ## Install
 
+The published 0.2.0 chart below supports Deployments with `force`. StatefulSets, DaemonSets, version policies, webhooks and Settings are on `main` for the upcoming 0.3.0 release.
+
 Write `values.yaml` (see [chart/README.md](chart/README.md) for all values):
 
 ```yaml
@@ -76,7 +78,7 @@ With `force`, molt follows images with `imagePullPolicy: Always`. The first chec
 - Only stable versions count: no `1.3.0-rc.1`, and no variants like `1.3.0-alpine`. molt never goes back to an older version.
 - The first check already updates, if there is a newer version.
 - molt changes the image in the cluster, not in your files. Deploying the older tag from there brings it back until the next check.
-- Helm 4 stops an upgrade with a conflict once molt has changed a tag that your chart still has as it was. Put the new tag in your values, or pass `--force-conflicts`. Argo CD and Flux undo molt's change, so don't use versions on what they manage.
+- Helm upgrades can conflict with tags changed by molt. Keep your values in sync. If a GitOps controller reconciles the same image field, it can undo molt's updates.
 - To roll back, remove the annotation first, or molt updates again.
 
 ### StatefulSets and DaemonSets
@@ -132,6 +134,8 @@ Then visit http://localhost:8080 and log in as `admin`. Print the generated pass
 ```sh
 kubectl -n molt get secret molt-login -o jsonpath='{.data.password}' | base64 -d
 ```
+
+Open **Settings** in the sidebar to see the signed-in account, log out, or choose System, Light or Dark. The browser remembers your theme.
 
 To publish the page under a hostname through an Ingress, set `ui.host` in `values.yaml`. It needs HTTPS there, using either the controller's own certificate or `ui.ingress.tlsSecret`:
 
