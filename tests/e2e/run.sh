@@ -241,7 +241,8 @@ until_ok 45 version_in manual-0 1.37
 say "A policy moves to the newest version that it allows, and changes nothing else"
 image_of() { k -n kinds get deployment versions -o jsonpath="{.spec.template.spec.$1}"; }
 before="$(k -n kinds get deployment versions -o json | jq -S '.spec | del(.template.metadata.annotations)')"
-version 1.37 2.0.0; version 1.37 1.11.0-rc.1; version 1.37 1.11.0-alpine; version 1.37 1.9.0; version 1.37 1.10.0
+# 1.9.0 comes last, so that a poll in between doesn't make two rollouts.
+version 1.37 2.0.0; version 1.37 1.11.0-rc.1; version 1.37 1.11.0-alpine; version 1.37 1.10.0; version 1.37 1.9.0
 until_ok 45 eval "[ \"\$(image_of 'containers[1].image')\" = $host/private/versions:1.10.0 ]"
 until_ok 60 up deployment/versions
 polls 2
