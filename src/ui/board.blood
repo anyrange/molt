@@ -93,6 +93,8 @@ pub struct App {
     /// `Deployment`, `StatefulSet` or `DaemonSet`.
     pub kind: str = "Deployment"
     pub name: str = ""
+    /// The Helm release that it came with, or `""`.
+    pub release: str = ""
     /// As its annotation says it, such as `force`.
     pub policy: str = ""
     pub images: Vec<Tagged> = []
@@ -114,8 +116,9 @@ pub struct App {
     pub entries: Vec<Entry> = []
 }
 
-/// Its name in addresses. Two kinds can share a name, and Kubernetes allows no `~` in one.
-pub fn App.id(a: App) -> str { if a.kind == "Deployment" { a.name.clone() } else { "${std.text.ascii_lower_str(a.kind)}~${a.name}" } }
+/// Its name among the parts of an application. Two kinds can share a name, and Kubernetes allows no
+/// `~` in one.
+pub fn App.item(a: App) -> str { "${std.text.ascii_lower_str(a.kind)}~${a.name}" }
 
 /// A namespace that molt can't read.
 @derive(Eq, Show, web.Wire, std.Json)

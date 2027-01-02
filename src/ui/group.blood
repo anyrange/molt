@@ -1,0 +1,99 @@
+/// Puts the workloads of a board together as people installed them.
+namespace molt.ui
+
+/// One application on the page: the workloads of a Helm release, or a workload that came with none.
+@derive(Eq, Show)
+pub struct Group {
+    pub space: str = ""
+    pub name: str = ""
+    /// Its name in addresses.
+    pub id: str = ""
+    /// At least one.
+    pub apps: Vec<App> = []
+    /// What leads to any of them, each once.
+    pub services: Vec<Service> = []
+    pub entries: Vec<Entry> = []
+}
+
+/// In the order of the namespaces, then by name.
+pub fn groups(b: Board) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let spaces: Vec<str> = []
+    for a in b.apps { if !spaces.contains(a.space) { spaces.push(a.space.clone()) } }
+    for space in spaces {
+        let here: Vec<Group> = []
+        let releases = [a.release.clone() for a in b.apps if a.space == space && !a.release.is_empty()]
+        for a in b.apps {
+            if a.space != space { continue }
+            // A release has the plain name. Of the others only Deployments do, unless a release took it.
+            let plain = !a.release.is_empty() || a.kind == "Deployment" && !releases.contains(a.name)
+            let name = if a.release.is_empty() { a.name.clone() } else { a.release.clone() }
+            let id = if plain { name.clone() } else { a.item() }
+            let known = false
+            for g in mut here { if g.id == id { g.add(a); known = true } }
+            if known { continue }
+            let g = Group { space: space.clone(), name, id }
+            g.add(a)
+            here.push(g)
+        }
+        here.sort_by({ (a: Group, b: Group) -> Ordering => "${a.name} ${a.id}".cmp("${b.name} ${b.id}") })
+        for g in here { out.push(g.clone()) }
+    }
+    out
+}
+
+/// Two workloads can share a Service, and one address can lead to several of them.
+priv fn Group.add(mut g: Group, a: App) {
+    g.apps.push(a.clone())
+    for x in a.services { if ![s.name.clone() for s in g.services].contains(x.name) { g.services.push(x.clone()) } }
+    for e in a.entries {
+        let known = false
+        for old in mut g.entries {
+            if entry_item(old) != entry_item(e) { continue }
+            known = true
+            for w in e.ways { if !old.ways.contains(w) { old.ways.push(w.clone()) } }
+        }
+        if !known { g.entries.push(e.clone()) }
+    }
+}
+
+priv fn group_at(b: Board, r: Route) -> Option<Group> {
+    for g in groups(b) { if owner(r) == .Some(g.route()) { return .Some(g.clone()) } }
+    .None
+}
+
+pub fn Group.route(g: Group) -> Route { Route.One { space: g.space.clone(), name: g.id.clone() } }
+/// With the details of one part of it.
+pub fn Group.at(g: Group, item: str) -> Route { Route.Item { space: g.space.clone(), name: g.id.clone(), item: item.clone() } }
+
+/// That of its worst workload. One that is scaled to zero on purpose doesn't count against the others.
+pub fn Group.health(g: Group) -> Health {
+    let all = [a.health for a in g.apps]
+    for h in [Health.Failing, .Rolling, .Ready] { if all.contains(h) { return h } }
+    .Stopped
+}
+pub fn Group.tag(g: Group) -> Tag {
+    let all = [tag_of(a) for a in g.apps]
+    for t in [Tag.Failed, .Unchecked] { if all.contains(t) { return t } }
+    .Current
+}
+
+pub fn Group.images(g: Group) -> Vec<Tagged> {
+    let out: Vec<Tagged> = []
+    for a in g.apps { for i in a.images { if !out.contains(i) { out.push(i.clone()) } } }
+    out
+}
+
+/// When something in it last rolled out, or 0.
+pub fn Group.at_last(g: Group) -> i64 {
+    let last: i64 = 0
+    for a in g.apps { if !a.rollouts.is_empty() { last = std.num.max(last, a.rollouts[0].at) } }
+    last
+}
+
+/// What it is made of: `Deployment`, `2 Deployments`, or `3 workloads` of more than one kind.
+pub fn Group.kind(g: Group) -> str {
+    if g.apps.len() == 1 { return g.apps[0].kind.clone() }
+    for a in g.apps { if a.kind != g.apps[0].kind { return count(g.apps.len(), "workload") } }
+    count(g.apps.len(), g.apps[0].kind)
+}

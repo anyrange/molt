@@ -16,7 +16,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     }
 }
 
-// The side: filters for the list, or the kinds of parts for one workload
+// The side: filters for the list, or the kinds of parts for one application
 
 priv const HEALTHS: [Health; 4] = [.Ready, .Rolling, .Failing, .Stopped]
 priv const KINDS: [Kind; 5] = [.Entry, .Service, .Workload, .Set, .Pod]
@@ -26,9 +26,7 @@ priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
         v.link("/", class: "brand", label: "molt, all applications") { v => v.strong { v => v.text("molt") }; if !s.board.version.is_empty() { v.span { v => v.text("v${s.board.version}") } } }
         if !s.board.apps.is_empty() {
-            let here: Option<App> = .None
-            for a in s.board.apps { if owner(s.route) == .Some(Route.One { space: a.space.clone(), name: a.id() }) { here = .Some(a.clone()) } }
-            draw_filters(s, here, mut v)
+            draw_filters(s, group_at(s.board, s.route), mut v)
         }
         v.link_to(Route.Settings, class: "settings-link") { v => v.text("Settings") }
     }
@@ -61,8 +59,8 @@ priv fn draw_theme(s: State, theme: str, name: str, mut v: web.View<Msg>) {
     v.button_with(theme, .Theme(theme.clone())) { v => v.aria(.Pressed(s.theme == theme)); v.text(name) }
 }
 
-/// For the list, or for the tree of the workload on the page. Both start with the same ones.
-priv fn draw_filters(s: State, here: Option<App>, mut v: web.View<Msg>) {
+/// For the list, or for the tree of the application on the page. Both start with the same ones.
+priv fn draw_filters(s: State, here: Option<Group>, mut v: web.View<Msg>) {
     v.button_with("filters", .Filtering, class: "more") { v => v.aria(.Expanded(s.filtering)); let on = if here is .Some(_) { s.parts.len() } else { s.picks.len() }; v.text(if on == 0 { "Filters" } else { "Filters, $on on" }) }
     v.el("search", key: "picks", class: if s.filtering { "picks open" } else { "picks" }, label: "Filters") { v =>
         draw_group("Health", mut v) { v => for h in HEALTHS { draw_pick(s, here, .Health(h), mut v) } }
@@ -73,7 +71,7 @@ priv fn draw_filters(s: State, here: Option<App>, mut v: web.View<Msg>) {
         draw_group("Image", mut v) { v =>
             for t in TAGS {
                 // Only for a moment after molt starts.
-                if t == .Unchecked && ![tag_of(a) for a in s.board.apps].contains(t) && !s.picks.contains(.Image(t)) { continue }
+                if t == .Unchecked && ![g.tag() for g in groups(s.board)].contains(t) && !s.picks.contains(.Image(t)) { continue }
                 draw_pick(s, here, .Image(t), mut v)
             }
         }
@@ -103,24 +101,31 @@ priv fn draw_group(name: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) ->
     v.el("fieldset") { v => v.el("legend") { v => v.text(name) }; body(mut v) }
 }
 
-priv fn draw_pick(s: State, here: Option<App>, p: Pick, mut v: web.View<Msg>) {
+priv fn draw_pick(s: State, here: Option<Group>, p: Pick, mut v: web.View<Msg>) {
     let (key, text, icon) = match p {
         .Health(h) => ("health-${h.class()}", h.label(), h.icon())
         .Image(t) => ("image-${t.class()}", t.label(), t.icon())
         .Space(space) => ("in-$space", space.clone(), SPACE)
         .Kind(.Entry) => ("kind-entry", "Ingresses", ENTRY)
         .Kind(.Service) => ("kind-service", "Services", SERVICE)
-        .Kind(.Workload) => ("kind-workload", if here is .Some(a) { a.kind.clone() } else { "" }, DEPLOY)
-        .Kind(.Set) => ("kind-set", if here is .Some(a) { "${a.set_kind()}s" } else { "" }, SET)
+        .Kind(.Workload) => ("kind-workload", if here is .Some(g) { if g.apps.len() == 1 { g.kind() } else { same(g, { a => "${a.kind}s" }, "Workloads") } } else { "" }, DEPLOY)
+        .Kind(.Set) => ("kind-set", if here is .Some(g) { same(g, { a => "${a.set_kind()}s" }, "Revisions") } else { "" }, SET)
         .Kind(.Pod) => ("kind-pod", "Pods", POD)
     }
-    let (on, fit) = if here is .Some(a) { (s.parts.contains(p), count_parts(a, [p.clone()])) } else { (s.picks.contains(p), [1u64 for a in s.board.apps if fits(a, p)].len()) }
+    let (on, fit) = if here is .Some(g) { (s.parts.contains(p), count_parts(g, [p.clone()])) } else { (s.picks.contains(p), [1u64 for g in groups(s.board) if fits(g, p)].len()) }
     v.label { v =>
         v.checkbox(key, "", on) { on => .Picked(p.clone(), on) }
         draw_icon(icon, mut v)
         v.span(class: "text") { v => v.text(text) }
         v.span(class: "number") { v => v.text("$fit") }
     }
+}
+
+/// What to call something in all workloads of an application, if they agree on it.
+priv fn same(g: Group, name: (App) -> str, otherwise: str) -> str {
+    let out = name(g.apps[0])
+    for a in g.apps { if name(a) != out { return otherwise.clone() } }
+    out
 }
 
 // The same on all pages
@@ -148,13 +153,14 @@ priv fn draw_trail(space: str, mut v: web.View<Msg>) {
     }
 }
 
-// All workloads
+// All applications
 
 priv fn draw_all(s: State, mut v: web.View<Msg>) {
     let b = s.board
     let apps = listed(s)
-    let fewer = apps.len() != b.apps.len()
-    let filtered = "${apps.len()} of ${b.apps.len()}"
+    let all = groups(b).len()
+    let fewer = apps.len() != all
+    let filtered = "${apps.len()} of $all"
     let space = space_of(s.route)
     v.header(class: "top") { v =>
         if !space.is_empty() { draw_trail("", mut v) }
@@ -190,28 +196,29 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
             }
             return
         }
-        v.ul(key: "apps", class: "cards", role: "list") { v => v.each(apps, { a => "${a.space}/${a.id()}" }) { a, v => v.li { v => draw_card(a, b.now, mut v) } } }
+        v.ul(key: "apps", class: "cards", role: "list") { v => v.each(apps, { g => "${g.space}/${g.id}" }) { g, v => v.li { v => draw_card(g, b.now, mut v) } } }
     }
 }
 
 /// Its colour tells the health, and nothing more: what is wrong stands on the page it opens.
-priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
+priv fn draw_card(g: Group, now: i64, mut v: web.View<Msg>) {
+    let images = g.images()
     v.el("article", class: "card") { v =>
-        v.class(a.health.class())
+        v.class(g.health().class())
         v.header { v =>
-            v.h2 { v => v.link_to(Route.One { space: a.space.clone(), name: a.id() }) { v => v.text(a.name) } }
-            v.p(class: "hidden") { v => v.text(a.health.label()) }
+            v.h2 { v => v.link_to(g.route()) { v => v.text(g.name) } }
+            v.p(class: "hidden") { v => v.text(g.health().label()) }
         }
         v.dl { v =>
-            if !a.images.is_empty() { fact("Image status", mut v) { v => draw_tag(tag_of(a), mut v) } }
+            if !images.is_empty() { fact("Image status", mut v) { v => draw_tag(g.tag(), mut v) } }
             fact("Image", mut v) { v =>
-                if a.images.is_empty() { v.text("None to follow"); return }
-                v.code { v => draw_path(short_image(a.images[0].image), mut v) }
-                if a.images.len() != 1 { v.text(" and ${a.images.len() - 1} more") }
+                if images.is_empty() { v.text("None to follow"); return }
+                v.code { v => draw_path(short_image(images[0].image), mut v) }
+                if images.len() != 1 { v.text(" and ${images.len() - 1} more") }
             }
-            fact("Rollout", mut v) { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
-            fact("Kind", mut v) { v => v.text(a.kind) }
-            fact("Namespace", mut v) { v => v.text(a.space) }
+            fact("Rollout", mut v) { v => if g.at_last() == 0 { v.text("None yet") } else { draw_time(g.at_last(), now, mut v) } }
+            fact("Kind", mut v) { v => v.text(g.kind()) }
+            fact("Namespace", mut v) { v => v.text(g.space) }
         }
     }
 }

@@ -25,6 +25,8 @@ pub layer Inventory.Live(move base: str, move token_path: str): Inventory needs 
 
 /// The page shows this many rollouts of a workload. Kubernetes keeps 10 old ones by default.
 priv const ROLLOUTS: u64 = 11
+/// Helm puts it on all that it installs.
+priv const RELEASE: str = "meta.helm.sh/release-name"
 priv const REVISION: str = "deployment.kubernetes.io/revision"
 /// On the pods of StatefulSets and DaemonSets.
 priv const POD_REVISION: str = "controller-revision-hash"
@@ -163,6 +165,7 @@ priv fn apps_of(owners: Vec<(molt.Kind, Vec<Running>)>, past: Past, now: i64, tr
             space: w.metadata.r#namespace.clone()
             kind: pair.0.name()
             name: w.metadata.name.clone()
+            release: w.metadata.annotations.lookup(RELEASE) ?? ""
             policy
             images
             health: health_of(pair.0, w, pods, rollouts, now)
@@ -175,7 +178,7 @@ priv fn apps_of(owners: Vec<(molt.Kind, Vec<Running>)>, past: Past, now: i64, tr
             entries
         })
     } }
-    out.sort_by({ (a: molt.ui.App, b: molt.ui.App) -> Ordering => a.id().cmp(b.id()) })
+    out.sort_by({ (a: molt.ui.App, b: molt.ui.App) -> Ordering => a.item().cmp(b.item()) })
     out
 }
 

@@ -1,4 +1,4 @@
-/// What a board means for the people who look at it: what to show, how each workload does, and why.
+/// What a board means for the people who look at it: what to show, how each application does, and why.
 namespace molt.ui
 
 /// How the last check of a workload's images went.
@@ -9,7 +9,7 @@ pub fn tag_of(a: App) -> Tag {
     if !a.problem.is_empty() { .Failed } else if a.checked == 0 { .Unchecked } else { .Current }
 }
 
-/// What the tree of a workload is made of.
+/// What the tree of an application is made of.
 @derive(Copy, Eq, Show, web.Wire)
 pub enum Kind { Entry, Service, Workload, Set, Pod }
 
@@ -17,8 +17,8 @@ pub enum Kind { Entry, Service, Workload, Set, Pod }
 @derive(Eq, Show, web.Wire)
 pub enum Pick { Health(Health), Image(Tag), Space(str), Kind(Kind) }
 
-pub fn fits(a: App, p: Pick) -> bool {
-    match p { .Health(h) => a.health == h, .Image(t) => tag_of(a) == t, .Space(space) => a.space == space, .Kind(_) => false }
+pub fn fits(g: Group, p: Pick) -> bool {
+    match p { .Health(h) => g.health() == h, .Image(t) => g.tag() == t, .Space(space) => g.space == space, .Kind(_) => false }
 }
 /// An address and a Service have no health of their own.
 pub fn part_fits(h: Option<Health>, k: Kind, p: Pick) -> bool { match p { .Health(x) => h == .Some(x), .Kind(x) => x == k, _ => false } }
@@ -33,10 +33,11 @@ priv fn passes(picks: Vec<Pick>, fit: (Pick) -> bool) -> bool {
     true
 }
 
-pub fn shown(a: App, picks: Vec<Pick>, query: str) -> bool {
-    if !passes(picks, { p => fits(a, p) }) { return false }
-    let text = "${a.space}/${a.name} ${a.kind}"
-    for i in a.images { text.push(" ${i.image}") }
+pub fn shown(g: Group, picks: Vec<Pick>, query: str) -> bool {
+    if !passes(picks, { p => fits(g, p) }) { return false }
+    let text = "${g.space}/${g.name}"
+    for a in g.apps { text.push(" ${a.name} ${a.kind}") }
+    for i in g.images() { text.push(" ${i.image}") }
     std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(query.trim()))
 }
 
@@ -45,15 +46,15 @@ priv fn alike(a: Pick, b: Pick) -> bool {
 }
 
 /// Whether someone has to do something.
-pub fn App.bad(a: App) -> bool { a.health == .Failing || tag_of(a) == .Failed }
+pub fn Group.bad(g: Group) -> bool { g.health() == .Failing || g.tag() == .Failed }
 
 /// Broken ones first, then those that can't be checked. The others keep their order, so that nothing
 /// jumps during a rollout.
-pub fn listed(s: State) -> Vec<App> {
-    let all = [a.clone() for a in s.board.apps if shown(a, s.picks, s.query)]
-    let out = [a.clone() for a in all if a.health == .Failing]
-    for a in all { if a.health != .Failing && a.bad() { out.push(a.clone()) } }
-    for a in all { if !a.bad() { out.push(a.clone()) } }
+pub fn listed(s: State) -> Vec<Group> {
+    let all = [g.clone() for g in groups(s.board) if shown(g, s.picks, s.query)]
+    let out = [g.clone() for g in all if g.health() == .Failing]
+    for g in all { if g.health() != .Failing && g.bad() { out.push(g.clone()) } }
+    for g in all { if !g.bad() { out.push(g.clone()) } }
     out
 }
 
@@ -64,13 +65,16 @@ pub fn running(a: App) -> Vec<Rollout> {
     out
 }
 /// How many parts of a tree fit the picks.
-pub fn count_parts(a: App, picks: Vec<Pick>) -> u64 {
-    let n: u64 = if chosen(picks, .Some(a.health), .Workload) { 1 } else { 0 }
-    if chosen(picks, .None, .Entry) { n += a.entries.len() }
-    if chosen(picks, .None, .Service) { n += a.services.len() }
-    for r in running(a) {
-        if chosen(picks, .Some(r.health()), .Set) { n += 1 }
-        for pod in r.pods { if chosen(picks, .Some(pod.health()), .Pod) { n += 1 } }
+pub fn count_parts(g: Group, picks: Vec<Pick>) -> u64 {
+    let n: u64 = 0
+    if chosen(picks, .None, .Entry) { n += g.entries.len() }
+    if chosen(picks, .None, .Service) { n += g.services.len() }
+    for a in g.apps {
+        if chosen(picks, .Some(a.health), .Workload) { n += 1 }
+        for r in running(a) {
+            if chosen(picks, .Some(r.health()), .Set) { n += 1 }
+            for pod in r.pods { if chosen(picks, .Some(pod.health()), .Pod) { n += 1 } }
+        }
     }
     n
 }

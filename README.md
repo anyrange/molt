@@ -25,7 +25,7 @@ namespaces:               # must already exist
 Install the chart and view logs:
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.4.0/molt-0.4.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.5.0/molt-0.5.0.tgz \
   -n molt --create-namespace -f values.yaml
 kubectl -n molt logs deploy/molt
 ```
@@ -117,7 +117,7 @@ The port is open only inside the cluster. To reach it from outside, make an Ingr
 
 ## Web page
 
-An optional read-only web page is off by default; turn it on with `ui.enabled: true`. It shows the workloads molt follows, their rollouts, pods, what leads to them (Services, Ingresses, HTTPRoutes), and registry problems. It updates live and has no buttons that change the cluster.
+An optional read-only web page is off by default; turn it on with `ui.enabled: true`. It shows the workloads molt follows, their rollouts, pods, what leads to them (Services, Ingresses, HTTPRoutes), and registry problems. The workloads of one Helm release show as one application. It updates live and has no buttons that change the cluster.
 
 With the page off, molt uses an image with no page in it, opens no port unless you turn on the webhook, and has no extra access rights. With it on, the chart uses the image tag ending in `-ui`, and molt may also list ReplicaSets, ControllerRevisions, pods, Services, Ingresses, and HTTPRoutes in the watched namespaces.
 

@@ -37,6 +37,8 @@ test "the page follows the stream, and says when it lost it" {
     assert t.state().link == .Live
 }
 
+priv fn alone(a: App) -> Group { groups(Board { apps: [a.clone()] })[0].clone() }
+
 priv fn listens(s: State) -> bool {
     let sub = web.Subs.new<Msg>()
     listen(s, mut sub)
@@ -76,7 +78,7 @@ test "broken ones come first, then those that can't be checked" {
 }
 
 test "filters of one kind widen, and those of different kinds narrow" {
-    let a = App { space: "shop", name: "store", health: .Failing, checked: 1 }
+    let a = alone(App { space: "shop", name: "store", health: .Failing, checked: 1 })
     assert shown(a, [.Health(.Ready), .Health(.Failing)], "")
     assert shown(a, [.Health(.Failing), .Image(.Current), .Space("shop")], "")
     assert !shown(a, [.Health(.Failing), .Space("tools")], "") && !shown(a, [.Image(.Failed)], "")
@@ -93,7 +95,7 @@ test "a revision shows what it replaced, where both are known" {
 }
 
 test "the search looks at names, namespaces and images" {
-    let a = App { space: "shop", name: "Store", images: [Tagged { image: "ghcr.io/acme/web:main" }] }
+    let a = alone(App { space: "shop", name: "Store", images: [Tagged { image: "ghcr.io/acme/web:main" }] })
     assert shown(a, [], "") && shown(a, [], " store ") && shown(a, [], "ACME/web") && shown(a, [], "shop/") && !shown(a, [], "other")
     assert short_image("ghcr.io/acme/web:main") == "acme/web:main" && short_image("localhost:5000/web") == "web"
     assert short_image("acme/web:main") == "acme/web:main" && short_image("web") == "web"
@@ -161,7 +163,7 @@ test "what is wrong stands in the details, and not on the page" {
     p.board.apps[0].rollouts[0].pods[0].status = "CrashLoopBackOff"
     let t = web.TestApp.new(app(), p)?
     assert !t.render_html().contains("keeps crashing") && !t.render_html().contains("refused") && t.render_html().contains("Why?")
-    t.emit_route("/apps/s/web/details")
+    t.emit_route("/apps/s/web/deployment~web")
     assert t.render_html().contains("keeps crashing") && t.render_html().contains("refused")
     t.emit_route("/apps/s/web/web-3-a")
     assert t.render_html().contains("keeps crashing") && !t.render_html().contains("refused")
@@ -179,7 +181,7 @@ test "the tree has what leads to the Deployment, with its details" {
     t.emit_route("/apps/s/web/service~web")
     assert t.render_html().contains("80, 443")
     // They have no health, so a filter for it leaves them out.
-    assert count_parts(t.state().board.apps[0], [.Kind(.Entry)]) == 1 && count_parts(t.state().board.apps[0], [.Health(.Ready), .Kind(.Service)]) == 0
+    assert count_parts(groups(t.state().board)[0], [.Kind(.Entry)]) == 1 && count_parts(groups(t.state().board)[0], [.Health(.Ready), .Kind(.Service)]) == 0
 }
 
 priv fn seen(html: str, part: str, times: u64) {
@@ -278,7 +280,7 @@ test "on the page of a Deployment the filters narrow its tree" {
     let b = board("web")
     b.apps[0].rollouts = [Rollout { set: "web-3", revision: 3, pods }]
     let t = web.TestApp.new(app(), Props { board: b.clone(), route: .One { space: "s", name: "web" } })?
-    assert count_parts(b.apps[0], []) == 5 && count_parts(b.apps[0], [.Health(.Ready)]) == 3
+    assert count_parts(groups(b)[0], []) == 5 && count_parts(groups(b)[0], [.Health(.Ready)]) == 3
     t.send(.Picked(.Health(.Ready), true))
     t.send(.Picked(.Kind(.Pod), true))
     let html = t.render_html()
@@ -303,7 +305,7 @@ test "a card tells the health by its colour, and in words to those who hear it" 
 
 test "the tab says first what the page is about" {
     assert title(.All) == "Applications - Molt" && title(.Space { space: "shop" }) == "shop - Molt"
-    assert title(.One { space: "shop", name: "web" }) == "web - Molt" && title(.Item { space: "shop", name: "web", item: DETAILS }) == "web - Molt"
+    assert title(.One { space: "shop", name: "web" }) == "web - Molt" && title(.Item { space: "shop", name: "web", item: "deployment~web" }) == "web - Molt"
     assert title(.Item { space: "shop", name: "web", item: "web-1-a" }) == "web-1-a - web - Molt" && title(.Item { space: "shop", name: "web", item: service_item("front") }) == "front - web - Molt"
 }
 
@@ -318,13 +320,71 @@ test "a StatefulSet and a Deployment of the same name have pages of their own" {
     let html = t.render_html()
     assert html.contains(">db</h1>") && html.contains("3 of 3 ready, 1 old") && html.contains("Kept by partition 1") && !html.contains("Being replaced")
     assert html.contains("ControllerRevisions") && !html.contains("ReplicaSet")
-    t.emit_route("/apps/s/statefulset~db/details")
+    t.emit_route("/apps/s/statefulset~db/statefulset~db")
     assert t.render_html().contains("minor") && t.render_html().contains("which molt leaves alone")
     t.emit_route("/apps/s/statefulset~db/db-a")
     assert t.render_html().contains("Close details") && t.render_html().contains("ControllerRevision")
     assert title(.One { space: "s", name: "statefulset~db" }) == "db - Molt" && title(.Item { space: "s", name: "statefulset~db", item: "db-0" }) == "db-0 - db - Molt"
     t.emit_route("/apps/s/db")
     assert !t.render_html().contains("db-2")
+}
+
+/// A release with two Deployments behind one address, next to a workload of its own.
+priv fn release() -> Board {
+    let b = board("lone")
+    for name in ["shop-bot", "shop-web"] {
+        let a = App { space: "s", name: name.clone(), release: "shop", ready: 1, wanted: 1, checked: 50, images: [Tagged { image: "$name:main", digest: "sha256:$name" }] }
+        a.rollouts = [Rollout { set: "$name-1", revision: 1, at: if name == "shop-bot" { 20 } else { 10 }, pods: [Pod { name: "$name-1-a", status: "Running", ready: true }] }]
+        a.services = [Service { name: name.clone() }, Service { name: "both" }]
+        a.entries = [Entry { name: "site", kind: "HTTPRoute", ways: [Way { path: "/$name", service: name.clone() }, Way { path: "/", service: "both" }] }]
+        b.apps.push(a)
+    }
+    b
+}
+
+test "the workloads of a Helm release are one application" {
+    let b = release()
+    let all = groups(b)
+    assert [g.id.clone() for g in all] == ["lone", "shop"]
+    assert all[1].kind() == "2 Deployments" && all[1].at_last() == 20
+    // What both have is there once, with all that it leads to.
+    assert [s.name.clone() for s in all[1].services] == ["shop-bot", "both", "shop-web"]
+    assert all[1].entries.len() == 1 && [w.path.clone() for w in all[1].entries[0].ways] == ["/shop-bot", "/", "/shop-web"]
+
+    let t = web.TestApp.new(app(), Props { board: b })?
+    assert t.render_html().contains("/apps/s/shop\"") && !t.render_html().contains("/apps/s/shop-web")
+    t.send(.Searched("shop-web"))
+    assert [g.id.clone() for g in listed(t.state())] == ["shop"]
+    t.emit_route("/apps/s/shop")
+    let html = t.render_html()
+    for part in ["deployment~shop-web", "deployment~shop-bot", "shop-web-1", "shop-bot-1-a", "service~both", "route~site"] { assert html.contains("/apps/s/shop/$part\"") }
+    assert html.contains("2 of 2 ready")
+    t.emit_route("/apps/s/shop/shop-bot-1-a")
+    assert t.render_html().contains("logs shop-bot-1-a")
+    t.emit_route("/apps/s/shop/service~both")
+    assert t.render_html().contains("2 of 2 pods ready")
+}
+
+test "an application is as healthy as its worst workload, and says which one it is" {
+    let b = release()
+    b.apps[2].health = .Stopped
+    assert groups(b)[1].health() == .Ready
+    b.apps[1].health = .Rolling
+    assert groups(b)[1].health() == .Rolling
+    b.apps[2].health = .Failing
+    b.apps[1].problem = "x"
+    let g = groups(b)[1].clone()
+    assert g.health() == .Failing && g.tag() == .Failed
+    let html = web.TestApp.new(app(), Props { board: b, route: .One { space: "s", name: "shop" } })?.render_html()
+    // Each reason leads to the workload it is about.
+    assert html.contains("Why shop-web is unhealthy") && html.contains("check shop-bot\"")
+}
+
+test "a release and a Deployment outside it can have the same name" {
+    let b = release()
+    b.apps.push(App { space: "s", name: "shop" })
+    b.apps.push(App { space: "other", name: "shop-web", release: "shop" })
+    assert ["${g.space}/${g.id}" for g in groups(b)] == ["s/lone", "s/deployment~shop", "s/shop", "other/shop"]
 }
 
 test "the login shows a short command" {
