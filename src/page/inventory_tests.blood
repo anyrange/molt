@@ -1,6 +1,6 @@
 namespace molt.page
 
-priv const APP: str = r#"{"metadata":{"name":"app","namespace":"n","uid":"d","generation":3,"annotations":{"molt/policy":"force","molt/deployed":"a:1@sha256:new","deployment.kubernetes.io/revision":"4"}},
+priv const APP: str = r#"{"metadata":{"name":"app","namespace":"n","uid":"d","generation":3,"annotations":{"molt/policy":"force","molt/deployed":"a:1@sha256:new","meta.helm.sh/release-name":"suite","deployment.kubernetes.io/revision":"4"}},
     "spec":{"replicas":2,"template":{"spec":{"containers":[{"image":"a:1","imagePullPolicy":"Always"},{"image":"side:1","imagePullPolicy":"IfNotPresent"}]}}},
     "status":{"observedGeneration":3,"replicas":2,"updatedReplicas":2,"readyReplicas":2,"conditions":[{"reason":"MinimumReplicasAvailable"},{"reason":"NewReplicaSetAvailable"}]}}"#
 
@@ -26,7 +26,7 @@ test "rollouts come from ReplicaSets, and only molt's own have its name on them"
     let apps = read(APP, sets, [])?
     assert apps.len() == 1
     let a = apps[0]
-    assert a.space == "n" && a.name == "app" && a.ready == 2 && a.wanted == 2 && a.health == .Ready
+    assert a.space == "n" && a.name == "app" && a.release == "suite" && a.ready == 2 && a.wanted == 2 && a.health == .Ready
     assert a.images == [molt.ui.Tagged { image: "a:1", digest: "sha256:new" }]
     assert [r.revision for r in a.rollouts] == [4, 3, 2, 1]
     assert [r.by_molt for r in a.rollouts] == [true, false, true, false]
@@ -130,7 +130,7 @@ test "rollouts of a StatefulSet and a DaemonSet come from their revisions" {
     for c in [(molt.Kind.StatefulSet, "db-"), (molt.Kind.DaemonSet, "")] {
         let pods: Vec<PodItem> = [pod_with("db-1", "${c.1}new", true)?, pod_with("db-0", "${c.1}new", true)?, pod_with("db-2", "${c.1}old", true)?, pod_with("db-3", "", true)?]
         let a = apps_of([(c.0, [w.clone()])], Past { revisions: revisions.clone(), pods }, 0, Traffic {})[0].clone()
-        assert a.kind == c.0.name() && a.policy == "minor" && a.id() == "${std.text.ascii_lower_str(a.kind)}~db"
+        assert a.kind == c.0.name() && a.policy == "minor" && a.item() == "${std.text.ascii_lower_str(a.kind)}~db"
         // Not the sidecar, whose tag is no version.
         assert a.images == [molt.ui.Tagged { image: "db:1.3.0", digest: "sha256:new" }]
         assert [r.set.clone() for r in a.rollouts] == ["db-new", "db-old"]

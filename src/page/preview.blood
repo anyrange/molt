@@ -18,6 +18,7 @@ priv struct Fake {
     space: str
     kind: molt.Kind = .Deployment
     name: str
+    release: str = ""
     images: Vec<str>
     policy: str = "force"
     replicas: u64
@@ -36,6 +37,8 @@ priv fn cluster(now: i64, strain: bool) -> Vec<Fake> {
         Fake { space: "shop", name: "checkout-api", images: ["ghcr.io/acme/checkout-migrations:main", "ghcr.io/acme/checkout-api:main"], replicas: 2 }
         Fake { space: "shop", name: "recommendations-nightly-batch-scheduler", images: ["registry.internal.acme.example:5000/data-platform/recommendations/scheduler:nightly"], replicas: 1 }
         Fake { space: "shop", name: "search", images: ["ghcr.io/acme/search:edge"], replicas: 2 }
+        Fake { space: "shop", name: "inbox-server", release: "inbox", images: ["ghcr.io/acme/inbox-server:main"], replicas: 2 }
+        Fake { space: "shop", name: "inbox-bot", release: "inbox", images: ["ghcr.io/acme/inbox-bot:main"], replicas: 1 }
         Fake { space: "tools", name: "docs", images: ["docker.io/acme/docs:latest"], replicas: 1 }
         Fake { space: "tools", name: "load-test", images: ["ghcr.io/acme/load-test:latest"], replicas: 0 }
         Fake { space: "shop", kind: .StatefulSet, name: "orders-db", images: ["ghcr.io/acme/orders-db:1.4.2"], policy: "minor", replicas: 3 }
@@ -148,6 +151,7 @@ priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
         space: a.space.clone()
         kind: a.kind.name()
         name: a.name.clone()
+        release: a.release.clone()
         policy: a.policy.clone()
         images: rollouts[0].images.clone()
         health: if a.replicas == 0 { .Stopped } else if crashing || homeless { .Failing } else if up < a.replicas { .Rolling } else { .Ready }
@@ -162,7 +166,7 @@ priv fn look_at(a: Fake, now: i64) -> molt.ui.App {
 }
 /// How much of a way there is to it from outside: none, a Service, or also an address.
 priv fn doors(name: str) -> u64 {
-    match name { "storefront" | "checkout-api" | "docs" => 2, "search" | "load-test" => 1, _ => 0 }
+    match name { "storefront" | "checkout-api" | "inbox-server" | "docs" => 2, "inbox-bot" | "search" | "load-test" => 1, _ => 0 }
 }
 
 priv fn pod(of: molt.ui.Rollout, n: u64, status: str) -> molt.ui.Pod {
