@@ -3,7 +3,7 @@ namespace molt.ui
 priv fn heading_id() -> web.Id { web.Id.root().child("heading") }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    draw_side(s, mut v)
+    if s.route != .Settings { draw_side(s, mut v) }
     v.main(class: s.theme) { v =>
         match s.route {
             .Settings => draw_settings(s, mut v)
@@ -25,21 +25,18 @@ priv const TAGS: [Tag; 3] = [.Current, .Failed, .Unchecked]
 priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
         v.link("/", class: "brand", label: "molt, all applications") { v => v.strong { v => v.text("molt") }; if !s.board.version.is_empty() { v.span { v => v.text("v${s.board.version}") } } }
-        if s.route != .Settings && !s.board.apps.is_empty() {
+        if !s.board.apps.is_empty() {
             let here: Option<App> = .None
             for a in s.board.apps { if owner(s.route) == .Some(Route.One { space: a.space.clone(), name: a.id() }) { here = .Some(a.clone()) } }
             draw_filters(s, here, mut v)
         }
-        v.link_to(Route.Settings, class: "settings-link") { v =>
-            if s.route == .Settings { v.aria(.Current("page")) }
-            v.text("Settings")
-        }
+        v.link_to(Route.Settings, class: "settings-link") { v => v.text("Settings") }
     }
 }
 
 priv fn draw_settings(s: State, mut v: web.View<Msg>) {
-    v.header(class: "top") { v =>
-        draw_trail("", mut v)
+    v.header(class: "settings-header") { v =>
+        v.link_to(Route.All, class: "back") { v => v.text("← Back to applications") }
         v.el("h1", key: "heading", tab: .Skip) { v => v.text("Settings") }
     }
     v.div(key: "preferences", class: "settings") { v =>

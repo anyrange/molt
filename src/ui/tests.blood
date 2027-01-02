@@ -336,7 +336,9 @@ test "settings have their own page even when there are no filters" {
     let home = web.TestApp.new(app(), Props {})?
     assert home.render_html().contains("/settings") && !home.render_html().contains("Log out")
     let t = web.TestApp.new(app(), Props { user: "admin", route: .Settings })?
-    assert t.render_html().contains("admin") && t.state().theme == "system"
+    let html = t.render_html()
+    assert html.contains("Back to applications") && !html.contains("Breadcrumbs") && !html.contains("settings-link")
+    assert html.contains("admin") && t.state().theme == "system"
     assert t.click("preferences/dark") && t.state().theme == "dark"
     assert t.click("preferences/system") && t.state().theme == "system"
     assert t.submit("preferences/leave", [])

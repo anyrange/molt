@@ -95,11 +95,18 @@ legend { margin: 0 12px 4px; }
 
 .settings button { border: 0; background: none; }
 .settings-link { display: flex; align-items: center; border-radius: 6px; flex: none; margin: auto 0 12px; min-height: 40px; padding: 0 12px; text-align: left; color: var(--soft); }
-.settings-link[aria-current], .settings-link:hover, .settings button:hover { background: var(--fill); color: var(--ink); }
+.settings-link:hover, .settings button:hover { background: var(--fill); color: var(--ink); }
 
 :root:has(main.light) { color-scheme: light; }
 :root:has(main.dark) { color-scheme: dark; }
-.settings { width: min(100%, 680px); padding: 0 var(--gap) var(--gap); }
+main:has(> .settings) { grid-column: 1 / -1; margin: 0; min-height: 100dvh; border-radius: 0; }
+main:has(> .settings)::after { content: none; }
+.settings-header, .settings { width: min(100%, 680px); margin-inline: auto; padding-inline: var(--gap); }
+.settings-header { padding-top: var(--gap); }
+.settings-header .back { display: inline-flex; align-items: center; min-height: 44px; color: var(--soft); }
+.settings-header .back:hover { color: var(--ink); }
+.settings-header h1 { margin: var(--gap) 0 16px; font-size: 24px; line-height: 32px; font-weight: 600; }
+.settings { padding-bottom: var(--gap); }
 .setting { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-block: 1px solid var(--line); }
 .settings h2 { margin: 12px 0 8px; color: var(--soft); font-size: 14px; }
 .setting + h2 { margin-top: 28px; }
