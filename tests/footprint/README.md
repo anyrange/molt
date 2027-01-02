@@ -38,11 +38,13 @@ run. A real installation with pods, history and active viewers can use more.
 tests/footprint/memory.sh --context my-test-cluster --seconds 120
 ```
 
-This read-only check takes a named kubectl context and reads pod metrics.
+This read-only check takes a named kubectl context and reads pod metrics for 75 seconds by default (needs `nodes/proxy`, or falls back to metrics-server, which can miss short spikes).
 It checks a 32 MiB median working set and a 64 MiB peak budget. It requires
-at least 20 watched workloads and 200 namespace resources. The count is a
+at least 20 watched workloads and 200 namespace resources; with fewer, it prints
+the numbers and exits with 2. The count is a
 rough indication of scale, including resources that molt doesn't manage.
-Use a representative test namespace. Without a kernel high-water mark, the
+Use a representative test namespace, and keep the web page open when `ui.enabled`
+is true to include its live streams. Without a kernel high-water mark, the
 reported peak can miss short spikes. Working set and process RSS measure
 different things. Neither is a promise about other workloads or architectures.
 
