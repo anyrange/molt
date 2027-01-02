@@ -1,5 +1,5 @@
 {{- if .Values.ui.enabled }}
-# For the Ingress, and a lasting name for `kubectl port-forward`. Without `ui.host`, other pods get no
+# For the Ingress or HTTPRoute, and a lasting name for `kubectl port-forward`. Without `ui.host`, other pods get no
 # answer here: molt then listens only on its pod's loopback, where a port-forward arrives.
 apiVersion: v1
 kind: Service

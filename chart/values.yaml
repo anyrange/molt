@@ -29,13 +29,19 @@ ui:
   # `helm template`, each run would make another password.
   existingSecret: ""
   # The name of the page on your network or the internet, like molt.example.com. It makes an Ingress,
-  # and lets other pods connect to the page. The page only works there over HTTPS.
+  # or an HTTPRoute if `httpRoute` is set, and lets other pods connect to the page. The page only works there over HTTPS.
   host: ""
   ingress:
     className: ""
     annotations: {}
     # A TLS secret in molt's own namespace, if the Ingress controller has no certificate by itself.
     tlsSecret: ""
+  # With Gateway API: the Gateways that serve the page. With any here, the chart makes an HTTPRoute and
+  # no Ingress. HTTPS is up to the Gateway.
+  httpRoute:
+    parentRefs: []
+    # - name: my-gateway
+    #   namespace: my-gateway-namespace
 
 # Lets a registry or a CI job tell molt that it pushed something, so that molt looks right away and not
 # only at the next poll. This opens port 8081 to the cluster, as the Service <release>-webhook. Anything
