@@ -1,10 +1,12 @@
 # Git applications
 
-A source is a directory in a GitHub.com repository and a namespace that already exists.
-molt reads the branch, reads the files at that exact commit and compares them with the cluster.
-It uses the GitHub API over HTTPS. It doesn't clone repositories or run commands from them.
+An application keeps a namespace in sync with a directory in a GitHub.com repository. molt reads the files through the GitHub API and compares them with the cluster. It never clones the repository or runs anything from it.
 
-Start with a preview in a test namespace.
+**Anyone who can push to the branch can deploy to the namespace**, including workloads that read its Secrets. Limit who can push, and keep molt in a namespace of its own.
+
+There are two ways to add an application: in the Helm values, or on the page.
+
+## Add it in values
 
 ```yaml
 namespaces:
@@ -15,37 +17,15 @@ sources:
     repo: example/storefront
     branch: main
     path: deploy/production
-    existingSecret: github-read
-    auto: false
-    selfHeal: false
-    prune: false
-ui:
-  enabled: true
-  controls: false
+    existingSecret: github-read   # only for private repositories
+    auto: false                   # review the differences first
 ```
 
-For a private repository, put a GitHub token with read access to the repository contents
-in the `token` key of the named Secret in molt's own namespace. Omit `existingSecret` for
-anonymous requests to public repositories. Sources with the same repository, branch and
-`existingSecret` share one branch check per poll. With a token, a check that finds nothing new
-doesn't count against GitHub's rate limit. Without one, it does, and GitHub allows 60 an hour for
-each IP address. A new revision needs a directory listing for each source, and one request per file
-in the directories that changed. Restart molt after rotating the Secret.
+For a private repository, create a Secret in molt's namespace with a GitHub token under the key `token`. The token only needs to read the repository's contents. Restart molt after changing it.
 
-molt also watches the supported kinds in the target namespaces, so it sees a manual change at once
-and not at the next poll. It reads only names and metadata for this. If a watch fails, molt logs it
-and compares everything at each poll until the watch works again.
-
-**Trust the repository as you would a person who can deploy into the namespace.**
-A workload can use service accounts and mount secrets in that namespace. Keep molt itself
-in a separate namespace. Restrict who can push to the branch, edit application ConfigMaps
-or change source annotations. Use one release per target namespace and a stable, unique
-source name. Changing the directory or repository under the same name changes what that
-source owns. Review the diff with pruning disabled first.
+Give each application a unique name of at most 53 characters and keep it: molt uses it to know which objects are its own. Only one molt release should manage a namespace.
 
 ## Add a repository on the page
-
-With this, you can also add, edit and remove repositories on the page, next to those in `sources`:
 
 ```yaml
 ui:
@@ -54,94 +34,67 @@ ui:
   repositories: true
 ```
 
-Choose **New app** above the list of applications. The form has the same parts as in Argo CD: **General** with the
-name and the sync policy, **Source** with the repository, revision and path, and **Destination** with a namespace
-from `namespaces`. A private repository also needs an access token, unless another app from this page already has
-one for it. molt reads the repository before it saves anything, and says what is wrong if it can't. The sync policy
-starts out as **Manual**: the app then shows what it would create, and **Sync now** deploys it.
+Click **New app** and fill in the form, which works like the one in Argo CD. A private repository needs an access token, unless another app added on the page already has one for it. molt reads the repository before saving and shows any error.
 
-**Edit** on the page of such an application changes everything but its name and namespace, also the token.
-**Remove** there makes molt forget it, and leaves what it deployed in the cluster. Applications from `sources`
-can only be changed in the values.
+New apps use **Manual** sync, so you can see what would change before you click **Sync now**.
+
+**Edit** changes everything except the name and namespace. **Remove** makes molt forget the app and leaves its objects in the cluster. Applications from `values.yaml` can only be changed there.
 
 Before you turn this on:
 
-- molt gets the right to create, change and delete workloads, Services, ConfigMaps and Ingresses in **all**
-  watched namespaces, and not only in those with a source. Whoever knows the page's password can deploy
-  anything there.
-- The repositories and their tokens are in the Secret `<release>-repositories` in molt's namespace. The page never
-  shows a token. molt may read and change only this one Secret, and Helm keeps it when you uninstall the
-  chart. Delete it yourself if you no longer need it.
-- If a namespace is no longer in `namespaces`, molt ignores its repositories and logs that.
+- molt can then create, change and delete workloads, Services, ConfigMaps and Ingresses in **all** namespaces you list. Anyone with the page's password can deploy there.
+- Repositories and tokens are stored in the Secret `<release>-repositories`. The page never shows a token.
+- If you stop listing a namespace, molt ignores the apps added for it and logs that.
 
-## Compare and sync
+## Sync
 
-Open the application in the dashboard, or look at its status directly.
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `auto` | `true` | Applies new commits by itself. When off, molt only shows the differences until you ask for a sync |
+| `selfHeal` | `false` | Undoes manual changes in the cluster, usually within a second. Needs `auto` |
+| `prune` | `false` | Deletes objects that were removed from Git |
+
+To sync now, use **Sync now** on the page (with `ui.controls`) or `kubectl`:
 
 ```sh
-kubectl -n shop get cm molt-sync-storefront -o yaml
 kubectl -n shop annotate cm molt-sync-storefront molt/request="$(date +%s)" --overwrite
 ```
 
-The second command requests a sync of the newest commit, which starts within about a second. With `ui.controls` enabled the
-**Sync now** button does the same thing. A failed sync retries on subsequent checks.
-The ConfigMap records the latest revision, last applied revision, the last ten distinct
-consecutive applied revisions with timestamps, a summary of changes and the object inventory.
-The diff names objects and field paths and omits values. A successful sync means the API
-accepted the changes. Workload health is shown separately.
+To stop automatic syncs for a while, pause them on the page or set `molt/paused: "true"` on the same ConfigMap. molt keeps comparing, and still syncs when you ask.
 
-- `auto` defaults to true and applies a new commit. With false, only an explicit request applies it.
-- `selfHeal` defaults to false. Enable it with `auto` to repair changes even at the same commit,
-  normally within a second. If something else keeps changing the same objects, molt stops after five
-  repairs and goes on at the next poll, or when someone asks for a sync. While the newest commit can't be read, it repairs to the last good one.
-- `prune` defaults to false. Removed objects remain visible as differences. When enabled,
-  a sync can delete previously tracked objects after the other writes succeed. A changed UID,
-  missing source marker, invalid file, failed fetch or empty directory prevents deletion.
-  A manual sync also honors this setting. Removing a source from Helm removes its status
-  ConfigMap and leaves the objects behind.
-- To roll back a Git change, revert it on the tracked branch. With automatic sync off,
-  inspect the result and request a sync.
+To roll back, revert the commit in Git.
 
-molt preflights all objects with Kubernetes dry runs. It creates missing objects and uses
-server-side apply for changes, taking ownership of declared fields on objects marked with
-the same `molt/source`. It checks the resource version before writing. Kubernetes doesn't
-provide a transaction across objects. A failure halfway through can leave some changes
-applied. Fix the error and let the next check finish the sync.
+The ConfigMap `molt-sync-<name>` holds the status, the differences and the last 10 commits applied. Differences list field names, never values.
 
-To stop automatic syncs and repairs for a while, such as during an incident, pause them on the page or set
-`molt/paused: "true"` on the status ConfigMap. molt still compares, and still syncs on request.
+### What to expect
+
+- molt checks every object with a dry run before it writes. Kubernetes can't change several objects at once, so a sync that fails halfway leaves some changes applied. molt tries again at the next check.
+- A sync never takes over or deletes an object that belongs to someone else.
+- molt deletes nothing if a file is invalid, the directory is empty or GitHub can't be read.
+- If something keeps undoing a repair, molt stops after 5 and waits for the next check.
+- **Synced** means the cluster matches Git. Whether the workloads are healthy is shown separately.
+- Removing an application from `values.yaml` leaves its objects in the cluster.
 
 ## Images
 
-Git owns images by default. On a Deployment, StatefulSet or DaemonSet, put these annotations
-in the manifest to let the registry choose versions for the workload instead.
+Git decides the images by default. To let molt update them from the registry instead, add this to the workload's manifest:
 
 ```yaml
 metadata:
   annotations:
     molt/image-owner: registry
     molt/policy: minor
-    molt/pin: "true"
 ```
 
-Git supplies the initial image. For an existing container with the same name and repository,
-molt carries the live image into both the comparison and the apply. This includes init
-containers. A new repository or an explicit digest in Git takes precedence. Change the
-owner back to `git` to have Git supply versions again. A registry pause stops image checks
-and leaves Git reconciliation active. Don't put molt's runtime annotations in Git.
+Git then sets only the first image. If you change the image's repository or set a digest in Git, Git wins. Use `molt/image-owner: git` to hand images back.
+
+See [Image updates](images.md) for the policies.
 
 ## Supported input and cost
 
-- Plain YAML or JSON directly inside the directory, including multi-document YAML. Use
-  `.yaml`, `.yml` or `.json`. No recursive traversal, aliases, custom tags, charts or overlays.
-  Render Helm or Kustomize to plain files before committing. Use simple file and directory
-  names with letters, digits, periods, underscores and hyphens.
-- Deployments, StatefulSets, DaemonSets, Services, ConfigMaps and networking.k8s.io/v1 Ingresses.
-  The configured namespace fills in missing namespaces. Cross-namespace, cluster-scoped
-  and unrecognized objects are rejected. Names starting with `molt-sync-` are reserved for status ConfigMaps.
-- Per source, up to 64 files, 512 KiB per file, 1 MiB total and 256 objects. The directory
-  must have fewer than 1,000 entries. Memory grows with the cached file contents. For many
-  sources measure with representative manifests before increasing the controller memory limit.
-- Each target namespace gets get/list/watch/create/patch for supported resources. Delete permission
-  is added there only if at least one source enables pruning. No CRDs, database, extra
-  containers or persistent volumes are required.
+- **Files**: plain `.yaml`, `.yml` and `.json` directly in the directory, without subdirectories, YAML aliases or custom tags. Render Helm charts and Kustomize overlays to plain files first.
+- **Kinds**: Deployment, StatefulSet, DaemonSet, Service, ConfigMap and Ingress, all in the application's own namespace.
+- **Names**: letters, digits, `.`, `_` and `-` for files and directories. ConfigMaps can't start with `molt-sync-`.
+- **Annotations**: manifests can't contain the ones [molt sets itself](images.md#annotations), or `molt/paused`.
+- **Size**: 64 files, 512 KiB per file, 1 MiB in total and 256 objects. The directory must have fewer than 1,000 entries.
+- **GitHub requests**: one per check for each branch, shared by applications with the same repository and token. With a token, checks that find nothing new are free. Without one they count, and GitHub allows 60 an hour per IP address, so use a token or a longer `interval`.
