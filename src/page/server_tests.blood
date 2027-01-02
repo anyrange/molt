@@ -51,7 +51,7 @@ priv fn post(server: http.TestServer, path: str, body: str, origin: str) -> http
     server.call(http.TestReq.post(path).host("localhost").header("Origin", origin).header("Content-Type", "application/x-www-form-urlencoded").body_text(body))
 }
 
-priv const PATHS: [str; 4] = ["/", "/apps/a", "/apps/a/storefront", "/apps/a/storefront/storefront"]
+priv const PATHS: [str; 5] = ["/", "/settings", "/apps/a", "/apps/a/storefront", "/apps/a/storefront/storefront"]
 
 test "the page's routes" {
     let old = Desk.new(watched())
@@ -93,6 +93,8 @@ test "the page's routes" {
         }
 
         let all = get(server, "/", "localhost:80", mine)
+        let settings = get(server, "/settings", "localhost", mine)
+        assert settings.status == 200 && settings.body_text()?.contains("admin") && settings.body_text()?.contains("Appearance")
         assert all.status == 200 && all.body_text()?.contains("storefront")
         // Nothing from other sites, and not inside one.
         assert (all.header("Content-Security-Policy") ?? "").contains("default-src 'none'")

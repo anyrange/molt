@@ -5,6 +5,8 @@ pub enum Route {
     @std.Default(default)
     @web.Route("/")
     All
+    @web.Route("/settings")
+    Settings
     /// The same list, with only one namespace.
     @web.Route("/apps/{space}")
     Space { space: str }
@@ -25,7 +27,7 @@ priv fn entry_item(e: Entry) -> str { "${if e.kind == "Ingress" { "ingress" } el
 /// The page of the same Deployment without details, or none for the list.
 priv fn owner(r: Route) -> Option<Route> {
     match r {
-        .All | .Space { .. } => .None
+        .All | .Settings | .Space { .. } => .None
         .One { space, name } | .Item { space, name, .. } => .Some(Route.One { space: space.clone(), name: name.clone() })
     }
 }
@@ -37,7 +39,7 @@ priv fn space_of(r: Route) -> str { match r { .Space { space } => space.clone(),
 priv fn item_of(r: Route) -> str { match r { .Item { item, .. } => item.clone(), _ => "" } }
 
 @derive(Eq, Show, Default, web.Wire)
-pub struct Props { pub board: Board = Board {}, pub route: Route = .All }
+pub struct Props { pub user: str = "", pub board: Board = Board {}, pub route: Route = .All }
 
 @derive(Copy, Eq, Show, Default, web.Wire)
 pub enum Link {
@@ -49,6 +51,8 @@ pub enum Link {
 
 @derive(Eq, Show, Default, web.Wire)
 pub struct State {
+    pub user: str = ""
+    pub theme: str = "system"
     pub board: Board = Board {}
     pub route: Route = .All
     pub link: Link = .Connecting
@@ -93,6 +97,8 @@ pub enum Msg {
     Forget
     Closed
     Shut
+    StoredTheme(Option<str>)
+    Theme(str)
     Leave
     Left
 }
@@ -103,6 +109,7 @@ priv const TOO_QUIET: u64 = 40
 
 pub fn app() -> web.App<State, Msg, Props> {
     web.App.from("molt", init, draw, on).listen(listen).on_mount { mut s, _env, mut c =>
+        c.storage_get("molt.theme")
         if s.route is .Item { .. } { c.show_modal(drawer_id()) }
     }
 }
@@ -111,7 +118,7 @@ pub fn init(move p: Props) -> State {
     let drawer = item_of(p.route)
     let linked = space_of(p.route)
     let picks: Vec<Pick> = if linked.is_empty() { [] } else { [Pick.Space(linked.clone())] }
-    State { board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks, parts: [], linked, query: "", zoom: 0, filtering: false, drawer, copying: "", copied: .None }
+    State { user: move p.user, board: move p.board, route: move p.route, link: .Connecting, quiet: 0, attempt: 0, hidden: false, picks, parts: [], linked, query: "", zoom: 0, filtering: false, drawer, copying: "", copied: .None }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
@@ -123,7 +130,8 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
         sub.events("live-${s.attempt}", LIVE, events: [BOARD.clone(), TIME.clone(), OUT.clone()]) { move e => .Heard(move e) }
         sub.every("tick", std.time.seconds(TICK.to_i64()), .Tick)
     }
-    if owner(s.route) is .None { sub.shortcut("/", .Find) }
+    if s.route != .Settings && owner(s.route) is .None { sub.shortcut("/", .Find) }
+    sub.storage("molt.theme") { move value => .StoredTheme(move value) }
     sub.responses { _, move _ => .Left }
     sub.clipboard("copy") { done => .Copied(done) }
     if !s.copying.is_empty() { sub.after("copied-${s.copying}", std.time.seconds(2), .Forget) }
@@ -138,6 +146,8 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if event is .Event { name, .. } { if name == OUT { c.reload(); return } }
             heard(mut s, move event)
         }
+        .StoredTheme(value) => if value is .Some(theme) && (theme == "light" || theme == "dark") { s.theme = theme.clone() }
+        .Theme(theme) => { s.theme = move theme; c.storage_set("molt.theme", s.theme) }
         .Leave => { let _ = c.fetch(web.Request.post("/logout")) }
         // All its pages also hear of it through their streams. This one may have lost that.
         .Left => c.reload()
@@ -213,7 +223,7 @@ priv fn went(mut s: State, move route: Route, mut c: web.Cmds<Msg>) {
             return
         }
     }
-    if owner(s.route) is .None {
+    if s.route != .Settings && owner(s.route) is .None {
         link(mut s)
         // Back to the card that someone came from, not to the top.
         if owner(from) is .Some(one) { c.focus_target(.Select("a[href=\"${web.Route.href(one)}\"]")); return }
@@ -239,6 +249,7 @@ priv fn heard(mut s: State, move event: web.StreamEvent) {
 /// The title of the tab, with what the page is about first.
 pub fn title(route: Route) -> str {
     let about = match route {
+        .Settings => "Settings"
         .All => "Applications"
         .Space { space } => space.clone()
         .One { name, .. } => name.clone()

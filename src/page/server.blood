@@ -133,6 +133,7 @@ priv const SPACE: u32 = 5
 priv const LOGIN: u32 = 6
 priv const LOGOUT: u32 = 7
 priv const LOGIN_PAGE: u32 = 8
+priv const SETTINGS: u32 = 9
 
 pub struct Site {
     /// The name the page also answers to, over HTTPS, or empty.
@@ -146,6 +147,7 @@ pub struct Site {
 pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, move site: Site): http.Exchange needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ALL)?
+        b.add(.Get, "/settings", SETTINGS)?
         b.add(.Get, "/apps/{space}", SPACE)?
         b.add(.Get, "/apps/{space}/{name}", ONE)?
         b.add(.Get, "/apps/{space}/{name}/{item}", ITEM)?
@@ -187,11 +189,12 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
             let _ = http.SseHub.push_to(meta.conn_id, board_frame(view(desk, now())))
             return .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { max_queue_bytes: 1_048_576 } }
         }
-        Shared.with_mutex<Door, ()>(door) { d => known = d.knows(token, at) }
+        let user = ""
+        Shared.with_mutex<Door, ()>(door) { d => if d.knows(token, at) { known = true; user = d.username() } }
         let route = web.Route.parse<molt.ui.Route>(std.text.from_utf8_lossy(req.path())) ?? molt.ui.Route.All
         if meta.route_id == LOGIN_PAGE { return .Reply(move_on("/", "")) }
         if !known { return .Reply(login_page(401, molt.ui.Login { to: web.Route.href(route), command })) }
-        let props = molt.ui.Props { board: view(desk, now()), route: route.clone() }
+        let props = molt.ui.Props { user, board: view(desk, now()), route: route.clone() }
         .Reply(web.http.auto_page(head(molt.ui.title(route)), gzip: web.http.accepts_gzip(req)) { v =>
             v.mount(molt.ui.app().with(props.clone()), src: "/assets/page.wasm", build_id: molt.VERSION, class: "page")
         })
