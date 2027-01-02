@@ -14,8 +14,6 @@ molt polls container registries and updates Kubernetes Deployments, StatefulSets
 
 ## Install
 
-The published 0.2.0 chart below supports Deployments with `force`. StatefulSets, DaemonSets, version policies, webhooks and Settings are on `main` for the upcoming 0.3.0 release.
-
 Write `values.yaml` (see [chart/README.md](chart/README.md) for all values):
 
 ```yaml
@@ -27,7 +25,7 @@ namespaces:               # must already exist
 Install the chart and view logs:
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.2.0/molt-0.2.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.3.0/molt-0.3.0.tgz \
   -n molt --create-namespace -f values.yaml
 kubectl -n molt logs deploy/molt
 ```

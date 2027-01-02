@@ -1,6 +1,6 @@
 namespace molt
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 priv const ACCOUNT: str = "/var/run/secrets/kubernetes.io/serviceaccount"
 pub const TOKEN: str = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 

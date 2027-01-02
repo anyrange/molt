@@ -1,13 +1,11 @@
 # molt Helm chart
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.2.0/molt-0.2.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.3.0/molt-0.3.0.tgz \
   -n molt --create-namespace -f values.yaml
 ```
 
 ## Values
-
-These values describe the chart on `main`. The published 0.2.0 image supports only Deployments with `force`. To try the new features before 0.3.0, build the image from this checkout, set `image.repository` and `image.tag` to your build, and install the local chart. Use the `ui` build target when enabling the dashboard.
 
 | Parameter | Description | Default |
 | --- | --- | --- |
