@@ -35,7 +35,7 @@ priv fn draw_git(s: State, g: Group, mut v: web.View<Msg>) {
         v.header { v =>
             v.h2 { v => v.text("Overview") }
             draw_check(s, g, mut v)
-            if g.git is .Some(x) { draw_git_buttons(s, x, mut v) }
+            if g.git is .Some(x) { draw_git_buttons(s, x, mut v); if x.added && s.board.adds { v.link_to(edit_route(x), class: "button") { v => v.text("Edit") } } }
         }
         let .Some(x) = g.git else {
             v.p(class: "note") { v => v.text("These workloads came from Git, but molt's settings no longer have this application. It leaves them as they are.") }

@@ -219,6 +219,26 @@ priv fn fetch(s: Source, token: str, rev: str, mut cache: Snapshot) needs { Repo
 
 priv fn status_path(s: Source) -> str { "/api/v1/namespaces/${s.space}/configmaps/molt-sync-${s.name}" }
 
+@derive(std.Json)
+priv struct NewMeta { name: str, labels: Map<str, str> }
+@derive(std.Json)
+priv struct NewStatus { @std.Json(rename: "apiVersion") api: str, kind: str, metadata: NewMeta }
+/// For a source that the chart doesn't know. It makes the others itself.
+priv fn make_status(s: Source) -> std.json.Value needs { Objects } fails { Trouble } {
+    let labels = Map.new<str, str>()
+    labels.insert("app.kubernetes.io/managed-by", "molt")
+    let body = std.json.encode(NewStatus { api: "v1", kind: "ConfigMap", metadata: NewMeta { name: "molt-sync-${s.name}", labels } })
+    Objects.send(.Post, collection_of(status_path(s)), body, "application/json")?
+}
+/// Leaves nothing behind that a later source of the same name would take for its own. What the source
+/// applied stays.
+priv fn forget(s: Source) needs { Objects, Sight, std.Log } {
+    Sight.report(status_path(s), Map.new())
+    let _ = Objects.send(.Delete, status_path(s), "", "") catch {
+        Trouble { why } => { if !why.contains("HTTP 404") { std.Log.warn("Git ${s.name}: can't delete its old status: $why") }; std.json.Value.Null }
+    }
+}
+
 /// Whether someone wrote to the status ConfigMap, where requests and pauses are.
 priv fn is_called(s: Source, cache: Snapshot) -> bool needs { Sight } {
     match Sight.look(status_path(s)) { .Blind => false, .Gone => !cache.mark.is_empty(), .There { glimpse } => glimpse.mark != cache.mark }
@@ -246,6 +266,7 @@ priv fn check_source(s: Source, token: str, mut cache: Snapshot, mut branches: V
     let known = if Sight.look(path) is .There { glimpse } { glimpse.mark == cache.mark && cache.status.is_object() } else { false }
     if !known {
         cache.status = get_object(path)?
+        if s.added && cache.status is .Null { cache.status = make_status(s)? }
         cache.mark = string_at(field(cache.status, "metadata"), "resourceVersion")
     }
     let version = cache.mark.clone()
@@ -300,8 +321,6 @@ priv fn check_source(s: Source, token: str, mut cache: Snapshot, mut branches: V
     std.Log.info("Git ${s.name}: $state $message")
 }
 
-pub struct GitSettings { priv list: Vec<Source>, priv tokens: Vec<std.Redacted<str>> }
-
 pub fn git_settings(watched: Watched) -> GitSettings needs { std.sys.Env } fails { Trouble } {
     let list = sources(std.sys.Env.var("MOLT_SOURCES") ?? "[]", watched.spaces)?
     let tokens: Vec<std.Redacted<str>> = []
@@ -312,18 +331,42 @@ pub fn git_settings(watched: Watched) -> GitSettings needs { std.sys.Env } fails
     GitSettings { list, tokens }
 }
 
+/// What the sync remembers from one check to the next.
+priv struct Memory { snapshots: Vec<Snapshot> = [], branches: Vec<Branch> = [], turn: u64 = 0 }
+
 /// Separate from the registry poll. A slow Git host can't hold up image automation.
 /// `base` is where the Kubernetes API is.
-pub fn git_loop(config: GitSettings, base: str, interval: u64)
+pub fn git_loop(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, base: str, interval: u64)
     needs { Repository, Objects, Sight, http.Client, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.tasks.Cancelled }
 {
-    if config.list.is_empty() { return }
-    let watches = collections(config.list)
-    scope {
-        let watching = fork { std.tasks.for_n_bounded(watches.len(), watches.len()) { i => follow(base, watches[i]) catch { std.tasks.Cancelled => () } } }
-        defer std.tasks.Task.cancel(move watching)
-        keep_syncing(config, interval)?
+    let config = GitSettings { list: [], tokens: [] }
+    let memory = Memory {}
+    while true {
+        let next = GitSettings { list: [], tokens: [] }
+        let fresh: Vec<Source> = []
+        let (turn, open): (u64, bool) = (0, false)
+        Shared.with_mutex<Shelf, ()>(shelf) { mut s => next = s.git.to_copy(); fresh = s.fresh.clone(); s.fresh = []; turn = s.turn; open = s.open }
+        if next.list.is_empty() && !open { return }
+        for s in fresh { forget(s) }
+        // The others go on where they were, without asking Git for everything again.
+        memory.snapshots = [kept(config, memory.snapshots, next, i) for i in 0..next.list.len()]
+        config = next
+        let watches = collections(config.list)
+        scope {
+            let watching = fork { if !watches.is_empty() { let _ = std.tasks.for_n_bounded(watches.len(), watches.len()) { i => follow(base, watches[i]) catch { std.tasks.Cancelled => () } } } }
+            defer std.tasks.Task.cancel(move watching)
+            keep_syncing(shelf, turn, config, interval, mut memory)?
+        }
+        // Until the next watches have read everything, nobody knows.
+        for w in watches { Sight.lost(w) }
     }
+}
+
+priv fn kept(before: GitSettings, old: Vec<Snapshot>, now: GitSettings, i: u64) -> Snapshot {
+    for j in 0..before.list.len() {
+        if before.list[j] == now.list[i] && before.tokens[j].eq_str(now.tokens[i].expose()) { return old[j].clone() }
+    }
+    Snapshot {}
 }
 
 /// Each watch takes a thread, so there is an end to it. The kinds past that wait for the next check.
@@ -342,31 +385,32 @@ priv fn collections(list: Vec<Source>) -> Vec<str> {
     out
 }
 
-priv fn keep_syncing(config: GitSettings, interval: u64)
+/// Returns once the shelf has changed since `known`.
+priv fn keep_syncing(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, known: u64, config: GitSettings, interval: u64, mut memory: Memory)
     needs { Repository, Objects, Sight, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.tasks.Cancelled }
 {
-    let snapshots = [Snapshot {} for _ in config.list]
-    let branches: Vec<Branch> = []
-    let turn: u64 = 0
     while true {
-        turn += 1
+        memory.turn += 1
         for i in 0..config.list.len() {
-            snapshots[i].repairs = 0
-            attend(config, i, mut snapshots[i], mut branches, mut turn, false)
+            memory.snapshots[i].repairs = 0
+            attend(config, i, mut memory, false)
         }
         let start = std.sys.Clock.now()
         while std.sys.Clock.now() - start < interval * 1_000_000_000 {
             // Also when it is cancelled.
             std.tasks.sleep(std.time.seconds(0))?
+            let turn = known
+            Shared.with_mutex<Shelf, ()>(shelf) { s => turn = s.turn }
+            if turn != known { return }
             if !Sight.wait(1_000_000_000) { continue }
             for i in 0..config.list.len() {
-                if is_called(config.list[i], snapshots[i]) {
+                if is_called(config.list[i], memory.snapshots[i]) {
                     // A person isn't what the limit is for, so it starts over.
-                    snapshots[i].repairs = 0
+                    memory.snapshots[i].repairs = 0
                 }
-                else if snapshots[i].rev.is_empty() || snapshots[i].repairs >= REPAIRS || !is_stale(config.list[i], snapshots[i]) { continue }
-                attend(config, i, mut snapshots[i], mut branches, mut turn, true)
-                if snapshots[i].repairs == REPAIRS { std.Log.warn("Git ${config.list[i].name}: something keeps changing its objects, so the next repair waits for the next check") }
+                else if memory.snapshots[i].rev.is_empty() || memory.snapshots[i].repairs >= REPAIRS || !is_stale(config.list[i], memory.snapshots[i]) { continue }
+                attend(config, i, mut memory, true)
+                if memory.snapshots[i].repairs == REPAIRS { std.Log.warn("Git ${config.list[i].name}: something keeps changing its objects, so the next repair waits for the next check") }
             }
             // What changes together is looked at together.
             std.tasks.sleep(std.time.millis(200))?
@@ -374,10 +418,10 @@ priv fn keep_syncing(config: GitSettings, interval: u64)
     }
 }
 
-priv fn attend(config: GitSettings, i: u64, mut cache: Snapshot, mut branches: Vec<Branch>, mut turn: u64, woken: bool)
+priv fn attend(config: GitSettings, i: u64, mut memory: Memory, woken: bool)
     needs { Repository, Objects, Sight, std.sys.Clock, std.Log }
 {
-    check_source(config.list[i], config.tokens[i].expose().to_owned(), mut cache, mut branches, mut turn, woken) catch {
+    check_source(config.list[i], config.tokens[i].expose().to_owned(), mut memory.snapshots[i], mut memory.branches, mut memory.turn, woken) catch {
         Trouble { why } => std.Log.warn("Git ${config.list[i].name}: $why")
     }
 }

@@ -7,7 +7,8 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     v.main(class: s.theme) { v =>
         match s.route {
             .Settings => draw_settings(s, mut v)
-            .All | .Space { .. } => draw_all(s, mut v)
+            .Edit { space, name } => draw_one(s, space, git_id(name), "", mut v)
+            .All | .Space { .. } | .Add => { draw_all(s, mut v); if s.drawer == ADDING { draw_add(s, mut v) } }
             .One { space, name } => draw_one(s, space, name, "", mut v)
             .Item { space, name, item } => draw_one(s, space, name, item, mut v)
         }
@@ -184,6 +185,7 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
                 v.el("kbd", decorative: true) { v => v.text("/") }
             }
         }
+        if b.adds && all != 0 { v.link_to(Route.Add, class: "button") { v => v.text("New app") } }
     }
     v.div(class: "body") { v =>
         draw_lost(s.link, mut v)
@@ -258,6 +260,7 @@ priv fn draw_empty(b: Board, mut v: web.View<Msg>) {
     v.section(class: "empty") { v =>
         v.p { v => v.text("No Deployment, StatefulSet or DaemonSet in ${std.text.join(b.spaces, " or ")} asks for updates. Add this annotation to one, and it shows up here within seconds:") }
         v.pre { v => v.code { v => v.text("metadata:\n  annotations:\n    molt/policy: force") } }
-        v.p { v => v.text("To deploy from Git instead, list a repository under “sources” in the values of the chart.") }
+        if b.adds { v.p { v => v.text("To deploy from Git instead, make an app from a repository:") }; v.link_to(Route.Add, class: "button") { v => v.text("New app") } }
+        else { v.p { v => v.text("To deploy from Git instead, list a repository under “sources” in the values of the chart.") } }
     }
 }

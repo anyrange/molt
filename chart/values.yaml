@@ -38,6 +38,10 @@ ui:
   # Allow the signed-in administrator to change things: updates, syncs, restarts, and the end of a pod, which molt may then
   # delete in the namespaces above.
   controls: false
+  # Also allow adding GitHub repositories on the page. molt may then create, change and delete workloads,
+  # Services, ConfigMaps and Ingresses in all namespaces above, so whoever knows the password can deploy
+  # anything there.
+  repositories: false
   username: admin
   # A secret in molt's own namespace with the key `password`, of 16 characters or more. Without one, the chart makes a password
   # and keeps it. Name one if something else than Helm itself installs the chart: with only

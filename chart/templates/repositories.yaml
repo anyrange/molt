@@ -1,0 +1,41 @@
+{{- if .Values.ui.repositories }}
+{{- if not (and .Values.ui.enabled .Values.ui.controls) }}
+{{- fail "ui.repositories needs ui.enabled and ui.controls" }}
+{{- end }}
+{{- $name := printf "%s-repositories" .Release.Name }}
+# What people add on the page. molt fills it in, so an upgrade leaves its contents alone.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  annotations:
+    # Turning the setting off and on again mustn't lose the repositories and their tokens.
+    helm.sh/resource-policy: keep
+type: Opaque
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ $name | quote }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name | quote }}
+    namespace: {{ .Release.Namespace | quote }}
+{{- end }}

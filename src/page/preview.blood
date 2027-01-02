@@ -281,6 +281,14 @@ priv fn pod(of: molt.ui.Rollout, n: u64, status: str) -> molt.ui.Pod {
     molt.ui.Pod { name: "${of.set}-${short("pod $n", of.revision)[0..5]}", status: status.clone(), ready, restarts, at: of.at, node: "worker-${n + 1}", ip: if started { "10.42.${n}.${17 + of.revision}" } else { "" }, containers }
 }
 
+/// Takes any repository but one called `missing`, as there is no GitHub here.
+priv layer FakeRepositories: molt.page.Repositories {
+    fn inspect(source: molt.Source, _token: str) -> u64 fails { molt.Trouble } { if source.repo.contains("missing") { fail molt.trouble("GitHub HTTP 404") }; 6 }
+    fn save(_source: molt.Source, _token: str) fails { molt.Trouble } {}
+    fn remove(_name: str) fails { molt.Trouble } {}
+    fn token_of(_name: str) -> str { "" }
+}
+
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host, molt.Log.Stderr } {
         let stop = std.sys.Signals.open([.Term, .Int])?
@@ -298,7 +306,7 @@ pub fn main() fails { std.sys.IoError } {
         // Plain HTTP, for a proxy to the API on this machine.
         let config = http.ClientReactorConfig { allow_private_ips: true, allow_http: true }
         provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), molt.Registry.Live } {
-            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.page.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.Sight.Live, molt.page.Sources.Live(real.base.clone(), real.token_path.clone()), NoHands, molt.page.Kept(desk) } {
+            provide { ReadOnly(real.base.clone(), real.token_path.clone()), molt.page.Inventory.Live(real.base.clone(), real.token_path.clone()), molt.Sight.Live, molt.page.Sources.Live(real.base.clone(), real.token_path.clone()), NoHands, FakeRepositories, molt.page.Kept(desk) } {
                 molt.page.run_with_page(watched, .None, PORT + 1, SITE, desk, door, stop)?
             }
         }
@@ -335,13 +343,13 @@ priv fn pretend(args: Vec<str>, stop: std.sys.SignalWatcher) needs { std.tasks.T
     let sources: Vec<molt.ui.Source> = if !git { [] } else { [
         molt.ui.Source { space: "tools", name: "site", repo: "acme/deploy", branch: "main", path: "site/production", prune: true }
         molt.ui.Source { space: "tools", name: "monitoring", repo: "acme/deploy", branch: "main", path: "monitoring", auto: true, heal: true, prune: true }
-        molt.ui.Source { space: "shop", name: "billing", repo: "acme/billing", branch: "main", path: "deploy", auto: true }
+        molt.ui.Source { space: "shop", name: "billing", repo: "acme/billing", branch: "main", path: "deploy", auto: true, added: true }
     ] }
-    let desk = Shared.new_mutex<molt.page.Desk>(molt.page.Desk.new(watched, sources, controls))
+    let desk = Shared.new_mutex<molt.page.Desk>(molt.page.Desk.new(watched, sources, controls, controls))
     defer Shared.release_mutex(move desk)
     let door = Shared.new_mutex<molt.page.Door>(door())
     defer Shared.release_mutex(move door)
-    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), FakeSources(repo), FakeHands(state), molt.page.Kept(desk) } {
+    provide { FakeCluster(state), FakeRegistry(started), FakeInventory(state), FakeSources(repo), FakeHands(state), FakeRepositories, molt.page.Kept(desk) } {
         molt.page.run_with_page(watched, .None, PORT, molt.page.Site { secret: SITE.secret.clone(), assets: SITE.assets.clone(), controls }, desk, door, stop)?
     }
 }

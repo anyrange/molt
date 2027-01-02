@@ -62,7 +62,7 @@ test "orders come only from someone with a login, on molt's own page, and do one
     defer Shared.release_mutex(move desk)
     let door = Shared.new_mutex<Door>(Door.new("admin", std.Redacted.new("right")))
     defer Shared.release_mutex(move door)
-    provide { std.sys.Host, molt.Log.Stderr, Recorded(calls), RecordedSources(calls), RecordedHands(calls), http.SseHub.Memory(.{}), Page(desk, door, asked, Site { assets: "src/ui", controls: true }) } {
+    provide { std.sys.Host, molt.Log.Stderr, Recorded(calls), RecordedSources(calls), NoRepositories, RecordedHands(calls), http.SseHub.Memory(.{}), Page(desk, door, asked, Site { assets: "src/ui", controls: true }) } {
         let at = now()
         Shared.with_mutex<Door, ()>(door) { mut d => let _ = d.enter("admin", "right", "mine", at); let _ = d.enter("admin", "right", "other", at) }
         let server = http.TestServer.new()?
@@ -148,4 +148,71 @@ test "nobody checks a paused workload, so an old problem goes" {
     assert board.apps[0].health == .Failing && molt.ui.tag_of(board.apps[0]) == .Paused
     desk.board.apps[0].paused = false
     assert desk.view(20).apps[0].problem == "HTTP 401"
+}
+
+/// A GitHub that has `acme/deploy`, and a Secret that remembers what was sent.
+priv layer RecordedRepositories(calls: std.sync.Shared<std.sync.Mutex<Calls>>): Repositories {
+    fn inspect(source: molt.Source, token: str) -> u64 fails { molt.Trouble } {
+        if source.repo != "acme/deploy" { fail molt.trouble("GitHub HTTP 404") }
+        if token == "bad" { fail molt.trouble("GitHub HTTP 401") }
+        3
+    }
+    fn save(source: molt.Source, token: str) fails { molt.Trouble } {
+        Shared.with_mutex<Calls, ()>(calls) { mut c => c.saves.push("${source.space}/${source.name} ${source.repo} ${source.branch} ${source.path} ${source.auto} ${source.heal} ${source.prune} $token") }
+    }
+    fn remove(name: str) fails { molt.Trouble } { Shared.with_mutex<Calls, ()>(calls) { mut c => c.saves.push("remove $name") } }
+    fn token_of(name: str) -> str { "old-$name" }
+}
+
+test "a repository is added only where the settings allow it, and its token never comes back" {
+    let calls = Shared.new_mutex<Calls>(Calls.new())
+    defer Shared.release_mutex(move calls)
+    let fixed = molt.ui.Source { space: "a", name: "shop" }
+    let desk = Shared.new_mutex<Desk>(Desk.new(watched(), [fixed.clone()], true, true))
+    defer Shared.release_mutex(move desk)
+    let closed = Shared.new_mutex<Desk>(Desk.new(watched(), [fixed], true))
+    defer Shared.release_mutex(move closed)
+    provide { std.Log.Null, RecordedRepositories(calls) } {
+        let good = "action=save&name=new&space=b&repo=https%3A%2F%2Fgithub.com%2Facme%2Fdeploy.git&branch=&path=%2Fapps%2Fnew%2F&credential=secret"
+        for (text, status) in [
+            ("action=save&name=shop&space=a&repo=acme/deploy&path=x", 409u16), ("action=save&name=New&space=a&repo=acme/deploy&path=x", 400), ("action=save&name=new&space=c&repo=acme/deploy&path=x", 400)
+            ("action=save&name=new&space=a&repo=acme&path=x", 400), ("action=save&name=new&space=a&repo=acme/deploy&path=/", 400), ("action=save&name=new&space=a&repo=acme/deploy&path=../x", 400)
+            ("action=save&name=new&space=a&repo=acme/gone&path=x", 422), ("action=save&name=new&space=a&repo=acme/deploy&path=x&credential=bad", 422)
+            ("action=save&old=shop&repo=acme/deploy&path=x", 409), ("action=save&old=gone&repo=acme/deploy&path=x", 404), ("action=remove&name=shop&confirm=shop", 409), ("action=remove&name=gone&confirm=gone", 404)
+        ] { assert refusal(desk, text) == status }
+        assert refusal(closed, good) == 404
+        Shared.with_mutex<Calls, ()>(calls) { c => assert c.saves.is_empty() }
+
+        assert arrange(desk, http.Form.parse(good), "admin")?.contains("3 objects")
+        let x = view(desk, 0).sources[1].clone()
+        assert x == molt.ui.Source { space: "b", name: "new", repo: "acme/deploy", branch: "main", path: "apps/new", added: true, token: true }
+        assert !std.json.encode(view(desk, 0)).contains("secret")
+        // It stays in its namespace, and the token that it has stays as well.
+        let _ = arrange(desk, http.Form.parse("action=save&old=new&space=a&repo=acme/deploy&branch=next&path=x&auto=on&prune=on"), "admin")?
+        assert refusal(desk, "action=remove&name=new") == 400
+        // Another one from the same repository needs no token, and no repairs without syncs.
+        let _ = arrange(desk, http.Form.parse("action=save&name=two&space=a&repo=acme/deploy&path=y&heal=on"), "admin")?
+        for name in ["new", "two"] { let _ = arrange(desk, http.Form.parse("action=remove&name=$name&confirm=$name"), "admin")? }
+        assert view(desk, 0).sources.len() == 1
+        Shared.with_mutex<Calls, ()>(calls) { c => assert c.saves == ["b/new acme/deploy main apps/new false false false secret", "b/new acme/deploy next x true false true old-new", "a/two acme/deploy main y false false false old-new", "remove new", "remove two"] }
+    }
+}
+
+priv fn refusal(desk: std.sync.Shared<std.sync.Mutex<Desk>>, text: str) -> u16 needs { Repositories, std.Log } {
+    try { let _ = arrange(desk, http.Form.parse(text), "admin")?; 200 } catch { Refused { status, .. } => status }
+}
+
+test "the address of a repository is as good as its name" {
+    for text in ["acme/deploy", " acme/deploy/ ", "https://github.com/acme/deploy", "https://www.github.com/acme/deploy.git", "git@github.com:acme/deploy.git", "github.com/acme/deploy/"] { assert repo_in(text) == "acme/deploy" }
+    assert trimmed(" / ") == "" && git_words("GitHub HTTP 404", true).contains("token") && git_words("ConfigMap/a contains status", true).contains("ConfigMap/a contains status")
+}
+
+test "a repository that someone adds while the page reads the cluster stays" {
+    let desk = Desk.new(watched(), [molt.ui.Source { space: "a", name: "x", auto: true }], true, true)
+    desk.follow(molt.ui.Source { space: "a", name: "new", added: true })
+    desk.board.sources[0].state = "Synced"
+    desk.follow(molt.ui.Source { space: "a", name: "x", repo: "acme/b" })
+    assert desk.board.sources.len() == 2 && desk.board.sources[0].state == "Synced" && desk.board.sources[0].repo == "acme/b" && !desk.board.sources[0].auto
+    desk.unfollow("x")
+    assert desk.board.sources.len() == 1 && desk.board.sources[0].name == "new"
 }

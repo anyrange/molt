@@ -56,8 +56,7 @@ test "a watch reads events that arrive in pieces" {
 }
 
 /// A cluster with the ConfigMaps of one application, and a GitHub with one commit. Both count.
-priv struct Town { objects: Map<str, str>, version: u64, reads: u64, writes: u64, heads: u64, fetches: u64, rev: str, listing: str, broken: bool }
-priv fn Town.new() -> Town { Town { objects: Map.new(), version: 10, reads: 0, writes: 0, heads: 0, fetches: 0, rev: "a", listing: "app 1", broken: false } }
+priv struct Town { objects: Map<str, str> = Map.new(), version: u64 = 10, reads: u64 = 0, writes: u64 = 0, heads: u64 = 0, fetches: u64 = 0, rev: str = "a", listing: str = "app 1", broken: bool = false }
 
 /// Writes like a person would, whom the watch hears but the sync doesn't know of.
 priv fn Town.put(mut w: Town, path: str, name: str, data: str, notes: str) -> str {
@@ -78,6 +77,7 @@ priv layer Simulated(world: std.sync.Shared<std.sync.Mutex<Town>>): Objects, Rep
         Shared.with_mutex<Town, ()>(world) { mut w =>
             let old = test_json(w.objects.lookup(at) ?? "null")
             if method == .Get { w.reads += 1; out = old }
+            else if method == .Delete { let _ = w.objects.remove(at) }
             else if dry { w.reads += 1; out = member(old, "data", field(sent, "data")) }
             else {
                 w.writes += 1
@@ -85,7 +85,7 @@ priv layer Simulated(world: std.sync.Shared<std.sync.Mutex<Town>>): Objects, Rep
                 out = test_json(w.put(at, name, std.json.encode(field(sent, "data")), notes))
             }
         }
-        if method != .Get && !dry { let _ = hear(collection_of(at), event_of("MODIFIED", std.json.encode(out)))? }
+        if method != .Get && method != .Delete && !dry { let _ = hear(collection_of(at), event_of("MODIFIED", std.json.encode(out)))? }
         out
     }
     fn head(_s: Source, _token: str, etag: str) -> Tip fails { Trouble } {
@@ -123,7 +123,7 @@ priv fn meddle(world: std.sync.Shared<std.sync.Mutex<Town>>) needs { Sight } fai
 }
 
 test "a quiet application costs nothing, and a manual change is repaired without asking GitHub" {
-    let world = Shared.new_mutex<Town>(Town.new())
+    let world = Shared.new_mutex<Town>(Town {})
     defer Shared.release_mutex(move world)
     let s = demo_source()
     s.heal = true

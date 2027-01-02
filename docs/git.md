@@ -43,6 +43,37 @@ or change source annotations. Use one release per target namespace and a stable,
 source name. Changing the directory or repository under the same name changes what that
 source owns. Review the diff with pruning disabled first.
 
+## Add a repository on the page
+
+With this, you can also add, edit and remove repositories on the page, next to those in `sources`:
+
+```yaml
+ui:
+  enabled: true
+  controls: true
+  repositories: true
+```
+
+Choose **New app** above the list of applications. The form has the same parts as in Argo CD: **General** with the
+name and the sync policy, **Source** with the repository, revision and path, and **Destination** with a namespace
+from `namespaces`. A private repository also needs an access token, unless another app from this page already has
+one for it. molt reads the repository before it saves anything, and says what is wrong if it can't. The sync policy
+starts out as **Manual**: the app then shows what it would create, and **Sync now** deploys it.
+
+**Edit** on the page of such an application changes everything but its name and namespace, also the token.
+**Remove** there makes molt forget it, and leaves what it deployed in the cluster. Applications from `sources`
+can only be changed in the values.
+
+Before you turn this on:
+
+- molt gets the right to create, change and delete workloads, Services, ConfigMaps and Ingresses in **all**
+  watched namespaces, and not only in those with a source. Whoever knows the page's password can deploy
+  anything there.
+- The repositories and their tokens are in the Secret `<release>-repositories` in molt's namespace. The page never
+  shows a token. molt may read and change only this one Secret, and Helm keeps it when you uninstall the
+  chart. Delete it yourself if you no longer need it.
+- If a namespace is no longer in `namespaces`, molt ignores its repositories and logs that.
+
 ## Compare and sync
 
 Open the application in the dashboard, or look at its status directly.

@@ -349,6 +349,7 @@ priv fn draw_mark(i: Icon, label: str, mut v: web.View<Msg>) { draw_icon(i, mut 
 /// Over the page, which stays as it is behind it.
 priv fn draw_drawer(s: State, g: Group, mut v: web.View<Msg>) {
     let item = s.drawer
+    if item == EDITING { if g.git is .Some(x) { draw_edit(s, x, mut v) }; return }
     let now = s.board.now
     v.el("dialog", key: "drawer", class: "drawer", label: "Details") { v =>
         v.div(class: "sheet") { v =>

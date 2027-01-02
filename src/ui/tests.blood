@@ -611,3 +611,49 @@ test "warnings stand with the part that they are about" {
         assert web.TestApp.new(app(), p.clone())?.render_html().contains("probe failed") == there
     }
 }
+
+test "a repository is added in one form, and its page opens once molt has it" {
+    let b = release()
+    b.controls = true
+    assert !web.TestApp.new(app(), Props { board: b.clone() })?.render_html().contains("New app")
+    assert web.TestApp.new(app(), Props { board: b.clone(), route: .Add })?.render_html().contains("ui.repositories")
+    b.adds = true
+    let t = web.TestApp.new(app(), Props { board: b.clone(), token: "pass" })?
+    assert t.render_html().contains("href=\"/add\"")
+    t.emit_route("/add")
+    let html = t.render_html()
+    for part in ["General", "Application name", "Sync policy", "Repository URL", "name=\"credential\"", "Destination", "<option value=\"s\"", ">Create<"] { assert html.contains(part) }
+    assert !html.contains("checked") && html.contains("Applications</h1>")
+    let fields = [("token", "pass"), ("action", SAVE.clone()), ("repo", "acme/deploy"), ("branch", "main"), ("path", "x"), ("name", "new"), ("space", "s")]
+    assert t.submit("drawer/save", fields)
+    assert sent(t.fetches()[0].1).contains("action=save&repo=acme%2Fdeploy") && t.render_html().contains("Reading the repository")
+    // One at a time.
+    assert t.submit("drawer/save", fields) && t.fetches().len() == 1
+    let id = t.fetches()[0].0
+    t.reply_text(id, 422, "Nothing was saved. GitHub doesn't accept the token.")
+    assert t.render_html().contains("doesn&#39;t accept the token") && t.navigations().is_empty()
+    assert t.submit("drawer/save", fields)
+    let id = t.fetches()[1].0
+    t.reply_text(id, 200, "Saved.")
+    assert t.navigations().is_empty() && t.render_html().contains("Saved.")
+    b.sources = [Source { space: "s", name: "new", repo: "acme/deploy", branch: "main", path: "x", added: true, token: true }, Source { space: "s", name: "fixed" }]
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(b) })
+    assert t.navigations().len() == 1 && t.navigations()[0].0 == "/apps/s/git~new"
+
+    t.emit_route("/apps/s/git~new")
+    assert t.render_html().contains("href=\"/edit/s/new\"")
+    t.emit_route("/apps/s/git~fixed")
+    assert !t.render_html().contains("/edit/")
+    t.emit_route("/edit/s/fixed")
+    assert t.render_html().contains("comes from the values of the chart") && !t.render_html().contains("name=\"credential\"")
+    t.emit_route("/edit/s/new")
+    assert t.render_html().contains("Leave empty to keep the current one") && t.render_html().contains("name=\"old\"")
+    let gone = Order { action: REMOVE.clone(), space: "s", kind: "Git", name: "new" }
+    t.send(.Weigh(gone))
+    assert t.render_html().contains("Remove new from molt?") && t.fetches().len() == 2
+    assert t.submit("drawer/remove/confirm/remove", [])
+    assert sent(t.fetches()[2].1) == "/control?token=pass&action=remove&space=s&kind=Git&name=new&confirm=new"
+    let id = t.fetches()[2].0
+    t.reply_text(id, 200, "Removed.")
+    assert t.navigations()[1].0 == "/"
+}
