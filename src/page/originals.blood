@@ -1,0 +1,90 @@
+/// One object of the cluster as it is, for who opens its details. It goes only to them and is kept
+/// nowhere, as it has all values in it. molt can't read Secrets, apart from those that its chart names.
+namespace molt.page
+
+pub shareable service Originals {
+    /// As YAML, or `""` if it isn't there.
+    fn read(space: str, of: Thing) -> str fails { molt.Trouble }
+    /// The lines that a sync would change.
+    fn planned(space: str, of: Thing) -> Vec<str>
+}
+
+/// Something in the cluster, in the words of its API.
+@derive(Eq, Show)
+pub struct Thing { pub kind: str, pub name: str }
+
+/// Its API, and its address there.
+priv fn place_of(space: str, of: Thing) -> Option<(str, str)> {
+    let (api, plural) = match of.kind {
+        "Deployment" => ("apps/v1", "deployments")
+        "StatefulSet" => ("apps/v1", "statefulsets")
+        "DaemonSet" => ("apps/v1", "daemonsets")
+        "ReplicaSet" => ("apps/v1", "replicasets")
+        "ControllerRevision" => ("apps/v1", "controllerrevisions")
+        "Pod" => ("v1", "pods")
+        "Service" => ("v1", "services")
+        "ConfigMap" => ("v1", "configmaps")
+        "Ingress" => ("networking.k8s.io/v1", "ingresses")
+        "HTTPRoute" => ("gateway.networking.k8s.io/v1", "httproutes")
+        _ => return .None
+    }
+    .Some((api.clone(), "${if api == "v1" { "/api" } else { "/apis" }}/$api/namespaces/$space/$plural"))
+}
+
+@derive(std.Json)
+priv struct Found { items: Vec<std.json.Value> = [] }
+
+/// The browser has to draw it.
+priv const LONGEST: u64 = 262_144
+
+pub layer Originals.Live(move base: str, move token_path: str): Originals needs { http.Client, molt.Sight, std.sys.Fs } {
+    fn read(space: str, of: Thing) -> str fails { molt.Trouble } {
+        let .Some(place) = place_of(space, of) else { return "" }
+        // A list of one, as molt may list all of these kinds but not get them.
+        let found = molt.read<Found>(token_path, "$base${place.1}?fieldSelector=metadata.name%3D${of.name}")?
+        if found.items.is_empty() { return "" }
+        let text = molt.manifest_of(found.items[0], place.0, of.kind)
+        if text.len() > LONGEST { fail molt.trouble("it is too large to show") }
+        text
+    }
+    fn planned(space: str, of: Thing) -> Vec<str> {
+        let .Some(place) = place_of(space, of) else { return [] }
+        molt.Sight.planned("${place.1}/${of.name}")
+    }
+}
+
+/// What the page means by a part of an application, if it shows one of this name there.
+priv fn named(board: molt.ui.Board, space: str, item: str) -> Option<Thing> {
+    for a in board.apps {
+        if a.space != space { continue }
+        if a.item() == item { return .Some(Thing { kind: a.kind.clone(), name: a.name.clone() }) }
+        for r in a.rollouts {
+            if r.set == item { return .Some(Thing { kind: a.set_kind(), name: r.set.clone() }) }
+            for p in r.pods { if p.name == item { return .Some(Thing { kind: "Pod", name: p.name.clone() }) } }
+        }
+        for x in a.services { if molt.ui.service_item(x.name) == item { return .Some(Thing { kind: "Service", name: x.name.clone() }) } }
+        for e in a.entries { if molt.ui.entry_item(e) == item { return .Some(Thing { kind: e.kind.clone(), name: e.name.clone() }) } }
+    }
+    for x in board.sources {
+        if x.space != space { continue }
+        for p in x.parts { if molt.ui.part_item(p) == item { return .Some(Thing { kind: p.kind.clone(), name: p.name.clone() }) } }
+    }
+    .None
+}
+
+/// Answers `/object/{space}/{item}`.
+priv fn original(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, site: Site, req: http.Request) -> http.Response needs { Originals, std.sys.Clock } {
+    let host = req.header("Host") ?? ""
+    if !is_public(host, site.public) && !is_local(host) { return http.Response.status(403) }
+    let token = http.Cookie.get(req.header("Cookie") ?? "", cookie_name(host)) ?? ""
+    let at = now()
+    let known = false
+    Shared.with_mutex<Door, ()>(door) { d => known = d.knows(token, at) }
+    if !known { return http.Response.status(401) }
+    let words = std.text.from_utf8_lossy(req.path()).split("/")
+    let of: Option<Thing> = if words.len() == 4 { named(view(desk, 0), words[2], words[3]) } else { .None }
+    let .Some(of) = of else { return http.Response.text(404, "molt doesn't follow it any more.") }
+    let out = molt.ui.Original { changes: Originals.planned(words[2], of) }
+    out.text = Originals.read(words[2], of) catch { molt.Trouble { why } => return http.Response.text(502, "molt can't read it: $why").with_header("Cache-Control", "no-store") }
+    http.Response.text(200, std.json.encode(out)).with_header("Content-Type", "application/json").with_header("Cache-Control", "no-store")
+}

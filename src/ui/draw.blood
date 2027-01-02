@@ -3,10 +3,11 @@ namespace molt.ui
 priv fn heading_id() -> web.Id { web.Id.root().child("heading") }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    if s.route != .Settings { draw_side(s, mut v) }
+    draw_side(s, mut v)
     v.main(class: s.theme) { v =>
         match s.route {
             .Settings => draw_settings(s, mut v)
+            .Profile => draw_profile(s, mut v)
             .Edit { space, name } => draw_one(s, space, git_id(name), "", mut v)
             .All | .Space { .. } | .Add => { draw_all(s, mut v); if s.drawer == ADDING { draw_add(s, mut v) } }
             .One { space, name } => draw_one(s, space, name, "", mut v)
@@ -17,36 +18,78 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     }
 }
 
-// The side: filters for the list, or the kinds of parts for one application
-
 priv const HEALTHS: [Health; 4] = [.Ready, .Rolling, .Failing, .Stopped]
 priv const KINDS: [Kind; 6] = [.Entry, .Service, .Config, .Workload, .Set, .Pod]
 priv const SYNCS: [Sync; 4] = [.Synced, .Behind, .Failed, .Pending]
 priv const TAGS: [Tag; 5] = [.Current, .Paused, .Failed, .Blocked, .Unchecked]
 
+/// The same on every page.
 priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
         v.link("/", class: "brand", label: "molt, all applications") { v => v.strong { v => v.text("molt") }; if !s.board.version.is_empty() { v.span { v => v.text("v${s.board.version}") } } }
-        if !groups(s.board).is_empty() {
-            let here = group_at(s.board, s.route)
-            // A Git application without workloads has nothing to filter.
-            if here is .Some(g) && g.apps.is_empty() && g.parts().is_empty() { () } else { draw_filters(s, here, mut v) }
+        v.nav(class: "menu", label: "Main") { v =>
+            draw_place(.All, "Applications", APPS, s.route != .Settings && s.route != .Profile, mut v)
+            draw_place(.Settings, "Settings", SLIDERS, s.route == .Settings, mut v)
+            draw_place(.Profile, "Profile", PERSON, s.route == .Profile, mut v)
+            v.link("$HOME/blob/${if s.board.version.is_empty() { "main" } else { "v${s.board.version}" }}/docs/README.md") { v => draw_icon(CONFIG, mut v); v.text("Docs") }
         }
-        v.link_to(Route.Settings, class: "settings-link") { v => v.text("Settings") }
+    }
+}
+
+priv fn draw_place(to: Route, name: str, icon: Icon, here: bool, mut v: web.View<Msg>) {
+    v.link_to(to) { v =>
+        if here { v.aria(.Current("page")) }
+        draw_icon(icon, mut v)
+        v.text(name)
+    }
+}
+
+priv const HOME: str = "https://github.com/anyrange/molt"
+
+/// The repositories that applications come from, each once, and whether molt can read them.
+priv fn draw_repositories(s: State, mut v: web.View<Msg>) {
+    let repos: Vec<str> = []
+    for x in s.board.sources { if !x.repo.is_empty() && !repos.contains(x.repo) { repos.push(x.repo.clone()) } }
+    repos.sort()
+    v.div(class: "title") { v =>
+        v.h2 { v => v.text("Repositories") }
+        if s.board.adds { v.link_to(Route.Add, class: "button") { v => v.text("New app") } }
+    }
+    if repos.is_empty() {
+        v.p(class: "soft") { v => v.text(if s.board.adds { "None yet. A new app adds one." } else { "None yet. Add one under sources in molt's Helm values." }) }
+        return
+    }
+    v.ul(class: "repos", role: "list") { v =>
+        v.each(repos, { r => r.clone() }) { repo, v =>
+            let here = [x.clone() for x in s.board.sources if x.repo == repo]
+            let unread = ""
+            for x in here { if x.problem.contains("GitHub") { unread = x.problem.clone() } }
+            let waiting = [1u64 for x in here if !x.revision.is_empty()].is_empty()
+            v.li { v =>
+                v.div { v =>
+                    v.link("https://github.com/$repo") { v => v.text(repo) }
+                    v.p(class: "soft") { v =>
+                        for i in 0..here.len() {
+                            if i != 0 { v.text(", ") }
+                            v.link_to(source_route(here[i])) { v => v.text(here[i].name) }
+                        }
+                    }
+                }
+                v.div { v =>
+                    if !unread.is_empty() { draw_status("bad", Health.Failing.icon(), "Can't read", mut v); v.p(class: "soft") { v => v.text(unread) } }
+                    else if waiting { draw_status("idle", Tag.Unchecked.icon(), "Not read yet", mut v) }
+                    else { draw_status("good", Health.Ready.icon(), "Connected", mut v) }
+                }
+            }
+        }
     }
 }
 
 priv fn draw_settings(s: State, mut v: web.View<Msg>) {
-    v.header(class: "settings-header") { v =>
-        v.link_to(Route.All, class: "back") { v => v.text("← Back to applications") }
-        v.el("h1", key: "heading", tab: .Skip) { v => v.text("Settings") }
-    }
+    v.header(class: "top") { v => v.el("h1", key: "heading", tab: .Skip) { v => v.text("Settings") } }
     v.div(key: "preferences", class: "settings") { v =>
-        v.h2 { v => v.text("Account") }
-        v.div(class: "setting") { v =>
-            v.span { v => v.text(s.user) }
-            v.form("leave", "/logout", { move _ => .Leave }) { v => v.submit("Log out") }
-        }
+        draw_lost(s.link, mut v)
+        draw_repositories(s, mut v)
         v.h2 { v => v.text("Appearance") }
         v.div(class: "setting") { v =>
             v.span { v => v.text("Theme") }
@@ -56,6 +99,23 @@ priv fn draw_settings(s: State, mut v: web.View<Msg>) {
                 draw_theme(s, "dark", "Dark", mut v)
             }
         }
+        v.h2 { v => v.text("About") }
+        v.dl { v =>
+            if !s.board.version.is_empty() { fact("Version", mut v) { v => v.link("$HOME/releases/tag/v${s.board.version}") { v => v.text(s.board.version) } } }
+            if s.board.interval != 0 { fact("Checks", mut v) { v => v.text("Every ${count(s.board.interval, "second")}") } }
+            fact("Namespaces", mut v) { v => v.text(if s.board.spaces.is_empty() { "None" } else { std.text.join(s.board.spaces, ", ") }) }
+            fact("This page", mut v) { v => v.text(if s.board.adds { "Can change apps and add repositories" } else if s.board.controls { "Can change apps" } else { "Only shows things" }) }
+        }
+    }
+}
+
+priv fn draw_profile(s: State, mut v: web.View<Msg>) {
+    v.header(class: "top") { v => v.el("h1", key: "heading", tab: .Skip) { v => v.text("Profile") } }
+    v.div(key: "account", class: "settings") { v =>
+        v.div(class: "setting") { v =>
+            v.span { v => v.text("Signed in as "); v.strong { v => v.text(s.user) } }
+            v.form("leave", "/logout", { move _ => .Leave }) { v => v.submit("Log out") }
+        }
     }
 }
 
@@ -63,10 +123,13 @@ priv fn draw_theme(s: State, theme: str, name: str, mut v: web.View<Msg>) {
     v.button_with(theme, .Theme(theme.clone())) { v => v.aria(.Pressed(s.theme == theme)); v.text(name) }
 }
 
+// The filters, a row for each group
+
 /// For the list, or for the tree of the application on the page. Both start with the same ones.
 priv fn draw_filters(s: State, here: Option<Group>, mut v: web.View<Msg>) {
     v.button_with("filters", .Filtering, class: "more") { v => v.aria(.Expanded(s.filtering)); let on = if here is .Some(_) { s.parts.len() } else { s.picks.len() }; v.text(if on == 0 { "Filters" } else { "Filters, $on on" }) }
-    v.el("search", key: "picks", class: if s.filtering { "picks open" } else { "picks" }, label: "Filters") { v =>
+    v.el("search", key: "picks", class: "picks", label: "Filters") { v =>
+        if s.filtering { v.class("open") }
         draw_group("Health", mut v) { v => for h in HEALTHS { draw_pick(s, here, .Health(h), mut v) } }
         if here is .Some(_) {
             draw_group("Kind", mut v) { v => for k in KINDS { if k != .Config || here is .Some(g) && count_parts(g, [.Kind(k)]) != 0 { draw_pick(s, here, .Kind(k), mut v) } } }
@@ -107,7 +170,7 @@ priv fn draw_blocked(b: Blocked, mut v: web.View<Msg>) {
 }
 
 priv fn draw_group(name: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
-    v.el("fieldset") { v => v.el("legend") { v => v.text(name) }; body(mut v) }
+    v.el("fieldset") { v => v.el("legend") { v => v.text(name) }; v.div(class: "options") { v => body(mut v) } }
 }
 
 priv fn draw_pick(s: State, here: Option<Group>, p: Pick, mut v: web.View<Msg>) {
@@ -202,6 +265,7 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
             }
             return
         }
+        draw_filters(s, .None, mut v)
         if apps.is_empty() {
             v.div(key: "none", class: "empty") { v =>
                 v.h2 { v => v.text("No application matches the search and filters") }
@@ -213,17 +277,17 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
     }
 }
 
-/// Its colour tells the health, and nothing more: what is wrong stands on the page it opens.
+/// Of the health, it only says which it is: what is wrong stands on the page it opens.
 priv fn draw_card(g: Group, now: i64, mut v: web.View<Msg>) {
     let images = g.images()
     v.el("article", class: "card") { v =>
         v.class(g.health().class())
         v.header { v =>
             v.h2 { v => v.link_to(g.route()) { v => v.text(g.name) } }
-            if !g.apps.is_empty() { v.p(class: "hidden") { v => v.text(g.health().label()) } }
         }
         v.dl { v =>
             if g.from_git { fact("Git", mut v) { v => if g.sync() is .Some(x) { draw_sync(x, mut v) } else { v.text("No longer synced") } } }
+            fact("Health", mut v) { v => draw_group_health(g, mut v) }
             if g.git is .Some(x) { draw_git_facts(g, x, mut v) }
             if g.from_git && !g.follows() { fact("Namespace", mut v) { v => v.text(g.space) }; return }
             if !images.is_empty() { fact("Image status", mut v) { v => draw_tag(g.tag(), mut v) } }

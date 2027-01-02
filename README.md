@@ -1,20 +1,19 @@
-<h1 align="center">molt</h1>
+# molt
 
-<p align="center">Image updates and GitOps for Kubernetes, in about 9 MB of memory.</p>
+A lightweight GitOps controller and image updater for Kubernetes.
 
-<p align="center"><a href="docs/README.md">Docs</a> · <a href="chart/README.md">Helm values</a> · <a href="https://github.com/anyrange/molt/releases">Releases</a></p>
+[Docs](docs/README.md) · [Helm values](chart/README.md) · [Releases](https://github.com/anyrange/molt/releases)
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/app-dark.png" />
-    <img src="docs/assets/app-light.png" width="100%" alt="An application in molt: its sync and health at the top, and a tree of its Ingress, Service, Deployments and pods below" />
-  </picture>
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/app-dark.png" />
+  <img src="docs/assets/app-light.png" width="100%" alt="An application in molt: its sync and health at the top, and a tree of its Ingress, Service, Deployments and pods below" />
+</picture>
 
-molt does two things, and you can use either one alone:
+molt handles image updates and GitOps in one small controller. Either feature can be used alone.
 
 - **Image updates**: rolls out a new image when one is pushed to your registry.
 - **GitOps**: keeps a namespace in sync with a directory of manifests on GitHub.
+- **Lightweight**: uses about 9 MB of memory and ships as a 9 MB distroless image (10 MB with the web page). It requests 5m CPU and 16Mi memory with a 64Mi limit, so it fits on small nodes alongside your workloads.
 
 An optional web page shows your apps and lets you manage them. There is no database, and molt only has access to the namespaces you list. It is written in [Blood](https://github.com/anomalyco/blood).
 
@@ -30,7 +29,7 @@ ui:
 ```
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.7.0/molt-0.7.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.8.0/molt-0.8.0.tgz \
   -n molt --create-namespace -f values.yaml
 ```
 

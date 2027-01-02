@@ -1,0 +1,30 @@
+namespace molt
+
+test "an object reads as YAML, and means the same" {
+    let text = "{\"kind\":\"x\",\"metadata\":{\"name\":\"web\",\"managedFields\":[1],\"annotations\":{\"kubectl.kubernetes.io/last-applied-configuration\":\"{}\"}},\"spec\":{\"replicas\":2,\"on\":true,\"port\":\"8080\",\"no\":\"no\",\"empty\":{},\"none\":[],\"args\":[\"-v\",\"a: b\",\"plain\"],\"list\":[{\"name\":\"a\",\"env\":[{\"name\":\"B\",\"value\":\"\"}]},{\"name\":\"c\"}],\"file\":\"one\\n\\n  two\\n\",\"end\":\"a\\nb\",\"tab\":\"a\\tb\"}}"
+    let shown = manifest_of(test_json(text), "apps/v1", "Deployment")
+    assert shown.starts_with("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n")
+    assert shown.contains("\n  args:\n  - \"-v\"\n  - \"a: b\"\n  - plain\n") && shown.contains("\n  list:\n  - name: a\n    env:\n    - name: B\n      value: \"\"\n  - name: c\n")
+    assert shown.contains("\n  file: |\n    one\n\n      two\n") && !shown.contains("managedFields") && !shown.contains("last-applied")
+    let doc = yaml.Doc.parse(std.bytes.of_str(shown), .{}) catch { _ => fail trouble("not YAML") }
+    let back = as_json(doc, doc.doc_root(0) ?? fail trouble("empty"))?
+    assert field(back, "spec") == field(test_json(text), "spec")
+}
+
+test "a change shows the lines around it" {
+    let a = ["line $n" for n in 0..20u64]
+    let b = a.clone()
+    b[10] = "other"
+    b.push("last")
+    assert compared(a, b) == ["@", " line 7", " line 8", " line 9", "-line 10", "+other", " line 11", " line 12", " line 13", "@", " line 17", " line 18", " line 19", "+last"]
+    assert compared(a, a).is_empty() && compared([], ["x"]) == ["+x"] && compared(["x"], []) == ["-x"]
+    let long = compared([], ["line $n" for n in 0..5000u64])
+    assert long.len() == MOST_LINES + 1 && long[MOST_LINES] == "@"
+}
+
+test "what Kubernetes counts by itself is no change" {
+    let live = test_json("{\"metadata\":{\"name\":\"a\",\"uid\":\"1\",\"resourceVersion\":\"5\",\"generation\":1},\"spec\":{\"replicas\":3},\"status\":{\"ready\":1}}")
+    let next = test_json("{\"metadata\":{\"name\":\"a\",\"uid\":\"1\",\"resourceVersion\":\"6\",\"generation\":2},\"spec\":{\"replicas\":2}}")
+    assert changed_lines(live, next) == [" metadata:", "   name: a", " spec:", "-  replicas: 3", "+  replicas: 2"]
+    assert changed_lines(.Null, next)[0] == "+metadata:"
+}

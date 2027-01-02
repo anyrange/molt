@@ -22,7 +22,13 @@ kubectl -n molt port-forward svc/molt 8080
 
 Open `http://localhost:8080` and log in as `admin`. To set your own credentials, configure `ui.username` and `ui.existingSecret` (a Secret in molt's namespace with key `password` of at least 16 characters).
 
-Open **Settings** in the sidebar to see the signed-in account, log out, or switch between System, Light, and Dark theme. The browser remembers your choice.
+The sidebar leads to:
+
+- **Applications**: every application, with filters for health, Git status, image status and namespace above the list.
+- **Settings**: the connected repositories and whether molt can read them, the theme, and molt's version and namespaces.
+- **Profile**: the signed-in account and **Log out**.
+
+Open any resource in an application to see its live manifest. **Anyone with the page's password can read these manifests**, including ConfigMaps and plain environment values, even when controls are off. The page never shows Secrets.
 
 ## Publish over HTTPS
 
@@ -114,7 +120,7 @@ Image status is separate from pod health (a paused workload can be unhealthy). E
 
 Each source (from `sources` or added on the page) appears as its own application, even before its first sync. Workloads belong to it through `molt/source`, with or without `molt/policy`. A Helm release with the same name stays separate.
 
-Its view shows status, commits linked to GitHub, policy, differences, and sync history. The resource tree includes everything from Git (including ConfigMaps) and marks what differs, is missing, or was removed from Git. When there are many ConfigMaps, only those needing attention appear directly, with the rest behind one link. Details name the field paths a sync would change, never their values. All of this works without controls.
+Its view shows status, the commit with its author and message, policy, differences, and sync history. The resource tree includes everything from Git (including ConfigMaps) and marks what differs, is missing, or was removed from Git. When there are many ConfigMaps, only those needing attention appear directly, with the rest behind one link. Details show the lines a sync would change, next to what is in the cluster now. All of this works without controls.
 
 The page shows the repository, branch, path, and policy, never a token or Secret name.
 

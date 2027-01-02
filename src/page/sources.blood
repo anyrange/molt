@@ -60,11 +60,12 @@ priv fn config_url(base: str, of: GitApp) -> str { "$base/api/v1/namespaces/${of
 @derive(std.Json)
 priv struct ConfigMap { data: Report = Report {} }
 @derive(std.Json)
-priv struct Report { revision: str = "", applied: str = "", state: str = "", problem: str = "", history: str = "", diff: str = "", inventory: str = "", paused: str = "" }
+priv struct Report { revision: str = "", applied: str = "", state: str = "", problem: str = "", history: str = "", diff: str = "", inventory: str = "", paused: str = "", author: str = "", committed: str = "", message: str = "" }
 priv fn reported(d: Map<str, str>) -> ConfigMap {
     ConfigMap { data: Report {
         revision: d.lookup("revision") ?? "", applied: d.lookup("applied") ?? "", state: d.lookup("state") ?? "", problem: d.lookup("problem") ?? ""
         history: d.lookup("history") ?? "", diff: d.lookup("diff") ?? "", inventory: d.lookup("inventory") ?? "", paused: d.lookup("paused") ?? ""
+        author: d.lookup("author") ?? "", committed: d.lookup("committed") ?? "", message: d.lookup("message") ?? ""
     } }
 }
 
@@ -80,16 +81,20 @@ priv fn source_of(of: GitApp, c: ConfigMap) -> molt.ui.Source {
     let d = c.data
     molt.ui.Source {
         space: of.space.clone(), name: of.name.clone(), state: d.state.clone(), revision: d.revision.clone(), applied: d.applied.clone(), paused: d.paused == "true"
+        author: d.author.clone(), committed: if d.committed.is_empty() { 0 } else { seconds(d.committed) }, message: clipped(d.message)
         problem: clipped(d.problem), history: history_of(d.history), parts: parts_of(d.inventory, d.diff)
     }
 }
 
-/// From lines of a time and a commit.
+/// From lines of a time, a commit, and what that says about itself, which older ones lack.
 priv fn history_of(text: str) -> Vec<molt.ui.Synced> {
     let out: Vec<molt.ui.Synced> = []
     for line in text.split("\n") {
         let words = line.split(" ")
-        if words.len() == 2 { out.push(molt.ui.Synced { at: seconds(words[0]), revision: words[1].clone() }) }
+        if words.len() < 2 { continue }
+        let rest: Vec<str> = []
+        for n in 2..words.len() { rest.push(words[n].clone()) }
+        out.push(molt.ui.Synced { at: seconds(words[0]), revision: words[1].clone(), message: std.text.join(rest, " ") })
     }
     out
 }

@@ -177,6 +177,8 @@ priv const SETTINGS: u32 = 9
 priv const CONTROL: u32 = 10
 priv const ADD: u32 = 11
 priv const EDIT: u32 = 12
+priv const PROFILE: u32 = 13
+priv const OBJECT: u32 = 14
 
 pub struct Site {
     /// The name the page also answers to, over HTTPS, or empty.
@@ -189,10 +191,11 @@ pub struct Site {
     pub controls: bool = false
 }
 
-pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.Exchange needs { molt.Cluster, Sources, Repositories, Hands, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } {
+pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.Exchange needs { molt.Cluster, Sources, Repositories, Originals, Hands, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ALL)?
         b.add(.Get, "/settings", SETTINGS)?
+        b.add(.Get, "/profile", PROFILE)?
         b.add(.Get, "/add", ADD)?
         b.add(.Get, "/edit/{space}/{name}", EDIT)?
         b.add(.Get, "/apps/{space}", SPACE)?
@@ -204,6 +207,7 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
         b.add_with_plan(.Post, "/login", LOGIN, .Buffer { max_bytes: .Some(4096) })?
         b.add_with_plan(.Post, "/logout", LOGOUT, .Buffer { max_bytes: .Some(4096) })?
         // Kubernetes may take its time, and everyone else's page must not wait for that.
+        b.add_with_plan(.Get, "${molt.ui.OBJECT}/{space}/{item}", OBJECT, .Worker { max_bytes: .Some(4096) })?
         if site.controls { b.add_with_plan(.Post, molt.ui.CONTROL, CONTROL, .Worker { max_bytes: .Some(4096) })? }
     }
 
@@ -214,6 +218,7 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
         if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
         if meta.route_id == ASSET { return .Reply(web.http.serve_assets(req, dir: site.assets.clone()) ?? http.Response.status(404)) }
         // Everything above is the same for everyone.
+        if meta.route_id == OBJECT { return .Reply(original(desk, door, site, req)) }
         if meta.route_id == CONTROL { return .Reply(control(desk, door, asked, site, req)) }
         let cookie = cookie_name(host)
         let token = http.Cookie.get(req.header("Cookie") ?? "", cookie) ?? ""
@@ -314,16 +319,12 @@ priv fn without_port(host: str) -> str {
 
 /// Polls until a signal, like [[run]], with the page beside it on threads of its own.
 pub fn run_with_page(watched: molt.Watched, hook: Option<molt.Hook>, port: u16, site: Site, desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, stop: std.sys.SignalWatcher)
-    needs { molt.Cluster, molt.Registry, molt.Checks, Inventory, Sources, Repositories, Hands, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log }
+    needs { molt.Cluster, molt.Registry, molt.Checks, Inventory, Sources, Repositories, Originals, Hands, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log }
     fails { std.sys.IoError }
 {
     let asked = Shared.new_atomic<bool>(false)
     defer Shared.release_atomic(move asked)
     provide { http.SseHub.Memory(.{}), Beat, http.PipeLane.None, Orders(desk, door, asked, site.clone()), Page(desk, door, asked, site.clone()) } {
-        if !site.controls {
-            provide { http.WorkerLane.None } { beside(watched, hook, port, site, desk, door, asked, stop)? }
-            return
-        }
         let pool = http.WorkerPool.new(.{ workers: 1, offload: .{ max_in_flight: 8 } }) catch { _ => fail std.sys.io(.Invalid, "the page's worker") }
         defer pool.release()
         scope {

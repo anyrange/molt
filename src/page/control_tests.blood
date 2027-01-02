@@ -62,7 +62,7 @@ test "orders come only from someone with a login, on molt's own page, and do one
     defer Shared.release_mutex(move desk)
     let door = Shared.new_mutex<Door>(Door.new("admin", std.Redacted.new("right")))
     defer Shared.release_mutex(move door)
-    provide { std.sys.Host, molt.Log.Stderr, Recorded(calls), RecordedSources(calls), NoRepositories, RecordedHands(calls), http.SseHub.Memory(.{}), Page(desk, door, asked, Site { assets: "src/ui", controls: true }) } {
+    provide { std.sys.Host, molt.Log.Stderr, Recorded(calls), RecordedSources(calls), NoRepositories, NoOriginals, RecordedHands(calls), http.SseHub.Memory(.{}), Page(desk, door, asked, Site { assets: "src/ui", controls: true }) } {
         let at = now()
         Shared.with_mutex<Door, ()>(door) { mut d => let _ = d.enter("admin", "right", "mine", at); let _ = d.enter("admin", "right", "other", at) }
         let server = http.TestServer.new()?
@@ -124,10 +124,11 @@ test "what the page knows of a Git application has neither values nor credential
         let _ = sources_in(bad) catch { molt.Trouble { why: w } => { why = w; Vec.new<molt.ui.Source>() } }
         assert !why.is_empty() && !why.contains("hunter2")
     }
-    let c = std.json.decode<ConfigMap>(r#"{"metadata":{"annotations":{"molt/request":"1"}},"data":{"state":"OutOfSync","revision":"bbb","applied":"aaa","paused":"true","history":"2027-01-01T00:00:10Z aaa\n\nbroken\n","diff":"~ Deployment/web ~/spec/replicas, +/spec/paused\n+ ConfigMap/new\n- Service/old\nnonsense\n~ é","inventory":"[{\"kind\":\"Service\",\"name\":\"old\",\"uid\":\"1\"},{\"kind\":\"Deployment\",\"name\":\"web\",\"uid\":\"2\"},{\"kind\":\"ConfigMap\",\"name\":\"fine\",\"uid\":\"3\"}]"}}"#)?
+    let c = std.json.decode<ConfigMap>(r#"{"metadata":{"annotations":{"molt/request":"1"}},"data":{"state":"OutOfSync","revision":"bbb","applied":"aaa","paused":"true","history":"2027-01-01T00:00:20Z bbb fix: two words\n2027-01-01T00:00:10Z aaa\n\nbroken\n","author":"Robin","committed":"2027-01-01T00:00:10Z","message":"fix: two words","diff":"~ Deployment/web ~/spec/replicas, +/spec/paused\n+ ConfigMap/new\n- Service/old\nnonsense\n~ é","inventory":"[{\"kind\":\"Service\",\"name\":\"old\",\"uid\":\"1\"},{\"kind\":\"Deployment\",\"name\":\"web\",\"uid\":\"2\"},{\"kind\":\"ConfigMap\",\"name\":\"fine\",\"uid\":\"3\"}]"}}"#)?
     let x = source_of(GitApp { space: "a", name: "shop" }, c)
     assert x.state == "OutOfSync" && x.revision == "bbb" && x.applied == "aaa" && x.paused
-    assert x.history == [molt.ui.Synced { at: 1_798_761_610, revision: "aaa" }]
+    assert x.history == [molt.ui.Synced { at: 1_798_761_620, revision: "bbb", message: "fix: two words" }, molt.ui.Synced { at: 1_798_761_610, revision: "aaa" }]
+    assert x.author == "Robin" && x.committed == 1_798_761_610 && x.message == "fix: two words"
     // What was never there is only in the differences, and what is fine only in the inventory.
     assert x.parts == [
         molt.ui.Part { kind: "ConfigMap", name: "fine" }, molt.ui.Part { kind: "ConfigMap", name: "new", drift: .Missing }

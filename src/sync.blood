@@ -27,7 +27,7 @@ priv fn get_object(path: str) -> std.json.Value needs { Objects } fails { Troubl
 @derive(std.Json)
 priv struct Tracked { kind: str, name: str, uid: str }
 
-priv struct GitChange { path: str, body: str, create: bool, summary: str }
+priv struct GitChange { path: str, body: str, create: bool, summary: str, lines: Vec<str> = [] }
 priv fn apply(change: GitChange, preview: bool) -> std.json.Value needs { Objects } fails { Trouble } {
     let suffix = "?fieldManager=molt-git&fieldValidation=Strict${if preview { "&dryRun=All" } else { "" }}"
     if change.create { return Objects.send(.Post, "${change.path}$suffix", change.body, "application/json")? }
@@ -48,7 +48,7 @@ priv fn preview_change(source: Source, m: Manifest, live: std.json.Value) -> Git
     if live is .Null {
         // POST will conflict if somebody creates a namesake between preflight and sync.
         let change = GitChange { path: m.path[0..m.path.len() - m.name.len() - 1].clone(), body: m.body.clone(), create: true, summary: "+ $label" }
-        let _ = apply(change, true)?
+        change.lines = changed_lines(live, apply(change, true)?)
         return change
     }
     let _ = require_owner(source, m.path, live)?
@@ -60,7 +60,7 @@ priv fn preview_change(source: Source, m: Manifest, live: std.json.Value) -> Git
     let predicted = apply(change, true)?
     let paths: Vec<str> = []
     differences(live, predicted, "", mut paths)
-    if !paths.is_empty() { change.summary = "~ $label ${std.text.join(paths, ", ")}" }
+    if !paths.is_empty() { change.summary = "~ $label ${std.text.join(paths, ", ")}"; change.lines = changed_lines(live, predicted) }
     change
 }
 
@@ -75,12 +75,26 @@ priv fn old_inventory(data: Map<str, str>) -> Vec<Tracked> fails { Trouble } {
 
 priv fn record(mut data: Map<str, str>, rev: str) needs { std.sys.Clock } {
     if data.lookup("applied") == .Some(rev.clone()) { return }
-    let rows: Vec<str> = ["${std.time.format_rfc3339(std.sys.Clock.wall())} $rev"]
+    let rows: Vec<str> = ["${std.time.format_rfc3339(std.sys.Clock.wall())} $rev ${data.lookup("message") ?? ""}".trim().clone()]
     for line in (data.lookup("history") ?? "").split("\n") {
         if rows.len() < 10 && !line.is_empty() { rows.push(line.clone()) }
     }
     data.insert("history", std.text.join(rows, "\n"))
     data.insert("applied", rev.clone())
+}
+
+/// The most lines to keep of all the changes of one application.
+priv const ALL_LINES: u64 = 2000
+
+/// For the page, and only until the next check.
+priv fn planned_by(changes: Vec<GitChange>, items: Vec<Manifest>) -> Map<str, Vec<str>> {
+    let out = Map.new<str, Vec<str>>()
+    let total: u64 = 0
+    for i in 0..changes.len() {
+        total += changes[i].lines.len()
+        if !changes[i].lines.is_empty() && total <= ALL_LINES { out.insert(items[i].path.clone(), changes[i].lines.clone()) }
+    }
+    out
 }
 
 /// What the sync last saw of an object. `clean` means that it was as Git describes it.
@@ -133,6 +147,7 @@ priv fn reconcile(s: Source, items: Vec<Manifest>, rev: str, request: str, mut d
     let diff = std.text.join(report, "\n")
     data.insert("diff", if diff.len() > 32768 { "Diff too large to display" } else { diff.clone() })
     let wrote: u64 = 0
+    Sight.plan(status_path(s), planned_by(changes, items))
     if sync {
         for i in 0..changes.len() {
             if changes[i].summary.is_empty() { continue }
@@ -146,6 +161,7 @@ priv fn reconcile(s: Source, items: Vec<Manifest>, rev: str, request: str, mut d
         data.insert("inventory", std.json.encode(inventory))
         record(mut data, rev)
         if manual { data.insert("handled", request.clone()) }
+        Sight.plan(status_path(s), Map.new())
     }
     let drift = if sync { !s.prune && !removals.is_empty() } else { !report.is_empty() }
     data.insert("state", if drift { "OutOfSync" } else { "Synced" })
@@ -172,6 +188,8 @@ priv struct Snapshot {
     listing: str = ""
     items: Vec<Manifest> = []
     looks: Map<str, Look> = Map.new()
+    /// The commit that it last asked about.
+    told: str = ""
     /// Why it can't get to the newest commit, or `""`. It keeps to the last good one meanwhile.
     problem: str = ""
     /// The status ConfigMap, and its mark.
@@ -217,6 +235,17 @@ priv fn fetch(s: Source, token: str, rev: str, mut cache: Snapshot) needs { Repo
     cache.rev = rev.clone()
 }
 
+/// Once for each commit, whether it works or not: it is only for people to read.
+priv fn tell(s: Source, token: str, rev: str, mut cache: Snapshot, mut data: Map<str, str>) needs { Repository } {
+    if data.lookup("about") == .Some(rev.clone()) || cache.told == rev { return }
+    cache.told = rev.clone()
+    let about = Repository.about(s, token, rev) catch { _ => About {} }
+    data.insert("about", rev.clone())
+    data.insert("author", about.by.clone())
+    data.insert("committed", about.at.clone())
+    data.insert("message", about.message.clone())
+}
+
 priv fn status_path(s: Source) -> str { "/api/v1/namespaces/${s.space}/configmaps/molt-sync-${s.name}" }
 
 @derive(std.Json)
@@ -234,6 +263,7 @@ priv fn make_status(s: Source) -> std.json.Value needs { Objects } fails { Troub
 /// applied stays.
 priv fn forget(s: Source) needs { Objects, Sight, std.Log } {
     Sight.report(status_path(s), Map.new())
+    Sight.plan(status_path(s), Map.new())
     let _ = Objects.send(.Delete, status_path(s), "", "") catch {
         Trouble { why } => { if !why.contains("HTTP 404") { std.Log.warn("Git ${s.name}: can't delete its old status: $why") }; std.json.Value.Null }
     }
@@ -273,7 +303,7 @@ priv fn check_source(s: Source, token: str, mut cache: Snapshot, mut branches: V
     if version.is_empty() { fail trouble("missing status ConfigMap at $path") }
     let request = string_at(annotations_of(cache.status), "molt/request")
     let data = Map.new<str, str>()
-    for key in ["revision", "applied", "state", "history", "handled", "inventory", "diff", "problem", "paused"] {
+    for key in ["revision", "applied", "state", "history", "handled", "inventory", "diff", "problem", "paused", "about", "author", "committed", "message"] {
         if field(cache.status, "data").get_view(key) is .Some(value) { data.insert(key.clone(), value.as_str() ?? "") }
     }
     let before = data.clone()
@@ -292,6 +322,7 @@ priv fn check_source(s: Source, token: str, mut cache: Snapshot, mut branches: V
         try {
             let rev = head_of(s, token, mut branches, turn)?
             data.insert("revision", rev.clone())
+            tell(s, token, rev, mut cache, mut data)
             fetch(s, token, rev, mut cache)?
         } catch { Trouble { why } => cache.problem = why.clone() }
     }

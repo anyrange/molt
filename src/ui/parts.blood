@@ -13,6 +13,9 @@ priv const ARROW: Icon = Icon { class: "line", path: "M3 8h10M9 4l4 4-4 4" }
 priv const CLOSE: Icon = Icon { class: "line", path: "M3.5 3.5l9 9M12.5 3.5l-9 9" }
 priv const CONFIG: Icon = Icon { class: "line", path: "M3.5 2h6L12.5 5v9h-9ZM9.5 2v3h3M5.5 8h5M5.5 11h5" }
 priv const SPACE: Icon = Icon { class: "line", path: "M8 2 14 5 8 8 2 5ZM2 8l6 3 6-3M2 11l6 3 6-3" }
+priv const APPS: Icon = Icon { class: "line", path: "M2.5 2.5h4v4h-4ZM9.5 2.5h4v4h-4ZM2.5 9.5h4v4h-4ZM9.5 9.5h4v4h-4Z" }
+priv const SLIDERS: Icon = Icon { class: "line", path: "M2 5h6.5M12.5 5H14M2 11h1.5M7.5 11H14M10.5 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM5.5 9a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z" }
+priv const PERSON: Icon = Icon { class: "line", path: "M8 2a2.8 2.8 0 1 0 0 5.6A2.8 2.8 0 0 0 8 2ZM2.5 14c0-5.4 11-5.4 11 0Z" }
 priv const SEARCH: Icon = Icon { class: "line", path: "M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9ZM10.3 10.3 14 14" }
 
 pub fn Health.class(h: Health) -> str { match h { .Ready => "good", .Rolling => "rolling", .Failing => "bad", .Stopped => "idle" } }

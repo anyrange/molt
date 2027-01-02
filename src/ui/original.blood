@@ -1,0 +1,79 @@
+/// The object behind the details, as it is in the cluster, and what a sync would do to it.
+namespace molt.ui
+
+/// Where the page asks for one, with the namespace and [[item_of]].
+pub const OBJECT: str = "/object"
+
+/// The last one that the page asked for.
+@derive(Eq, Show, Default, web.Wire)
+pub struct Opened {
+    /// Its namespace and name here, or `""`.
+    pub of: str = ""
+    pub request: Option<web.RequestId> = .None
+    pub original: Option<Original> = .None
+    pub problem: str = ""
+}
+
+/// Asks for the object of the open details, again if it may have changed.
+priv fn look_up(mut s: State, mut c: web.Cmds<Msg>) {
+    let .Item { space, item, .. } = s.route else { return }
+    // It can be something that isn't one object, or that is gone.
+    let of = "$space/$item"
+    if !has_original(s, item) { s.original = Opened { of }; return }
+    if s.original.of == of && s.original.request is .Some(_) { return }
+    if s.original.of != of { s.original = Opened { of: of.clone() } }
+    s.original.request = .Some(c.fetch(web.Request.get("$OBJECT/$of").with_timeout(std.time.seconds(30))))
+}
+
+priv fn has_original(s: State, item: str) -> bool {
+    let .Some(g) = group_at(s.board, s.route) else { return false }
+    for a in g.apps {
+        if a.item() == item { return true }
+        for r in a.rollouts { if r.set == item || [p.name.clone() for p in r.pods].contains(item) { return true } }
+    }
+    for x in g.services { if service_item(x.name) == item { return true } }
+    for e in g.entries { if entry_item(e) == item { return true } }
+    g.part(item) is .Some
+}
+
+priv fn opened(mut s: State, move answer: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
+    s.original.request = .None
+    s.original.problem = ""
+    match move answer {
+        .Ok(r) => match try std.json.decode<Original>(r.text()) {
+            .Ok(x) => s.original.original = .Some(x.clone())
+            .Err(_) => s.original.problem = "molt's answer makes no sense to this page. Reload it."
+        }
+        .Err(.Status(401, _)) => c.reload()
+        .Err(.Status(_, why)) => s.original.problem = if why.is_empty() { "molt can't read it now." } else { move why }
+        .Err(_) => s.original.problem = "No answer from molt."
+    }
+}
+
+/// The lines that a sync would change in the part on the page, if the page has them yet.
+priv fn changes_of(s: State) -> Vec<str> { if s.original.original is .Some(x) { x.changes.clone() } else { [] } }
+
+priv fn draw_changes(lines: Vec<str>, mut v: web.View<Msg>) {
+    v.pre(class: "code diff", label: "What a sync would change", tab: .Yes) { v =>
+        for line in lines {
+            if line == "@" { v.span(class: "gap") { v => v.text("…") }; continue }
+            let tag = if line.starts_with("+") { "ins" } else if line.starts_with("-") { "del" } else { "span" }
+            v.el(tag) { v => v.text(line) }
+        }
+    }
+}
+
+priv fn draw_original(s: State, mut v: web.View<Msg>) {
+    let o = s.original
+    v.div(class: "title") { v =>
+        v.h3 { v => v.text("Manifest") }
+        if o.original is .Some(x) && !x.text.is_empty() { v.button_with("copy-manifest", .Copy(x.text.clone()), class: "copy", label: "Copy manifest") { v => v.text(if s.copying == x.text { outcome(s) } else { "Copy" }) } }
+    }
+    if !o.problem.is_empty() { v.p(key: "unread", class: "soft") { v => v.text(o.problem) } }
+    let .Some(x) = o.original else {
+        if o.problem.is_empty() { v.p(key: "reading", class: "soft") { v => v.text("Reading it from the cluster…") } }
+        return
+    }
+    if x.text.is_empty() { v.p(key: "absent", class: "soft") { v => v.text("It isn't in the cluster.") }; return }
+    v.pre(key: "manifest", class: "code", label: "Manifest", tab: .Yes) { v => v.text(x.text) }
+}

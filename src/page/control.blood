@@ -31,8 +31,8 @@ pub layer Hands.Live(move base: str, move token_path: str): Hands needs { http.C
 }
 
 /// On a thread of its own, unlike the rest of the page.
-pub layer Orders(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.WorkerHandler needs { molt.Cluster, Sources, Repositories, Hands, std.sys.Clock, std.Log } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(control(desk, door, asked, site, req)) }
+pub layer Orders(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.WorkerHandler needs { molt.Cluster, Sources, Repositories, Originals, Hands, std.sys.Clock, std.Log } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(if meta.route_id == OBJECT { original(desk, door, site, req) } else { control(desk, door, asked, site, req) }) }
 }
 
 /// Why an order wasn't carried out, in words for the page.

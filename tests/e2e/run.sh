@@ -55,11 +55,12 @@ copy() { # FROM TO: for all platforms
 push() { copy "localhost:$port/busybox:$1" "$2:latest"; } # VERSION REPO: points the repo's `latest` at a BusyBox version
 revision() { k -n "$1" get deploy app -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}'; }
 saved() { k -n "$1" get deploy app -o jsonpath='{.metadata.annotations.molt/deployed}'; }
-runs() { k -n "$1" logs deploy/app 2>/dev/null | grep -q "BusyBox v$2"; }
+runs() { k -n "$1" logs deploy/app 2>/dev/null | grep "BusyBox v$2" >/dev/null; }
 at() { [ "$(revision "$1")" = "$2" ]; }
 is_at() { at "$1" "$2" || fail "$1 is at revision $(revision "$1"), not $2"; }
 has_saved() { [ -n "$(saved "$1")" ]; }
-logged() { k -n molt logs deploy/molt | grep -qF "$1"; }
+# Not with -q: kubectl fails if grep stops reading before its last line.
+logged() { k -n molt logs deploy/molt | grep -F "$1" >/dev/null; }
 can() { k auth can-i "$@" --as=system:serviceaccount:molt:molt 2>/dev/null || true; }
 expect() { local want="$1"; shift; [ "$(can "$@")" = "$want" ] || fail "can-i $* is not $want"; }
 ui_on() { h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.enabled=true --set image.tag=ui >/dev/null; }
@@ -78,7 +79,7 @@ generation() { # KIND/NAME: how often its pods changed. That of a Deployment als
     *) k -n kinds get "$1" -o jsonpath='{.metadata.generation}' ;;
   esac
 }
-version_in() { k -n kinds logs "$1" -c app 2>/dev/null | grep -q "BusyBox v$2"; }
+version_in() { k -n kinds logs "$1" -c app 2>/dev/null | grep "BusyBox v$2" >/dev/null; }
 start_kinds() {
   workload set --set kind=StatefulSet --set replicas=2
   workload part --set kind=StatefulSet --set replicas=2 --set updateStrategy.rollingUpdate.partition=1
@@ -300,7 +301,7 @@ is_at public "$was"
 until_ok 10 at public $((was + 1))
 until_ok 45 runs public 1.37
 logged "someone asked for a check" || fail "the log says nothing"
-! k -n molt logs deploy/molt | grep -qF "$token" || fail "the log has the token"
+! logged "$token" || fail "the log has the token"
 push 1.36 public/app
 sleep 2
 [ "$(hook "$token")" = 202 ] || fail "the token is refused"
@@ -343,8 +344,17 @@ log_in() { code "$page/login" -c "$work/cookies" --data-urlencode username=admin
 [ "$(log_in "$secret")" = 303 ] || fail "the password is refused"
 answers 200 || fail "the login doesn't hold"
 curl -fsS -b "$work/cookies" "$page/settings" > "$work/settings"
-grep -q 'Appearance' "$work/settings" && grep -q 'Log out' "$work/settings" || fail "Settings lacks appearance or logout"
-! k -n molt logs deploy/molt | grep -qF "$secret" || fail "the log has the password"
+grep -q 'Appearance' "$work/settings" || fail "Settings lacks appearance"
+curl -fsS -b "$work/cookies" "$page/profile" > "$work/profile"
+grep -q 'Log out' "$work/profile" || fail "the profile lacks logout"
+# A list is all that the page may read, which is enough for the manifest of one object.
+for item in deployment~app service~app ingress~app; do
+  until_ok 15 curl -fsS -b "$work/cookies" -o "$work/object" "$page/object/public/$item"
+  jq -e '.text | contains("name: app") and (contains("managedFields") | not)' "$work/object" >/dev/null || fail "$item has no manifest"
+done
+[ "$(code -b "$work/cookies" "$page/object/public/secret~app")" = 404 ] || fail "the page reads more than it shows"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$page/object/public/deployment~app")" = 401 ] || fail "a manifest needs no login"
+! logged "$secret" || fail "the log has the password"
 [ "$(code -H "Host: evil.example" "$page/")" = 403 ] || fail "another name is answered"
 [ "$(code "$page/assets/page.wasm")" = 200 ] || fail "the page has no WebAssembly"
 for font in font-text font-mono; do [ "$(code "$page/assets/$font.woff2")" = 200 ] || fail "the page has no $font"; done

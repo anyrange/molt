@@ -33,6 +33,10 @@ priv layer NoRepositories: Repositories {
     fn remove(_name: str) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
     fn token_of(_name: str) -> str { "" }
 }
+priv layer NoOriginals: Originals {
+    fn read(_space: str, of: Thing) -> str fails { molt.Trouble } { if of.name == "storefront" { "kind: ${of.kind}" } else { fail molt.trouble("HTTP 403") } }
+    fn planned(_space: str, _of: Thing) -> Vec<str> { ["+a"] }
+}
 priv layer NoHands: Hands {
     fn restart(_space: str, _kind: molt.Kind, _name: str) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
     fn delete_pod(_space: str, _name: str) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
@@ -75,19 +79,19 @@ priv fn post(server: http.TestServer, path: str, body: str, origin: str) -> http
     server.call(http.TestReq.post(path).host("localhost").header("Origin", origin).header("Content-Type", "application/x-www-form-urlencoded").body_text(body))
 }
 
-priv const PATHS: [str; 5] = ["/", "/settings", "/apps/a", "/apps/a/storefront", "/apps/a/storefront/storefront"]
+priv const PATHS: [str; 6] = ["/", "/settings", "/profile", "/apps/a", "/apps/a/storefront", "/apps/a/storefront/storefront"]
 
 test "the page's routes" {
     let old = Desk.new(watched())
     old.board.loaded = true
-    old.board.apps = [molt.ui.App { space: "a", name: "storefront" }]
+    old.board.apps = [molt.ui.App { space: "a", name: "storefront" }, molt.ui.App { space: "a", name: "closed" }]
     let desk = Shared.new_mutex<Desk>(move old)
     defer Shared.release_mutex(move desk)
     let door = Shared.new_mutex<Door>(Door.new("admin", std.Redacted.new("a b&c")))
     defer Shared.release_mutex(move door)
     let asked = Shared.new_atomic<bool>(false)
     defer Shared.release_atomic(move asked)
-    provide { std.sys.Host, molt.Log.Stderr, NoCluster, NoSources, NoRepositories, NoHands, http.SseHub.Memory(.{}), Page(desk, door, asked, Site { public: "molt.example", secret: "tools/molt-login", assets: "src/ui" }) } {
+    provide { std.sys.Host, molt.Log.Stderr, NoCluster, NoSources, NoRepositories, NoOriginals, NoHands, http.SseHub.Memory(.{}), Page(desk, door, asked, Site { public: "molt.example", secret: "tools/molt-login", assets: "src/ui" }) } {
         let server = http.TestServer.new()?
         // Without a login, no page tells more than which one was asked for.
         for path in PATHS {
@@ -120,7 +124,7 @@ test "the page's routes" {
 
         let all = get(server, "/", "localhost:80", mine)
         let settings = get(server, "/settings", "localhost", mine)
-        assert settings.status == 200 && settings.body_text()?.contains("admin") && settings.body_text()?.contains("Appearance")
+        assert settings.status == 200 && settings.body_text()?.contains("Appearance")
         assert all.status == 200 && all.body_text()?.contains("storefront")
         // Nothing from other sites, and not inside one.
         assert (all.header("Content-Security-Policy") ?? "").contains("default-src 'none'")
@@ -135,7 +139,16 @@ test "the page's routes" {
             let refused = get(server, path, "evil.example", mine)
             assert refused.status == 403 && !refused.body_text()?.contains("storefront")
         }
-        for path in ["/live", "/assets/page.css", "/login", "/nothing"] { assert get(server, path, "evil.example", mine).status == 403 }
+        // An object is as private as the page, and only what the page shows can be asked for.
+        assert get(server, "/object/a/deployment~storefront", "localhost").status == 401
+        let object = get(server, "/object/a/deployment~storefront", "localhost", mine)
+        assert object.status == 200 && object.header("Cache-Control") == .Some("no-store")
+        assert std.json.decode<molt.ui.Original>(object.body_text()?)? == molt.ui.Original { text: "kind: Deployment", changes: ["+a"] }
+        for path in ["/object/a/else", "/object/b/deployment~storefront", "/object/a", "/object/a/deployment~storefront/more", "/object/kube-system/deployment~storefront"] { assert get(server, path, "localhost", mine).status == 404 }
+        let closed = get(server, "/object/a/deployment~closed", "localhost", mine)
+        assert closed.status == 502 && closed.body_text()?.contains("HTTP 403")
+        assert server.call(http.TestReq.post("/object/a/deployment~storefront").host("localhost").header("Cookie", mine)).status == 405
+        for path in ["/object/a/storefront", "/live", "/assets/page.css", "/login", "/nothing"] { assert get(server, path, "evil.example", mine).status == 403 }
 
         // Under the public name only as HTTPS, which also goes for the cookie.
         assert !set.contains("Secure")

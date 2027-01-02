@@ -30,9 +30,12 @@ pub shareable service Sight {
     /// How the last sync went, for the page.
     fn report(path: str, data: Map<str, str>)
     fn reported(path: str) -> Option<Map<str, str>>
+    /// What the next sync of an application would change, as lines for each object.
+    fn plan(status: str, changes: Map<str, Vec<str>>)
+    fn planned(path: str) -> Vec<str>
 }
 
-priv struct Seen { all: Map<str, Glimpse>, open: Map<str, bool>, reports: Map<str, Map<str, str>> }
+priv struct Seen { all: Map<str, Glimpse>, open: Map<str, bool>, reports: Map<str, Map<str, str>>, plans: Map<str, Map<str, Vec<str>>> }
 
 priv fn collection_of(path: str) -> str {
     let end = path.len()
@@ -41,7 +44,7 @@ priv fn collection_of(path: str) -> str {
 }
 
 pub layer Sight.Live: Sight {
-    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen { all: Map.new(), open: Map.new(), reports: Map.new() })
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen { all: Map.new(), open: Map.new(), reports: Map.new(), plans: Map.new() })
     defer drop_seen(move seen)
     // One ring is enough, however much changed.
     let bell: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
@@ -78,6 +81,13 @@ pub layer Sight.Live: Sight {
     fn wait(ns: u64) -> bool { bell.recv_timeout(ns) is .Ok }
     fn report(path: str, data: Map<str, str>) { seen.with { mut s => s.reports.insert(path.clone(), data.clone()) } }
     fn reported(path: str) -> Option<Map<str, str>> { seen.with { mut s => s.reports.lookup(path) } }
+    fn plan(status: str, changes: Map<str, Vec<str>>) { seen.with { mut s => if changes.is_empty() { let _ = s.plans.remove(status) } else { s.plans.insert(status.clone(), changes.clone()) } } }
+    fn planned(path: str) -> Vec<str> {
+        seen.with { mut s =>
+            for plan in s.plans.values_view() { if plan.lookup(path) is .Some(lines) { return lines } }
+            []
+        }
+    }
 }
 priv fn drop_bell(move bell: std.sync.Channel<bool>) { std.sync.Channel.release(move bell) }
 priv fn drop_seen(move seen: std.sync.Mutex<Seen>) { let _ = std.sync.Mutex.into_inner(move seen) }

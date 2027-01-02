@@ -73,43 +73,52 @@ summary { cursor: pointer; }
 .brand { display: grid; align-content: center; justify-items: start; flex: none; height: 60px; margin-top: var(--frame); padding: 0 12px; border-radius: 6px; }
 .brand strong { font-size: 17px; }
 .brand span { font-size: 13px; line-height: 16px; color: var(--soft); }
-.picks label:hover { background: color-mix(in oklab, var(--fill) 50%, var(--base)); }
-legend { padding: 0; font-size: 13px; line-height: 16px; font-weight: 400; letter-spacing: 0; color: var(--soft); }
-.picks { flex: 1; padding: 16px 0; }
-fieldset { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
-legend { margin: 0 12px 4px; }
-.picks label { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 6px; cursor: pointer; }
+.menu { display: grid; gap: 2px; margin-top: 12px; }
+.menu a { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 12px; border-radius: 6px; color: var(--soft); }
+.menu a:hover { background: color-mix(in oklab, var(--fill) 50%, var(--base)); color: var(--ink); }
+.menu [aria-current], .menu [aria-current]:hover { background: var(--fill); color: var(--ink); }
+
+/* The filters: the groups next to each other, each with its name above and its options in two columns. */
+
+.picks { display: flex; flex-wrap: wrap; gap: 12px 24px; margin-inline: -6px; padding-bottom: 16px; }
+.picks :focus-visible { outline-offset: -2px; }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+legend { padding: 0 6px 4px; line-height: 20px; color: var(--soft); }
+.options { display: grid; grid-template-columns: repeat(2, minmax(0, max-content)); gap: 0 4px; }
+/* As high as the others, and narrower. */
+.options:not(:has(> :nth-child(3))) { grid-template-columns: minmax(0, max-content); }
+.picks :is(label, summary) { display: flex; align-items: center; gap: 7px; min-height: 28px; padding: 0 6px; border-radius: 6px; cursor: pointer; }
 .picks input { appearance: none; flex: none; display: grid; place-content: center; width: 14px; height: 14px; margin: 0 2px 0 0; border: 1px solid var(--edge); border-radius: 3px; cursor: pointer; }
 .picks input::before { content: ""; width: 8px; height: 8px; background: var(--ink); border-radius: 1px; scale: 0; }
 .picks input:checked { border-color: var(--ink); }
 .picks input:checked::before { scale: 1; }
 .picks .icon.line { margin: -1px; color: var(--soft); }
-.picks summary { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px 0 36px; border-radius: 6px; list-style: none; }
+.picks summary { list-style: none; }
+.picks details[open] { grid-column: 1 / -1; }
 .picks summary::-webkit-details-marker { display: none; }
-.picks summary:hover { background: color-mix(in oklab, var(--fill) 50%, var(--base)); }
-.picks details > :not(summary) { padding: 2px 12px 6px 36px; font-size: 13px; line-height: 18px; color: var(--soft); overflow-wrap: anywhere; }
+.picks :is(label, summary):hover { background: var(--card); }
+.picks details > :not(summary) { padding: 2px 8px 6px 28px; font-size: 13px; line-height: 18px; color: var(--soft); overflow-wrap: anywhere; }
 .picks pre { font-size: 12px; line-height: 16px; }
-.picks .text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.picks .text { min-width: 0; overflow-wrap: anywhere; }
 .number { color: var(--soft); }
 .more { display: none; }
 
-.settings button { border: 0; background: none; }
-.settings-link { display: flex; align-items: center; border-radius: 6px; flex: none; margin: auto 0 12px; min-height: 40px; padding: 0 12px; text-align: left; color: var(--soft); }
-.settings-link:hover, .settings button:hover { background: var(--fill); color: var(--ink); }
-
 :root:has(main.light) { color-scheme: light; }
 :root:has(main.dark) { color-scheme: dark; }
-main:has(> .settings) { grid-column: 1 / -1; margin: 0; min-height: 100dvh; border-radius: 0; }
-main:has(> .settings)::after { content: none; }
-.settings-header, .settings { width: min(100%, 680px); margin-inline: auto; padding-inline: var(--gap); }
-.settings-header { padding-top: var(--gap); }
-.settings-header .back { display: inline-flex; align-items: center; min-height: 44px; color: var(--soft); }
-.settings-header .back:hover { color: var(--ink); }
-.settings-header h1 { margin: var(--gap) 0 16px; font-size: 24px; line-height: 32px; font-weight: 600; }
-.settings { padding-bottom: var(--gap); }
+.settings { display: grid; gap: 12px; width: min(100%, 760px); padding: 8px var(--gap) 48px; }
+.settings h2 { font-weight: 500; }
+.settings > h2 { margin-top: 24px; }
+.settings .themes button, .setting button { border: 0; background: none; }
+.setting button:hover { background: var(--fill); color: var(--ink); }
+.settings dl { display: grid; gap: 6px; }
+.settings dl > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px; }
+.settings dd a, .repos a { text-decoration: underline; text-decoration-color: var(--wire); text-decoration-thickness: 1px; text-underline-offset: 4px; }
+.settings dd a:hover, .repos a:hover { text-decoration-color: currentColor; }
+.repos li { display: grid; grid-template-columns: minmax(0, 1fr) 200px; gap: 4px 24px; padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.repos li:last-child { border-bottom: 1px solid var(--line); }
+/* A heading with something to do next to it. */
+.title { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; }
 .setting { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-block: 1px solid var(--line); }
-.settings h2 { margin: 12px 0 8px; color: var(--soft); font-size: 14px; }
-.setting + h2 { margin-top: 28px; }
 .setting span { overflow-wrap: anywhere; }
 .setting button { min-height: 36px; padding: 0 10px; }
 .setting form button { background: var(--card); }
@@ -199,7 +208,7 @@ main:has(> .settings)::after { content: none; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 16px; }
 .cards > li { display: grid; }
 /* What there is to read lies on a second surface, which only a light edge and its shadow set apart.
-   The health is a colour along the bottom edge, below all text. */
+   In the list, the health is a colour along the bottom edge, below all text. */
 .card { isolation: isolate; position: relative; display: flex; flex-direction: column; min-width: 0; padding: 4px 4px 5px; background: var(--card); border-radius: 16px; box-shadow: inset 0 0 0 1px light-dark(rgb(0 0 0 / .06), rgb(255 255 255 / .06)); }
 .card::before { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: inherit; background: var(--tone, none); opacity: var(--much); mask: linear-gradient(to top, #000 2px, transparent 12px); }
 .card.good { --tone: var(--good); --much: .4; }
@@ -221,6 +230,7 @@ main:has(> .settings)::after { content: none; }
 
 /* The same two surfaces as a card, over the full width. What hangs together stands in columns. */
 .one { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding-bottom: var(--gap); }
+.one > .picks { padding-bottom: 0; }
 .cards + .panel { margin-top: 24px; }
 .panel header { display: flex; gap: 12px; }
 .panel h2 { flex: 1; }
@@ -331,7 +341,7 @@ a.node:hover { background: var(--fill); }
 .drawer::backdrop { background: rgb(0 0 0 / 0.45); opacity: 0; transition: opacity 0.2s, display 0.2s allow-discrete, overlay 0.2s allow-discrete; }
 .drawer[open]::backdrop { opacity: 1; }
 .outside { position: absolute; inset: 0; cursor: default; }
-.sheet { position: absolute; z-index: 1; inset: var(--frame) var(--frame) var(--frame) auto; border-radius: var(--round); display: grid; align-content: start; gap: 14px; width: 560px; overflow: auto; overscroll-behavior: contain; padding: 16px 24px 32px; background: var(--ground); translate: calc(100% + var(--frame)) 0; transition: translate 0.2s cubic-bezier(0.2, 0, 0, 1); }
+.sheet { position: absolute; z-index: 1; inset: var(--frame) var(--frame) var(--frame) auto; border-radius: var(--round); display: grid; grid-auto-rows: max-content; align-content: start; gap: 14px; width: 680px; max-width: calc(100% - 2 * var(--frame)); overflow: auto; overscroll-behavior: contain; padding: 16px 24px 32px; background: var(--ground); translate: calc(100% + var(--frame)) 0; transition: translate 0.2s cubic-bezier(0.2, 0, 0, 1); }
 .drawer[open] .sheet { translate: 0 0; }
 @starting-style {
   .drawer[open]::backdrop { opacity: 0; }
@@ -398,6 +408,12 @@ a.node:hover { background: var(--fill); }
 .lines .list { margin: 2px -4px 0; }
 .lines .list li { padding-inline: 4px; }
 .warnings { display: grid; gap: 10px; overflow-wrap: anywhere; }
+.code { max-height: 480px; overflow: auto; padding: 10px 12px; font-size: 12px; line-height: 18px; white-space: pre; overflow-wrap: normal; background: var(--card); border-radius: 8px; }
+/* The sign in front of a line says it as well. */
+.diff > * { display: block; width: max-content; min-width: calc(100% + 24px); margin-inline: -12px; padding-inline: 12px; text-decoration: none; color: var(--soft); }
+.diff ins { color: var(--ink); background: color-mix(in oklab, var(--good) 18%, transparent); }
+.diff del { color: var(--ink); background: color-mix(in oklab, var(--bad) 18%, transparent); }
+.about { max-width: 36ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fields-list { display: grid; gap: 4px; }
 .fields-list li { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; font-size: 14px; }
 .panel > .said, .note, .lines { padding: 8px 13px 4px; overflow-wrap: anywhere; }
@@ -416,13 +432,20 @@ a.node:hover { background: var(--fill); }
   main { flex: 1; min-height: 0; margin: 0; border-radius: var(--round) var(--round) 0 0; }
   main::after { content: none; }
   .top { position: static; }
-  .sheet { inset: 0; width: 100%; border-radius: 0; }
+  .sheet { inset: 0; width: 100%; max-width: none; border-radius: 0; }
+  .repos li { grid-template-columns: minmax(0, 1fr); }
   .side { position: static; height: auto; flex-flow: row wrap; align-items: center; gap: 0 12px; padding: 0 16px; }
   .brand { margin: 0 auto 0 0; padding: 0; }
-  .more { display: block; order: 2; min-height: 40px; padding: 0 12px; background: var(--card); border: 0; }
-  .picks { display: none; order: 3; flex-basis: 100%; padding: 8px 0; margin-inline: -12px; }
-  .picks.open { display: block; }
-  .settings-link { margin: 0; padding: 0 4px; min-height: 44px; }
+  .menu { display: flex; margin: 0 -8px 0 0; gap: 0; }
+  .menu a { min-height: 44px; padding: 0 8px; }
+  .menu a, .menu a:hover, .menu [aria-current], .menu [aria-current]:hover { background: none; }
+  .menu .icon { display: none; }
+  /* Open, they would fill the screen before the first application. */
+  .more { display: block; min-height: 44px; margin-bottom: 12px; padding: 0 12px; background: var(--card); border: 0; }
+  .one > .more { justify-self: start; margin: 0; }
+  .picks:not(.open) { display: none; }
+  .picks { display: grid; }
+  .options, .options:not(:has(> :nth-child(3))) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .setting button { min-height: 44px; padding-inline: 8px; }
   .picks label, .picks summary { min-height: 44px; }
   .form input:not([type=checkbox]), .form select { height: 44px; font-size: 16px; }
@@ -445,8 +468,6 @@ a.node:hover { background: var(--fill); }
 @media (forced-colors: active) {
   .icon, .picks input::before { forced-color-adjust: none; }
   .card, .node, .sheet { border: 1px solid; }
-  /* No shell has a colour here, so the word shows. */
   .card::before { content: none; }
-  .card .hidden { position: static; width: auto; height: auto; clip-path: none; }
-  .node[aria-current] { outline: 2px solid Highlight; }
+  .node[aria-current], .menu [aria-current] { outline: 2px solid Highlight; }
 }
