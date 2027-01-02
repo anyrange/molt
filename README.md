@@ -25,7 +25,7 @@ namespaces:               # must already exist
 Install the chart and view logs:
 
 ```sh
-helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.3.0/molt-0.3.0.tgz \
+helm upgrade --install molt https://github.com/anyrange/molt/releases/download/v0.4.0/molt-0.4.0.tgz \
   -n molt --create-namespace -f values.yaml
 kubectl -n molt logs deploy/molt
 ```
@@ -113,7 +113,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://molt-webhook.molt.svc:8081
 
 molt answers `202` and checks everything it follows. It doesn't read the body, and only ever believes the registry itself, so a request can't make it deploy something else. Polling goes on as before, in case a request gets lost.
 
-The port is open only inside the cluster. To reach it from outside, make an Ingress with HTTPS for the Service `molt-webhook`.
+The port is open only inside the cluster. To reach it from outside, make an Ingress or HTTPRoute with HTTPS for the Service `molt-webhook`.
 
 ## Web page
 
@@ -144,6 +144,18 @@ ui:
   ingress:
     className: nginx
     tlsSecret: molt-tls   # omit if the controller provides a certificate
+```
+
+With Gateway API, name the Gateway instead, and the chart makes an HTTPRoute and no Ingress. The Gateway needs an HTTPS listener for the hostname:
+
+```yaml
+ui:
+  enabled: true
+  host: molt.example.com
+  httpRoute:
+    parentRefs:
+      - name: my-gateway
+        namespace: my-gateway-namespace
 ```
 
 The page bundles Atkinson Hyperlegible Next and Commit Mono under the SIL Open Font License ([src/ui/font-license.txt](src/ui/font-license.txt)).
