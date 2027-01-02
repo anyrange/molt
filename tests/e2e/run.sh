@@ -259,6 +259,22 @@ k -n molt rollout status deploy/molt --timeout=60s >/dev/null
 polls 3
 for w in $FORCED deployment/versions; do [ "$(generation "$w")" = 2 ] || fail "$w was rolled out"; done
 
+say "A pause holds both the version and pin until the next check after resume"
+k -n kinds annotate deployment versions molt/paused=true molt/pin=true
+version 1.36 1.12.0
+polls 2
+[ "$(image_of 'containers[1].image')" = "$host/private/versions:1.10.0" ] || fail "paused app changed"
+k -n kinds annotate deployment versions molt/paused-
+pinned() { image_of 'containers[1].image' | grep -Eq "^$host/private/versions:1.12.0@sha256:[0-9a-f]{64}$"; }
+until_ok 45 pinned
+until_ok 60 up deployment/versions
+[ "$(image_of 'initContainers[0].image')" = "$(image_of 'containers[1].image')" ] || fail "init and app pins differ"
+k -n kinds get deployment versions -o json | jq -e '.metadata.annotations["molt/previous"] | contains("1.10.0@sha256:")' >/dev/null
+version 1.37 1.13.0
+next_pin() { image_of 'containers[1].image' | grep -Eq "^$host/private/versions:1.13.0@sha256:[0-9a-f]{64}$"; }
+until_ok 45 next_pin
+until_ok 60 up deployment/versions
+
 else
 
 say "The webhook makes molt look at once, but only with its token"
@@ -283,7 +299,7 @@ is_at public "$was"
 [ "$(hook "$token")" = 202 ] || fail "the token is refused"
 until_ok 10 at public $((was + 1))
 until_ok 45 runs public 1.37
-logged "the webhook asked for a check" || fail "the log says nothing"
+logged "someone asked for a check" || fail "the log says nothing"
 ! k -n molt logs deploy/molt | grep -qF "$token" || fail "the log has the token"
 push 1.36 public/app
 sleep 2
@@ -338,7 +354,8 @@ expect yes list pods -n private
 expect yes list replicasets.apps -n private
 expect yes list services -n private
 expect yes list ingresses.networking.k8s.io -n private
-for no in "get pods -n private" "list pods -n outside" "list secrets -n private" "watch pods -n private" "create pods/exec -n private"; do expect no $no; done
+expect yes list events -n private
+for no in "delete pods -n private" "get pods -n private" "list pods -n outside" "list secrets -n private" "watch pods -n private" "create pods/exec -n private"; do expect no $no; done
 
 say "With a host, the page also has that name, and no other"
 ! k -n molt get ingress -o name | grep . || fail "there is an Ingress"
@@ -374,12 +391,13 @@ until_ok 45 at public 4
 until_ok 45 runs public 1.37
 new="$(saved public)"; new="${new#*@}"
 [ "$before" != "$(saved public)" ] || fail "the saved digest is the same"
-until_ok 15 shown "\"revision\":4,\"at\":[0-9]*,\"by_molt\":true,\"images\":\[{\"image\":\"$host/public/app:latest\",\"digest\":\"$new\""
+until_ok 15 shown "\"revision\":4,\"at\":[0-9]*,\"by_molt\":true,\"restarted\":false,\"images\":\[{\"image\":\"$host/public/app:latest\",\"digest\":\"$new\""
 # What the new pod says that it runs, and not only what molt asked for.
 until_ok 15 shown "\"digest\":\"$new\",\"status\":\"Running\""
-shown '"kind":"StatefulSet","name":"part","policy":"force"' || fail "the page has no StatefulSet"
-until_ok 15 shown '"ready":2,"wanted":2,[^}]*"held":1,"hold":"partition 1"' || fail "the page doesn't say what the partition keeps"
-shown '"kind":"DaemonSet","name":"manual-daemon"' || fail "the page has no DaemonSet"
+# Keys can move when the board gains fields. Check the values on the same object.
+on_board() { grep '"loaded":true' "$work/live" | tail -1 | sed 's/^data: //' | jq -e "$1" >/dev/null; }
+until_ok 15 on_board 'any(.apps[]; .space=="kinds" and .kind=="StatefulSet" and .name=="part" and .policy=="force" and .ready==2 and .wanted==2 and .held==1 and .hold=="partition 1")'
+until_ok 15 on_board 'any(.apps[]; .space=="kinds" and .kind=="DaemonSet" and .name=="manual-daemon")'
 real_pods() { for w in set part manual daemon manual-daemon versions; do k -n kinds get pod -l "app=$w" -o json; done | jq -r '.items[] | select(.metadata.ownerReferences[0].name | startswith("set-") | not) | .metadata.name' | sort; }
 page_pods() { grep '"loaded":true' "$work/live" | tail -1 | sed 's/^data: //' | jq -r '.apps[] | select(.space == "kinds") | .rollouts[].pods[].name' | sort; }
 all_pods() { [ "$(real_pods | grep -c .)" = 8 ] && [ "$(real_pods)" = "$(page_pods)" ]; }

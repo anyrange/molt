@@ -93,18 +93,41 @@ test "only what leads to the Deployment's pods shows as its traffic" {
         r#"{"metadata":{"name":"other"},"spec":{"selector":{"app":"a","tier":"db"}}}"#
         r#"{"metadata":{"name":"by-hand"},"spec":{"type":"ClusterIP"}}"#
     ]]
-    let ingress = std.json.decode<IngressItem>(r#"{"metadata":{"name":"site"},"spec":{"tls":[{"secretName":"hidden"}],"rules":[{"host":"a.example","http":{"paths":[{"path":"/","backend":{"service":{"name":"web","port":{"number":80}}}},{"path":"/db","backend":{"service":{"name":"other"}}}]}}]}}"#)?
+    let ingress = std.json.decode<IngressItem>(r#"{"metadata":{"name":"site"},"spec":{"ingressClassName":"nginx","tls":[{"secretName":"hidden","hosts":["a.example"]}],"rules":[{"host":"a.example","http":{"paths":[{"path":"/","backend":{"service":{"name":"web","port":{"number":80}}}},{"path":"/db","backend":{"service":{"name":"other"}}}]}}]}}"#)?
     let fallback = std.json.decode<IngressItem>(r#"{"metadata":{"name":"rest"},"spec":{"defaultBackend":{"service":{"name":"web"}}}}"#)?
     let unrelated = std.json.decode<IngressItem>(r#"{"metadata":{"name":"none"},"spec":{"rules":[{"host":"b.example","http":{"paths":[{"path":"/","backend":{"service":{"name":"other"}}}]}}]}}"#)?
     let route = std.json.decode<HttpRoute>(r#"{"metadata":{"name":"gate"},"spec":{"hostnames":["c.example"],"rules":[{"backendRefs":[{"name":"web","port":80},{"name":"web","namespace":"elsewhere"}]}]}}"#)?
     let a = apps_of([(.Deployment, [app])], Past {}, 0, Traffic { services, ingresses: [ingress, fallback, unrelated], routes: [route] })[0].clone()
-    assert a.services == [molt.ui.Service { name: "web", reach: "ClusterIP", ports: [80, 443] }]
+    assert a.services == [molt.ui.Service { name: "web", reach: "ClusterIP", ports: [80, 443], targets: ["80 to http", "443 to 8443"] }]
     assert a.entries == [
         molt.ui.Entry { name: "gate", kind: "HTTPRoute", ways: [molt.ui.Way { host: "c.example", path: "/", service: "web" }] }
         molt.ui.Entry { name: "rest", kind: "Ingress", ways: [molt.ui.Way { service: "web" }] }
-        molt.ui.Entry { name: "site", kind: "Ingress", ways: [molt.ui.Way { host: "a.example", path: "/", service: "web" }] }
+        molt.ui.Entry { name: "site", kind: "Ingress", class: "nginx", secure: ["a.example"], ways: [molt.ui.Way { host: "a.example", path: "/", service: "web" }] }
     ]
     assert !std.json.encode(a).contains("hidden")
+}
+
+priv fn asked(at: str) -> str { "\"kubectl.kubernetes.io/restartedAt\":\"$at\"" }
+
+test "a restart by hand says so, and only the one that it caused" {
+    let apps = read(APP, [set(1, asked("1970-01-01T00:00:01Z")), set(2, asked("1970-01-01T00:00:02Z")), set(3, asked("1970-01-01T00:00:02Z")), set(4, "${asked("1970-01-01T00:00:02Z")},${by_molt("1970-01-01T00:00:04Z", "sha256:new")}")], [])?
+    assert [r.restarted for r in apps[0].rollouts] == [false, false, true, false] && apps[0].rollouts[0].by_molt
+}
+
+test "warnings belong to the workload that they are about, newest first" {
+    let apps = read(APP, [set(4, "")], [r#"{"metadata":{"name":"app-4-a","ownerReferences":[{"uid":"s4"}]}}"#])?
+    let events = std.json.decode<Listed<Event>>(r#"{"items":[
+        {"involvedObject":{"kind":"Pod","name":"app-4-a"},"reason":"Unhealthy","message":"Readiness probe failed","count":3,"lastTimestamp":"1970-01-01T00:00:10Z","eventTime":null},
+        {"involvedObject":{"kind":"Deployment","name":"app"},"reason":"Odd","message":"x","eventTime":"1970-01-01T00:00:20.000000Z","series":{"count":5,"lastObservedTime":"1970-01-01T00:00:30.000000Z"}},
+        {"involvedObject":{"kind":"ReplicaSet","name":"app-4"},"reason":"FailedCreate","message":"quota"},
+        {"involvedObject":{"kind":"Pod","name":"other"},"reason":"BackOff","message":"y"},
+        {"involvedObject":{"kind":"StatefulSet","name":"app"},"reason":"BackOff","message":"z"}]}"#)?
+    warn(mut apps, events.items)
+    assert apps[0].warnings == [
+        molt.ui.Warning { about: "app", reason: "Odd", text: "x", times: 5, at: 30 }
+        molt.ui.Warning { about: "app-4-a", reason: "Unhealthy", text: "Readiness probe failed", times: 3, at: 10 }
+        molt.ui.Warning { about: "app-4", reason: "FailedCreate", text: "quota" }
+    ]
 }
 
 /// A StatefulSet with three pods, and a DaemonSet of the same name, on three nodes.
@@ -174,4 +197,31 @@ test "health of a DaemonSet, and of pods that never become ready" {
     let w = stateful(ROLLING, ALL_NEW.replace("\"readyReplicas\":3", "\"readyReplicas\":2"))?
     assert health_of(.StatefulSet, w, counted(.StatefulSet, w), slow, 1100) == .Rolling
     assert health_of(.StatefulSet, w, counted(.StatefulSet, w), slow, 2000) == .Failing
+}
+
+test "workloads from Git show with or without a policy, and say who chooses their images" {
+    let policy = "\"molt/policy\":\"force\""
+    let a = read(APP.replace(policy, "\"molt/source\":\"shop\""), [set(4, "")], [])?[0].clone()
+    assert a.source == "shop" && a.release == "suite" && a.from_git && a.policy == "" && !a.paused
+    assert [i.image.clone() for i in a.images] == ["a:1", "side:1"] && a.health == .Ready
+    assert read(APP.replace(policy, "$policy,\"molt/source\":\"shop\""), [], [])?[0].from_git
+    let b = read(APP.replace(policy, "$policy,\"molt/source\":\"shop\",\"molt/image-owner\":\"registry\",\"molt/paused\":\"true\""), [], [])?[0].clone()
+    assert b.source == "shop" && !b.from_git && b.paused && [i.image.clone() for i in b.images] == ["a:1"]
+}
+
+test "a pinned image shows as the tag that it follows, and a rollback as what it changes" {
+    let (old, new) = ("sha256:0000000000000000000000000000000000000000000000000000000000000000", "sha256:1111111111111111111111111111111111111111111111111111111111111111")
+    let text = APP.replace("\"image\":\"a:1\"", "\"name\":\"app\",\"image\":\"a:1@$new\"").replace("a:1@sha256:new\"", "a:1@$new\",\"molt/pinned\":\"app=a:1@$new\"")
+    let apps = read(text, [], [])?
+    assert apps[0].images == [molt.ui.Tagged { image: "a:1", digest: new.clone() }]
+    let w = molt.Workload {
+        kind: .Deployment, space: "n", name: "app", version: "9", policy: "force", deployed: "a:1@$new", pull_secrets: [], paused: true, blocked: "because"
+        slots: [molt.Slot { name: "app", image: "a:1", pull: "Always" }], previous: "app=a:1@$old=a:1@$new"
+    }
+    judge(mut apps, w)
+    assert apps[0].paused && apps[0].blocked == "because" && apps[0].version == "9" && apps[0].undo == [molt.ui.Swap { name: "app", from: "a:1@$new", to: "a:1@$old" }]
+    // Someone deployed something else since then.
+    w.deployed = "a:1@sha256:other"
+    judge(mut apps, w)
+    assert apps[0].undo.is_empty()
 }

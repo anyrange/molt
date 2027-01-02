@@ -47,7 +47,24 @@ spec:
               value: {{ join "," $names | quote }}
             - name: MOLT_INTERVAL
               value: {{ .Values.interval | quote }}
+            {{- with .Values.sources }}
+            - name: MOLT_SOURCES
+              value: {{ mustToJson . | quote }}
+            {{- range $i, $source := . }}
+            {{- with $source.existingSecret }}
+            - name: MOLT_GIT_TOKEN_{{ $i }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: token
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.ui.enabled }}
+            {{- if .Values.ui.controls }}
+            - name: MOLT_UI_CONTROLS
+              value: "true"
+            {{- end }}
             - name: MOLT_UI_PORT
               value: "8080"
             {{- with .Values.ui.host }}

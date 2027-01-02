@@ -1,4 +1,13 @@
 {{- range .Values.namespaces }}
+{{- $space := .name }}
+{{- $git := false }}
+{{- $delete := false }}
+{{- range $.Values.sources }}
+{{- if eq .namespace $space }}
+{{- $git = true }}
+{{- if .prune }}{{- $delete = true }}{{- end }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -14,14 +23,30 @@ rules:
     resources: [replicasets, controllerrevisions]
     verbs: [list]
   - apiGroups: [""]
-    resources: [pods, services]
+    resources: [pods, services, events]
     verbs: [list]
+  {{- if $.Values.ui.controls }}
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  {{- end }}
   - apiGroups: [networking.k8s.io]
     resources: [ingresses]
     verbs: [list]
   - apiGroups: [gateway.networking.k8s.io]
     resources: [httproutes]
     verbs: [list]
+  {{- end }}
+  {{- if $git }}
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets]
+    verbs: [get, watch, create{{ if $delete }}, delete{{ end }}]
+  - apiGroups: [""]
+    resources: [services, configmaps]
+    verbs: [get, list, watch, create, patch{{ if $delete }}, delete{{ end }}]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [get, list, watch, create, patch{{ if $delete }}, delete{{ end }}]
   {{- end }}
   {{- with .pullSecrets }}
   - apiGroups: [""]

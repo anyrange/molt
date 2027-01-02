@@ -9,12 +9,10 @@ pub const RESTARTED: str = "molt/restarted-at"
 
 /// Talks to the Kubernetes API at `base`, with the pod's own service account. With `history`, each
 /// rollout also notes its digests on the pods, so that old revisions say what they ran.
-pub layer Cluster.Live(move base: str, move token_path: str, history: bool): Cluster needs { http.Client, std.sys.Fs } {
+pub layer Cluster.Live(move base: str, move token_path: str, history: bool): Cluster needs { http.Client, std.sys.Clock, std.sys.Fs } {
     fn workloads(space: str, kind: Kind) -> Vec<Workload> fails { Trouble } {
         let list = read<WorkloadList>(token_path, "$base/apis/apps/v1/namespaces/$space/${kind.plural()}")?
-        let out: Vec<Workload> = []
-        for item in list.items { if read_workload(kind, item) is .Some(w) { out.push(w) } }
-        out
+        followed_workloads(kind, list)
     }
     fn logins(space: str, secret: str) -> Vec<Login> fails { Trouble } {
         let found = read<Secret>(token_path, "$base/api/v1/namespaces/$space/secrets/$secret")?
@@ -30,11 +28,38 @@ pub layer Cluster.Live(move base: str, move token_path: str, history: bool): Clu
     }
 }
 
+priv fn followed_workloads(kind: Kind, list: WorkloadList) -> Vec<Workload> needs { std.sys.Clock } {
+    let out: Vec<Workload> = []
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    for item in list.items { if read_workload(kind, item, now) is .Some(w) { out.push(w) } }
+    out
+}
+
+/// The page needs both pod ownership and the exact snapshot for its controls.
+/// Decode both views of the same response without making a second list request.
+pub fn inventory_of<T: std.Json>(base: str, token_path: str, space: str, kind: Kind) -> (T, Vec<Workload>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Trouble }
+{
+    let url = "$base/apis/apps/v1/namespaces/$space/${kind.plural()}"
+    let answer = accepted(call(token_path, http.ClientRequest.get(url))?)?
+    let list = answer.json<WorkloadList>() catch { e => fail trouble(e.describe()) }
+    (decoded<T>(move answer)?, followed_workloads(kind, list))
+}
+
 /// Reads the token each time, as Kubernetes replaces it about every hour.
-priv fn call(token_path: str, move unsigned: http.ClientRequest) -> http.ClientResponse needs { http.Client, std.sys.Fs } fails { Trouble } {
+priv fn with_token(token_path: str, move request: http.ClientRequest) -> http.ClientRequest needs { std.sys.Fs } fails { Trouble } {
     let token = std.sys.Fs.read_text(token_path) catch { _ => fail trouble("can't read the service account token") }
-    let request = unsigned.with_bearer(token.trim()) catch { _ => fail trouble("the service account token isn't valid") }
+    request.with_bearer(token.trim()) catch { _ => fail trouble("the service account token isn't valid") }
+}
+priv fn call(token_path: str, move unsigned: http.ClientRequest) -> http.ClientResponse needs { http.Client, std.sys.Fs } fails { Trouble } {
+    let request = with_token(token_path, move unsigned)?
     http.Client.execute(request) catch { e => fail trouble(e.describe()) }
+}
+/// Sends a merge patch, or whatever else `request` is, which must work.
+pub fn write(token_path: str, move request: http.ClientRequest, body: str) needs { http.Client, std.sys.Fs } fails { Trouble } {
+    let media = if request.method == .Patch { "application/merge-patch+json" } else { "application/json" }
+    let request = request.with_json_body(body).with_header("Content-Type", media) catch { _ => fail trouble("can't make the request") }
+    let _ = accepted(call(token_path, request)?)?
 }
 priv fn accepted(move answer: http.ClientResponse) -> http.ClientResponse fails { Trouble } {
     answer.filter_status_ok() catch { e => fail trouble(e.describe()) }
@@ -57,7 +82,10 @@ pub fn find<T: std.Json>(token_path: str, url: str) -> Option<T> needs { http.Cl
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct Meta { name: str = "", r#namespace: str = "", resource_version: str = "", annotations: Map<str, str> = Map.new() }
+priv struct Meta { name: str = "", r#namespace: str = "", resource_version: str = "", generation: i64 = 0, creation_timestamp: str = "", managed_fields: Vec<Edit> = [], annotations: Map<str, str> = Map.new() }
+/// When someone last changed a part of the object. Changes of its status have `subresource: status`.
+@derive(std.Json)
+priv struct Edit { time: str = "", subresource: str = "" }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Container { pub name: str = "", pub image: str = "", pub image_pull_policy: str = "" }
@@ -75,14 +103,22 @@ pub struct Partition { pub partition: u64 = 0 }
 pub struct UpdateStrategy { pub r#type: str = "", pub rolling_update: Option<Partition> = .None }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct WorkloadSpec { template: PodTemplate, update_strategy: UpdateStrategy = UpdateStrategy {} }
+priv struct WorkloadSpec { replicas: u64 = 1, min_ready_seconds: i64 = 0, template: PodTemplate, update_strategy: UpdateStrategy = UpdateStrategy {} }
 @derive(std.Json)
-priv struct WorkloadItem { metadata: Meta, spec: WorkloadSpec }
+priv struct WorkloadItem { metadata: Meta, spec: WorkloadSpec, status: RolloutStatus = RolloutStatus {} }
 @derive(std.Json)
 priv struct WorkloadList { items: Vec<WorkloadItem> = [] }
 
-priv fn read_workload(kind: Kind, item: WorkloadItem) -> Option<Workload> {
-    let .Some(policy) = item.metadata.annotations.lookup(POLICY) else { return .None }
+/// `now` is in seconds.
+priv fn read_workload(kind: Kind, item: WorkloadItem, now: i64) -> Option<Workload> {
+    let notes = item.metadata.annotations
+    let .Some(policy) = notes.lookup(POLICY) else { return .None }
+    let paused = flag(notes, PAUSED)
+    let pin = flag(notes, PIN)
+    let blocked = ""
+    if paused is .None { blocked = "`$PAUSED` is `${notes.lookup(PAUSED) ?? ""}`: it must be `true` or `false`" }
+    else if pin is .None { blocked = "`$PIN` is `${notes.lookup(PIN) ?? ""}`: it must be `true` or `false`" }
+    else { blocked = failed_rollout(kind, item, now) }
     let pod = item.spec.template.spec
     .Some(Workload {
         kind
@@ -94,6 +130,12 @@ priv fn read_workload(kind: Kind, item: WorkloadItem) -> Option<Workload> {
         slots: pod.slots()
         pull_secrets: [s.name.clone() for s in pod.image_pull_secrets]
         hold: holds(item.spec.update_strategy)
+        paused: paused ?? false
+        blocked
+        pin: pin ?? false
+        pinned: notes.lookup(PINNED) ?? ""
+        previous: notes.lookup(PREVIOUS) ?? ""
+        from_git: notes.contains(SOURCE) && notes.lookup(IMAGE_OWNER) != .Some("registry")
     })
 }
 
@@ -173,7 +215,7 @@ priv struct NewImage { name: str, image: str }
 @std.Json(rename_all: "camelCase")
 priv struct PatchPod { @std.Json(omit_empty) init_containers: Vec<NewImage>, @std.Json(omit_empty) containers: Vec<NewImage> }
 @derive(std.Json)
-priv struct PatchTemplate { metadata: PodMeta, @std.Json(omit_empty) spec: Option<PatchPod> }
+priv struct PatchTemplate { @std.Json(omit_empty) metadata: Option<PodMeta>, @std.Json(omit_empty) spec: Option<PatchPod> }
 @derive(std.Json)
 priv struct PatchSpec { template: PatchTemplate }
 @derive(std.Json)
@@ -181,14 +223,24 @@ priv struct Patch { metadata: PatchMeta, @std.Json(omit_empty) spec: Option<Patc
 
 priv fn patch(w: Workload, deployed: str, restart: Option<str>, steps: Vec<Step>, history: bool) -> str {
     let mine = Map.new<str, str>()
-    mine.insert(DEPLOYED.clone(), deployed.clone())
+    if !deployed.is_empty() || !w.deployed.is_empty() { mine.insert(DEPLOYED.clone(), deployed.clone()) }
+    let pinned = w.pinned.clone()
+    for note in w.notes {
+        mine.insert(note.0.clone(), note.1.clone())
+        if note.0 == PINNED { pinned = note.1.clone() }
+    }
     let spec: Option<PatchSpec> = .None
-    if restart is .Some(at) {
+    // Another image replaces the pods by itself.
+    if restart.is_some() || !steps.is_empty() {
         let pods = Map.new<str, str>()
-        pods.insert(RESTARTED.clone(), at.clone())
-        if history { pods.insert(DEPLOYED.clone(), deployed.clone()) }
+        if restart is .Some(at) { pods.insert(RESTARTED.clone(), at.clone()) }
+        if history {
+            pods.insert(DEPLOYED.clone(), deployed.clone())
+            if !pinned.is_empty() { pods.insert(PINNED.clone(), pinned) }
+        }
+        let meta: Option<PodMeta> = if pods.len() == 0 { .None } else { .Some(PodMeta { annotations: pods }) }
         let images: Option<PatchPod> = if steps.is_empty() { .None } else { .Some(PatchPod { init_containers: new_images(w, steps, true), containers: new_images(w, steps, false) }) }
-        spec = .Some(PatchSpec { template: PatchTemplate { metadata: PodMeta { annotations: pods }, spec: images } })
+        spec = .Some(PatchSpec { template: PatchTemplate { metadata: meta, spec: images } })
     }
     std.json.encode(Patch { metadata: PatchMeta { resource_version: w.version.clone(), annotations: mine }, spec })
 }
@@ -197,7 +249,7 @@ priv fn new_images(w: Workload, steps: Vec<Step>, first: bool) -> Vec<NewImage> 
     let out: Vec<NewImage> = []
     for s in w.slots {
         if s.first != first || s.pull == "Never" { continue }
-        for step in steps { if step.from == s.image { out.push(NewImage { name: s.name.clone(), image: step.to.clone() }) } }
+        for step in steps { if step.from == s.image && (step.name.is_empty() || step.name == s.name) { out.push(NewImage { name: s.name.clone(), image: step.to.clone() }) } }
     }
     out
 }

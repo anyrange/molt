@@ -1,0 +1,380 @@
+/// Runs the real poll and [[control]] against one workload in memory.
+namespace molt
+
+priv fn sha(n: u64) -> str {
+    let tail = "$n"
+    let out = "sha256:"
+    for _ in tail.len()..64 { out.push("0") }
+    out.push(tail)
+    out
+}
+
+priv struct World {
+    w: Workload
+    /// The digest of each image, as a number.
+    tags: Map<str, u64> = Map.new()
+    versions: Vec<str> = []
+    /// What molt asked of the registry and of pull secrets.
+    asked: u64 = 0
+    writes: u64 = 0
+    rollouts: u64 = 0
+    /// Refuses writes, as when something else changed the workload.
+    raced: bool = false
+    /// What [[Checks]] heard: `name: problem`.
+    heard: Vec<str> = []
+}
+
+priv fn world(policy: str, images: Vec<str>) -> World {
+    let slots = [Slot { name: "c$i", image: images[i].clone(), pull: "Always" } for i in 0..images.len()]
+    World { w: Workload { kind: .Deployment, space: "n", name: "app", version: "1", policy: policy.clone(), deployed: "", slots, pull_secrets: ["s"] } }
+}
+
+/// Like Kubernetes: one write changes it all, and the annotations are read back from it.
+priv fn World.write(mut s: World, w: Workload, deployed: str, restart: Option<str>, steps: Vec<Step>) -> bool {
+    if s.raced || w.version != s.w.version { return false }
+    s.writes += 1
+    if restart.is_some() || !steps.is_empty() { s.rollouts += 1 }
+    for slot in mut s.w.slots {
+        let now = slot.image.clone()
+        for step in steps { if step.from == now && (step.name.is_empty() || step.name == slot.name) { slot.image = step.to.clone() } }
+    }
+    s.w.deployed = deployed.clone()
+    for note in w.notes {
+        if note.0 == PAUSED { s.w.paused = note.1 == "true"; s.w.blocked = "" }
+        if note.0 == PINNED { s.w.pinned = note.1.clone() }
+        if note.0 == PREVIOUS { s.w.previous = note.1.clone() }
+    }
+    s.w.version = "${(std.num.parse_u64(s.w.version) ?? 0) + 1}"
+    true
+}
+
+priv layer WorldCluster(state: std.sync.Shared<std.sync.Mutex<World>>): Cluster {
+    fn workloads(_space: str, kind: Kind) -> Vec<Workload> fails { Trouble } {
+        let out: Vec<Workload> = []
+        Shared.with_mutex<World, ()>(state) { mut s => if s.w.kind == kind { out.push(s.w.clone()) } }
+        out
+    }
+    fn logins(_space: str, _secret: str) -> Vec<Login> fails { Trouble } {
+        Shared.with_mutex<World, ()>(state) { mut s => s.asked += 1 }
+        []
+    }
+    fn save(w: Workload, deployed: str, restart: Option<str>, steps: Vec<Step>) fails { Trouble } {
+        let done = false
+        Shared.with_mutex<World, ()>(state) { mut s => done = s.write(w, deployed, restart, steps) }
+        if !done { fail trouble("conflict") }
+    }
+}
+priv layer WorldRegistry(state: std.sync.Shared<std.sync.Mutex<World>>): Registry {
+    fn digest(image: Image, _logins: Vec<Login>) -> str fails { Trouble } {
+        let out: Option<u64> = .None
+        Shared.with_mutex<World, ()>(state) { mut s => s.asked += 1; out = s.tags.lookup("${image.registry}/${image.repo}:${image.tag}") }
+        sha(out ?? fail trouble("no such tag"))
+    }
+    fn tags(_image: Image, _logins: Vec<Login>) -> Vec<str> fails { Trouble } {
+        let out: Vec<str> = []
+        Shared.with_mutex<World, ()>(state) { mut s => s.asked += 1; out = s.versions.clone() }
+        out
+    }
+}
+priv layer WorldChecks(state: std.sync.Shared<std.sync.Mutex<World>>): Checks {
+    fn done(_space: str, _kind: str, name: str, problem: str) {
+        if name.is_empty() { return }
+        Shared.with_mutex<World, ()>(state) { mut s => s.heard.push("$name: $problem") }
+    }
+}
+
+/// Polls as a molt that has just started, so nothing may depend on what an earlier one knew.
+priv fn World.poll(move s: World) -> World {
+    let state = Shared.new_mutex<World>(move s)
+    provide { std.sys.Clock.Fixed, std.Log.Null, WorldCluster(state), WorldRegistry(state), WorldChecks(state) } {
+        let notes = Notes.new()
+        poll(["n"], mut notes)
+    }
+    let out = world("", [])
+    Shared.with_mutex<World, ()>(state) { mut s => out = s.clone() }
+    Shared.release_mutex(move state)
+    out
+}
+/// The problem that an action had, or `""`, beside what it led to.
+priv fn World.act(move s: World, action: str) -> (World, str) {
+    let seen = s.w.clone()
+    let state = Shared.new_mutex<World>(move s)
+    let problem = ""
+    provide { WorldCluster(state) } { control(seen, action) catch { Trouble { why } => problem = why } }
+    let out = world("", [])
+    Shared.with_mutex<World, ()>(state) { mut s => out = s.clone() }
+    Shared.release_mutex(move state)
+    (out, problem)
+}
+priv fn World.images(s: World) -> Vec<str> { [slot.image.clone() for slot in s.w.slots] }
+
+test "a paused workload is left alone, also by a new molt" {
+    let s = world("force", ["r.io/a:x"])
+    s.tags.insert("r.io/a:x", 1)
+    s = World.poll(move s)
+    let (s, problem) = World.act(move s, "pause")
+    assert problem == "" && s.w.paused
+    s.tags.insert("r.io/a:x", 2)
+    s.asked = 0
+    s.writes = 0
+    s.heard = []
+    s = World.poll(move s)
+    assert s.asked == 0 && s.writes == 0 && s.heard == []
+    let (s, problem) = World.act(move s, "resume")
+    assert problem == "" && !s.w.paused
+    s = World.poll(move s)
+    assert s.rollouts == 1 && s.heard == ["app: "]
+}
+
+test "what blocks a workload is a problem, and nothing is asked" {
+    let s = world("force", ["r.io/a:x"])
+    s.w.blocked = "why"
+    s = World.poll(move s)
+    assert s.asked == 0 && s.writes == 0 && s.heard == ["app: why"]
+    // A pause that can't be read can be put right.
+    let (s, problem) = World.act(move s, "resume")
+    assert problem == "" && s.w.blocked == "" && s.writes == 1
+}
+
+test "images from Git are for Git" {
+    let s = world("force", ["r.io/a:x"])
+    s.w.from_git = true
+    s.w.deployed = "r.io/a:x@${sha(2)}"
+    s.w.previous = "c0=r.io/a:x@${sha(1)}=r.io/a:x@${sha(2)}"
+    s = World.poll(move s)
+    assert s.asked == 0 && s.writes == 0 && s.heard == [] && !s.w.can_rollback()
+    let (s, problem) = World.act(move s, "rollback")
+    assert problem.contains("Git") && s.writes == 0
+    s.w.from_git = false
+    assert s.w.can_rollback()
+}
+
+test "pins with force, and back to following the tag" {
+    let mine = "r.io/a:x@${sha(1)}"
+    // Two containers with the same image, and one that a user pinned to exactly what molt would.
+    let s = world("force", ["r.io/a:x", mine.clone(), "r.io/a:x"])
+    s.tags.insert("r.io/a:x", 1)
+    s.w.pin = true
+    s = World.poll(move s)
+    assert s.images() == [mine.clone(), mine.clone(), mine.clone()] && s.rollouts == 1 && s.w.pinned == "c0=$mine c2=$mine"
+    s = World.poll(move s)
+    assert s.writes == 1
+    s.tags.insert("r.io/a:x", 2)
+    s = World.poll(move s)
+    assert s.images() == ["r.io/a:x@${sha(2)}", mine.clone(), "r.io/a:x@${sha(2)}"] && s.rollouts == 2
+    // Without the option, molt's own pins go at the next update, and not before.
+    s.w.pin = false
+    s = World.poll(move s)
+    assert s.writes == 2
+    s.tags.insert("r.io/a:x", 3)
+    s = World.poll(move s)
+    assert s.images() == ["r.io/a:x", mine.clone(), "r.io/a:x"] && s.w.pinned == "" && s.rollouts == 3
+}
+
+test "pins with versions" {
+    let s = world("minor", ["r.io/a:1.0.0", "r.io/b:1.0.0@${sha(9)}"])
+    s.versions = ["1.0.0"]
+    s.tags.insert("r.io/a:1.0.0", 1)
+    s.tags.insert("r.io/a:1.1.0", 2)
+    s.w.pin = true
+    s = World.poll(move s)
+    assert s.images()[0] == "r.io/a:1.0.0@${sha(1)}"
+    // A version isn't supposed to change, and a pin makes sure of it.
+    s.tags.insert("r.io/a:1.0.0", 5)
+    s.w.deployed = ""
+    s = World.poll(move s)
+    assert s.images()[0] == "r.io/a:1.0.0@${sha(1)}" && s.w.deployed == "r.io/a:1.0.0@${sha(1)}"
+    s.versions.push("1.1.0")
+    s = World.poll(move s)
+    assert s.images() == ["r.io/a:1.1.0@${sha(2)}", "r.io/b:1.0.0@${sha(9)}"] && s.rollouts == 2
+    s.writes = 0
+    s = World.poll(move s)
+    assert s.writes == 0
+    let (s, problem) = World.act(move s, "rollback")
+    assert problem == "" && s.images()[0] == "r.io/a:1.0.0@${sha(1)}" && s.writes == 1
+}
+
+test "a rollback pins the old image and pauses, in one write" {
+    let s = world("force", ["r.io/a:x", "r.io/b:x"])
+    s.tags.insert("r.io/a:x", 1)
+    s.tags.insert("r.io/b:x", 7)
+    s = World.poll(move s)
+    assert !s.w.can_rollback()
+    s.tags.insert("r.io/a:x", 2)
+    s = World.poll(move s)
+    assert s.w.can_rollback()
+    s.writes = 0
+    s.raced = true
+    let (s, problem) = World.act(move s, "rollback")
+    assert problem == "conflict" && !s.w.paused && s.images() == ["r.io/a:x", "r.io/b:x"]
+    s.raced = false
+    let (s, problem) = World.act(move s, "rollback")
+    assert problem == "" && s.w.paused && s.writes == 1
+    assert s.images() == ["r.io/a:x@${sha(1)}", "r.io/b:x"]
+    assert s.w.deployed == "r.io/a:x@${sha(1)} r.io/b:x@${sha(7)}" && !s.w.can_rollback()
+    s = World.poll(move s)
+    assert s.writes == 1
+    // Then molt knows its own pin, and follows the tag again.
+    let (s, _) = World.act(move s, "resume")
+    s.tags.insert("r.io/a:x", 3)
+    s = World.poll(move s)
+    assert s.images() == ["r.io/a:x", "r.io/b:x"] && s.w.pinned == "" && s.w.can_rollback()
+}
+
+test "a rollback of a version" {
+    let s = world("major", ["r.io/a:1.0.0"])
+    s.versions = ["1.0.0"]
+    s.tags.insert("r.io/a:1.0.0", 1)
+    s.tags.insert("r.io/a:2.0.0", 2)
+    s = World.poll(move s)
+    s.versions.push("2.0.0")
+    s = World.poll(move s)
+    assert s.images() == ["r.io/a:2.0.0"]
+    let (s, problem) = World.act(move s, "rollback")
+    assert problem == "" && s.images() == ["r.io/a:1.0.0@${sha(1)}"] && s.w.deployed == "r.io/a:1.0.0@${sha(1)}"
+    let (s, problem) = World.act(move s, "later")
+    assert problem.contains("later")
+}
+
+test "no rollback to what nobody is sure of" {
+    // The first check already updates, so the old digest was never seen.
+    let s = world("major", ["r.io/a:1.0.0"])
+    s.versions = ["2.0.0"]
+    s.tags.insert("r.io/a:2.0.0", 2)
+    s.w.previous = "c0=r.io/a:0.1.0@${sha(1)}=r.io/a:1.0.0@${sha(3)}"
+    s = World.poll(move s)
+    assert s.images() == ["r.io/a:2.0.0"] && s.w.previous == "" && !s.w.can_rollback()
+
+    let good = "c0=r.io/a:x@${sha(1)}=r.io/a:x@${sha(2)}"
+    let w = world("force", ["r.io/a:x"]).w
+    w.deployed = "r.io/a:x@${sha(2)}"
+    w.previous = good.clone()
+    assert w.can_rollback()
+    for bad in ["x", "c0=r.io/a:x@${sha(1)}", "c0=r.io/a:x@sha256:1=r.io/a:x@${sha(2)}", "c0=r.io/a:x=r.io/a:x@${sha(2)}", "c0=r.io/evil:x@${sha(1)}=r.io/a:x@${sha(2)}", "c9=r.io/a:x@${sha(1)}=r.io/a:x@${sha(2)}", "$good $good", "$good ", "c0=r.io/a:x@${sha(2)}=r.io/a:x@${sha(2)}"] {
+        w.previous = bad.clone()
+        assert !w.can_rollback()
+    }
+    w.previous = good.clone()
+    // Someone deployed something else since then, or pinned it.
+    for image in ["r.io/a:y", "r.io/a:x@${sha(2)}"] { w.slots[0].image = image.clone(); assert !w.can_rollback() }
+    w.slots[0].image = "r.io/a:x"
+    w.deployed = "r.io/a:x@${sha(3)}"
+    assert !w.can_rollback()
+}
+
+test "an old note doesn't make a user's pin molt's" {
+    let pin = "r.io/a:x@${sha(1)}"
+    let s = world("force", ["r.io/a:x"])
+    s.tags.insert("r.io/a:x", 2)
+    s.w.deployed = "r.io/a:x@${sha(2)}"
+    s.w.pinned = "c0=$pin"
+    s = World.poll(move s)
+    assert s.w.pinned == "" && s.rollouts == 0
+    s.w.slots[0].image = pin.clone()
+    s = World.poll(move s)
+    assert s.images() == [pin.clone()] && s.rollouts == 0
+}
+
+test "any sequence of pushes, pins, pauses and rollbacks" (seed: u64, mut t: std.Tape) {
+    let user = "r.io/c:x@${sha(1)}"
+    let s = world("force", ["r.io/a:x", "r.io/b:x", user.clone()])
+    s.tags.insert("r.io/a:x", 1)
+    s.tags.insert("r.io/b:x", 2)
+    for n in 3..3 + t.pick(25) {
+        let what = t.pick(9)
+        t.show("event", "$what")
+        s.asked = 0
+        s.writes = 0
+        s.raced = what == 8
+        let paused = s.w.paused
+        match what {
+            0 => { s.tags.insert("r.io/a:x", n) }
+            1 => { s.tags.insert("r.io/b:x", n) }
+            2 => { s.w.pin = !s.w.pin }
+            3 | 4 | 5 => {
+                let can = s.w.can_rollback()
+                let (after, problem) = World.act(move s, ["pause", "resume", "rollback"][what - 3])
+                s = after
+                assert (problem == "") == (what != 5 || can)
+                if what == 5 && can { assert s.w.paused && s.writes == 1 }
+            }
+            // Someone deploys the manifest again.
+            6 => { s.w.slots[0].image = "r.io/a:x" }
+            _ => { s = World.poll(move s); if paused { assert s.asked == 0 && s.writes == 0 } }
+        }
+        assert s.w.slots[2].image == user
+    }
+    s.raced = false
+    let (s, _) = World.act(move s, "resume")
+    s = World.poll(move s)
+    s.writes = 0
+    s = World.poll(move s)
+    assert s.writes == 0
+    for i in 0..2 {
+        let image = ["r.io/a:x", "r.io/b:x"][i]
+        let full = "$image@${sha(s.tags.lookup(image) ?? 0)}"
+        assert s.w.deployed.contains(full)
+        assert s.w.slots[i].image == full || (!s.w.pin && s.w.slots[i].image == image)
+    }
+}
+
+priv fn read_one(kind: Kind, annotations: str, more: str) -> Workload fails { std.json.Bad, Trouble } {
+    let item = std.json.decode<WorkloadItem>("{\"metadata\":{\"name\":\"a\",\"namespace\":\"n\",\"generation\":2,\"creationTimestamp\":\"1970-01-01T00:00:00Z\",\"managedFields\":[{\"manager\":\"molt\",\"time\":\"1970-01-01T00:16:40Z\"},{\"time\":\"1970-01-01T09:00:00Z\",\"subresource\":\"status\"}],\"annotations\":{\"molt/policy\":\"force\"$annotations}},$more}")?
+    read_workload(kind, item, 1_000 + 601) ?? fail trouble("no policy")
+}
+
+test "what the annotations say" {
+    let spec = "\"spec\":{\"template\":{\"spec\":{}}}"
+    let w = read_one(.Deployment, "", spec)?
+    assert !w.paused && !w.pin && !w.from_git && w.blocked == ""
+    let w = read_one(.Deployment, ",\"molt/paused\":\"true\",\"molt/pin\":\"true\",\"molt/pinned\":\"p\",\"molt/previous\":\"q\",\"molt/source\":\"s\"", spec)?
+    assert w.paused && w.pin && w.from_git && w.pinned == "p" && w.previous == "q" && w.blocked == ""
+    for bad in ["", "yes", "True", "1"] {
+        let w = read_one(.Deployment, ",\"molt/paused\":\"$bad\"", spec)?
+        assert !w.paused && w.blocked.contains("molt/paused")
+        assert read_one(.Deployment, ",\"molt/pin\":\"$bad\"", spec)?.blocked.contains("molt/pin")
+    }
+    assert !read_one(.Deployment, ",\"molt/source\":\"s\",\"molt/image-owner\":\"registry\"", spec)?.from_git
+    for owner in ["git", "Registry", ""] { assert read_one(.Deployment, ",\"molt/source\":\"s\",\"molt/image-owner\":\"$owner\"", spec)?.from_git }
+}
+
+test "failed rollouts of each kind" {
+    // 601 seconds after the last change of the spec.
+    let cases: Vec<(Kind, str, str, bool)> = [
+        (.Deployment, "", "\"observedGeneration\":2,\"conditions\":[{\"type\":\"Available\",\"status\":\"True\",\"reason\":\"MinimumReplicasAvailable\"},{\"type\":\"Progressing\",\"status\":\"False\",\"reason\":\"ProgressDeadlineExceeded\"}]", true)
+        (.Deployment, "", "\"observedGeneration\":1,\"conditions\":[{\"type\":\"Progressing\",\"reason\":\"ProgressDeadlineExceeded\"}]", false)
+        (.Deployment, "", "\"observedGeneration\":2,\"conditions\":[{\"type\":\"Progressing\",\"reason\":\"ReplicaSetUpdated\"}]", false)
+        // Stuck at its first pod, at its last one, done, and lost a pod after it was done.
+        (.StatefulSet, "", "\"observedGeneration\":2,\"updatedReplicas\":1,\"readyReplicas\":2,\"currentRevision\":\"a\",\"updateRevision\":\"b\"", true)
+        (.StatefulSet, "", "\"observedGeneration\":1,\"updatedReplicas\":1,\"readyReplicas\":2,\"currentRevision\":\"a\",\"updateRevision\":\"b\"", false)
+        // Its second pod, for which there is still time.
+        (.StatefulSet, "", "\"observedGeneration\":2,\"updatedReplicas\":2,\"readyReplicas\":2,\"currentRevision\":\"a\",\"updateRevision\":\"b\"", false)
+        (.StatefulSet, "", "\"observedGeneration\":2,\"updatedReplicas\":3,\"readyReplicas\":0,\"currentRevision\":\"a\",\"updateRevision\":\"b\"", true)
+        (.StatefulSet, "", "\"observedGeneration\":2,\"updatedReplicas\":3,\"readyReplicas\":3,\"currentRevision\":\"b\",\"updateRevision\":\"b\"", false)
+        (.StatefulSet, "", "\"observedGeneration\":2,\"updatedReplicas\":3,\"readyReplicas\":0,\"currentRevision\":\"b\",\"updateRevision\":\"b\"", false)
+        (.StatefulSet, ",\"minReadySeconds\":60", "\"observedGeneration\":2,\"updatedReplicas\":1,\"readyReplicas\":2,\"currentRevision\":\"a\",\"updateRevision\":\"b\"", false)
+        (.StatefulSet, ",\"updateStrategy\":{\"type\":\"OnDelete\"}", "\"observedGeneration\":2,\"readyReplicas\":2,\"currentRevision\":\"a\",\"updateRevision\":\"b\"", false)
+        // A single pod above the partition.
+        (.StatefulSet, ",\"updateStrategy\":{\"type\":\"RollingUpdate\",\"rollingUpdate\":{\"partition\":2}}", "\"observedGeneration\":2,\"updatedReplicas\":1,\"readyReplicas\":2,\"currentRevision\":\"a\",\"updateRevision\":\"b\"", true)
+        (.StatefulSet, ",\"updateStrategy\":{\"type\":\"RollingUpdate\",\"rollingUpdate\":{\"partition\":2}}", "\"observedGeneration\":2,\"updatedReplicas\":1,\"readyReplicas\":3,\"currentRevision\":\"a\",\"updateRevision\":\"b\"", false)
+        (.DaemonSet, "", "\"observedGeneration\":2,\"desiredNumberScheduled\":5,\"updatedNumberScheduled\":1,\"numberReady\":4", true)
+        (.DaemonSet, "", "\"observedGeneration\":2,\"desiredNumberScheduled\":5,\"updatedNumberScheduled\":5,\"numberReady\":4", false)
+        (.DaemonSet, "", "\"observedGeneration\":2,\"desiredNumberScheduled\":1,\"updatedNumberScheduled\":1,\"numberReady\":0", true)
+        (.DaemonSet, "", "\"observedGeneration\":2", false)
+    ]
+    for c in cases {
+        let w = read_one(c.0, "", "\"spec\":{\"replicas\":3,\"template\":{\"spec\":{}}${c.1}},\"status\":{${c.2}}")?
+        assert (w.blocked == FAILED) == c.3
+    }
+}
+
+test "what a rollback and a pause write" {
+    let w = world("force", ["r.io/a:x"]).w
+    w.notes.push((PAUSED.clone(), "true"))
+    assert patch(w, "", .None, [], true) == r#"{"metadata":{"resourceVersion":"1","annotations":{"molt/paused":"true"}}}"#
+    let step = Step { from: "r.io/a:x", to: "r.io/a:x@d", name: "c0" }
+    assert patch(w, "x", .None, [step], false) == r#"{"metadata":{"resourceVersion":"1","annotations":{"molt/deployed":"x","molt/paused":"true"}},"spec":{"template":{"spec":{"containers":[{"name":"c0","image":"r.io/a:x@d"}]}}}}"#
+    // Only the container that the step names, though another has the same image.
+    w.slots.push(Slot { name: "c1", image: "r.io/a:x", pull: "Always" })
+    assert !patch(w, "x", .None, [Step { from: "r.io/a:x", to: "r.io/a:x@d", name: "c0" }], true).contains("c1")
+}

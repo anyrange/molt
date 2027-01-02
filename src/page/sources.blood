@@ -1,0 +1,126 @@
+/// How the applications from Git do. molt's sync leaves that in a ConfigMap next to each of them, and
+/// reads there when someone wants one now.
+namespace molt.page
+
+/// Which application from Git.
+@derive(Eq, Show)
+pub struct GitApp { pub name: str, pub space: str }
+
+/// What the page shows of its settings. They also name its credentials, which stays out of here.
+@derive(std.Json)
+priv struct Configured {
+    name: str
+    @std.Json(rename: "namespace") space: str
+    repo: str = ""
+    branch: str = "main"
+    path: str = ""
+    auto: bool = true
+    @std.Json(rename: "selfHeal") heal: bool = false
+    prune: bool = false
+}
+
+/// What `MOLT_SOURCES` says, without repeating any of it in a failure.
+priv fn sources_in(text: str) -> Vec<molt.ui.Source> fails { molt.Trouble } {
+    if text.trim().is_empty() { return [] }
+    let all = std.json.decode<Vec<Configured>>(text) catch { _ => fail molt.trouble("MOLT_SOURCES must be a JSON list of objects with a `name` and a `namespace`") }
+    [molt.ui.Source { space: c.space.clone(), name: c.name.clone(), repo: c.repo.clone(), branch: c.branch.clone(), path: c.path.clone(), auto: c.auto, heal: c.heal, prune: c.prune } for c in all]
+}
+
+pub shareable service Sources {
+    /// Only what the sync says, without the settings.
+    fn status(of: GitApp) -> molt.ui.Source fails { molt.Trouble }
+    /// Asks for a sync.
+    fn sync(of: GitApp) fails { molt.Trouble }
+    /// Stops or resumes the syncs that nobody asks for.
+    fn pause(of: GitApp, on: bool) fails { molt.Trouble }
+}
+
+/// A new value asks for a sync.
+priv const REQUEST: str = "molt/request"
+
+pub layer Sources.Live(move base: str, move token_path: str): Sources needs { http.Client, molt.Sight, std.sys.Clock, std.sys.Fs } {
+    fn status(of: GitApp) -> molt.ui.Source fails { molt.Trouble } {
+        // molt's own sync wrote it, so most of the time there is nothing to ask the cluster.
+        if molt.Sight.reported("/api/v1/namespaces/${of.space}/configmaps/molt-sync-${of.name}") is .Some(data) { return source_of(of, reported(data)) }
+        source_of(of, molt.find<ConfigMap>(token_path, config_url(base, of))? ?? ConfigMap {})
+    }
+    // With its nanoseconds, so that two requests are never the same.
+    fn sync(of: GitApp) fails { molt.Trouble } { annotate(base, token_path, of, REQUEST, "${std.sys.Clock.wall().ns}")? }
+    fn pause(of: GitApp, on: bool) fails { molt.Trouble } { annotate(base, token_path, of, molt.PAUSED, "$on")? }
+}
+
+priv fn annotate(base: str, token_path: str, of: GitApp, key: str, value: str) needs { http.Client, std.sys.Fs } fails { molt.Trouble } {
+    let notes = Map.new<str, str>()
+    notes.insert(key.clone(), value.clone())
+    molt.write(token_path, http.ClientRequest.patch("${config_url(base, of)}?fieldManager=molt"), std.json.encode(Asked { metadata: AskedMeta { annotations: notes } }))?
+}
+
+priv fn config_url(base: str, of: GitApp) -> str { "$base/api/v1/namespaces/${of.space}/configmaps/molt-sync-${of.name}" }
+
+@derive(std.Json)
+priv struct ConfigMap { data: Report = Report {} }
+@derive(std.Json)
+priv struct Report { revision: str = "", applied: str = "", state: str = "", problem: str = "", history: str = "", diff: str = "", inventory: str = "", paused: str = "" }
+priv fn reported(d: Map<str, str>) -> ConfigMap {
+    ConfigMap { data: Report {
+        revision: d.lookup("revision") ?? "", applied: d.lookup("applied") ?? "", state: d.lookup("state") ?? "", problem: d.lookup("problem") ?? ""
+        history: d.lookup("history") ?? "", diff: d.lookup("diff") ?? "", inventory: d.lookup("inventory") ?? "", paused: d.lookup("paused") ?? ""
+    } }
+}
+
+@derive(std.Json)
+priv struct AskedMeta { annotations: Map<str, str> }
+@derive(std.Json)
+priv struct Asked { metadata: AskedMeta }
+
+/// Every open page gets all of this again with each change, so there is an end to it.
+priv const WIDTH: u64 = 300
+
+priv fn source_of(of: GitApp, c: ConfigMap) -> molt.ui.Source {
+    let d = c.data
+    molt.ui.Source {
+        space: of.space.clone(), name: of.name.clone(), state: d.state.clone(), revision: d.revision.clone(), applied: d.applied.clone(), paused: d.paused == "true"
+        problem: clipped(d.problem), history: history_of(d.history), parts: parts_of(d.inventory, d.diff)
+    }
+}
+
+/// From lines of a time and a commit.
+priv fn history_of(text: str) -> Vec<molt.ui.Synced> {
+    let out: Vec<molt.ui.Synced> = []
+    for line in text.split("\n") {
+        let words = line.split(" ")
+        if words.len() == 2 { out.push(molt.ui.Synced { at: seconds(words[0]), revision: words[1].clone() }) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Tracked { kind: str = "", name: str = "" }
+
+/// All that the last sync knows of, with how it differs. What was never there is only in the differences,
+/// whose lines are a sign, the kind and name, and then the places.
+priv fn parts_of(inventory: str, diff: str) -> Vec<molt.ui.Part> {
+    let known = std.json.decode<Vec<Tracked>>(inventory) catch { _ => [] }
+    let out = [molt.ui.Part { kind: k.kind.clone(), name: k.name.clone() } for k in known]
+    for line in diff.split("\n") {
+        if line.len() < 3 || !line.is_char_boundary(2) { continue }
+        let drift: molt.ui.Drift = match line[0..2] { "~ " => .Changed, "+ " => .Missing, "- " => .Extra, _ => continue }
+        let words = line[2..line.len()].clone().split(" ")
+        let id = words[0].split("/")
+        if id.len() != 2 { continue }
+        let fields = [w.replace(",", "") for w in words if w != words[0]]
+        let part = molt.ui.Part { kind: id[0].clone(), name: id[1].clone(), drift, fields }
+        let found = false
+        for p in mut out { if p.kind == part.kind && p.name == part.name { p = part.clone(); found = true } }
+        if !found { out.push(part) }
+    }
+    out.sort_by({ (a: molt.ui.Part, b: molt.ui.Part) -> Ordering => "${a.kind} ${a.name}".cmp("${b.kind} ${b.name}") })
+    out
+}
+
+priv fn clipped(line: str) -> str {
+    if line.len() <= WIDTH { return line.clone() }
+    let end = WIDTH
+    while !line.is_char_boundary(end) { end -= 1 }
+    "${line[0..end]}…"
+}

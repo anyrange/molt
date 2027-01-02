@@ -1,0 +1,203 @@
+/// What the cluster last said about the objects that come from Git. One watch for each kind keeps it
+/// current, so that a change is known at once and an object that didn't change costs no request.
+namespace molt
+
+/// What a look at an object leaves behind. The mark is another one whenever the sync should look again.
+@derive(Eq, Show)
+pub struct Glimpse { pub mark: str, pub uid: str }
+
+@derive(Eq, Show)
+pub enum Glance {
+    /// Nothing watches this kind at the moment, so only a request can tell.
+    Blind
+    /// It isn't there, or isn't from Git.
+    Gone
+    There { glimpse: Glimpse }
+}
+
+/// `collection` is the path of a kind in a namespace, and the path of an object starts with it.
+pub shareable service Sight {
+    fn look(path: str) -> Glance
+    /// All there is in a collection, from now on kept current.
+    fn open(collection: str, all: Vec<(str, Glimpse)>)
+    /// With `ours`, it comes from Git. Others only matter if they did before.
+    fn note(path: str, glimpse: Glimpse, ours: bool)
+    fn gone(path: str)
+    /// The watch broke. What it said may be old.
+    fn lost(collection: str)
+    /// Whether something changed since the last wait, for which it waits that many nanoseconds.
+    fn wait(ns: u64) -> bool
+    /// How the last sync went, for the page.
+    fn report(path: str, data: Map<str, str>)
+    fn reported(path: str) -> Option<Map<str, str>>
+}
+
+priv struct Seen { all: Map<str, Glimpse>, open: Map<str, bool>, reports: Map<str, Map<str, str>> }
+
+priv fn collection_of(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end == 0 { "" } else { path[0..end - 1].clone() }
+}
+
+pub layer Sight.Live: Sight {
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen { all: Map.new(), open: Map.new(), reports: Map.new() })
+    defer drop_seen(move seen)
+    // One ring is enough, however much changed.
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    defer drop_bell(move bell)
+
+    fn look(path: str) -> Glance {
+        seen.with { mut s =>
+            if !s.open.contains(collection_of(path)) { Glance.Blind }
+            else if s.all.lookup(path) is .Some(glimpse) { Glance.There { glimpse } }
+            else { Glance.Gone }
+        }
+    }
+    fn open(collection: str, all: Vec<(str, Glimpse)>) {
+        seen.with { mut s =>
+            s.all.retain { path, _ => collection_of(path) != collection }
+            for pair in all { s.all.insert(pair.0.clone(), pair.1.clone()) }
+            s.open.insert(collection.clone(), true)
+        }
+        let _ = bell.try_send(true)
+    }
+    fn note(path: str, glimpse: Glimpse, ours: bool) {
+        let news = seen.with { mut s =>
+            let before = s.all.lookup(path)
+            if before == .Some(glimpse.clone()) || before is .None && !ours { false }
+            else { s.all.insert(path.clone(), glimpse.clone()); true }
+        }
+        if news { let _ = bell.try_send(true) }
+    }
+    fn gone(path: str) {
+        let news = seen.with { mut s => s.all.remove(path) is .Some }
+        if news { let _ = bell.try_send(true) }
+    }
+    fn lost(collection: str) { seen.with { mut s => let _ = s.open.remove(collection) } }
+    fn wait(ns: u64) -> bool { bell.recv_timeout(ns) is .Ok }
+    fn report(path: str, data: Map<str, str>) { seen.with { mut s => s.reports.insert(path.clone(), data.clone()) } }
+    fn reported(path: str) -> Option<Map<str, str>> { seen.with { mut s => s.reports.lookup(path) } }
+}
+priv fn drop_bell(move bell: std.sync.Channel<bool>) { std.sync.Channel.release(move bell) }
+priv fn drop_seen(move seen: std.sync.Mutex<Seen>) { let _ = std.sync.Mutex.into_inner(move seen) }
+
+/// Kubernetes counts every write of a Deployment's status as a new version of it, which is a lot during
+/// a rollout. Only its generation and its metadata say that someone changed what Git describes.
+priv fn glimpse_of(collection: str, meta: std.json.Value) -> Glimpse {
+    let uid = string_at(meta, "uid")
+    let mark = string_at(meta, "resourceVersion")
+    if collection.starts_with("/apis/apps/") {
+        let all = [std.json.encode(field(meta, key)) for key in ["uid", "generation", "labels", "annotations"]]
+        mark = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.text.join(all, "\n"))))
+    }
+    Glimpse { mark, uid }
+}
+
+/// Only names and metadata cross the network, so what a ConfigMap has in it doesn't.
+priv const LIST_TYPE: str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+priv const EVENT_TYPE: str = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
+priv const LONGEST_EVENT: u64 = 2_097_152
+
+priv fn is_ours(meta: std.json.Value) -> bool {
+    !string_at(field(meta, "annotations"), SOURCE).is_empty() || string_at(meta, "name").starts_with("molt-sync-")
+}
+
+/// Keeps one collection current until it is cancelled. While it can't, the sync asks at each check.
+pub fn follow(base: str, collection: str) needs { http.Client, Sight, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let version = ""
+    let pause: i64 = 1
+    let said = false
+    while true {
+        let started = std.sys.Clock.now()
+        try {
+            if version.is_empty() { version = load(base, collection)? }
+            version = listen(base, collection, version)?
+            if said { std.Log.info("$collection: watching again"); said = false }
+            pause = 1
+            // It ends every few minutes, and goes on from there. One that always ends at once mustn't spin.
+            std.tasks.sleep(std.time.seconds(if std.sys.Clock.now() - started < 5_000_000_000 { 1 } else { 0 }))?
+        } catch {
+            Trouble { why } => {
+                Sight.lost(collection)
+                version = ""
+                // Kubernetes forgets old versions. Reading everything again is all it takes.
+                if !why.contains("410") && !said { std.Log.warn("$collection: can't watch, so changes wait for the next check: $why"); said = true }
+                std.tasks.sleep(std.time.seconds(pause))?
+                pause = std.num.min<i64>(pause * 2, 60)
+            }
+            std.tasks.Cancelled => fail std.tasks.Cancelled {}
+        }
+    }
+}
+
+priv fn load(base: str, collection: str) -> str needs { http.Client, Sight, std.sys.Fs } fails { Trouble } {
+    let all: Vec<(str, Glimpse)> = []
+    let next = ""
+    loop {
+        let more = if next.is_empty() { "" } else { "&continue=$next" }
+        let request = http.ClientRequest.get("$base$collection?limit=250$more").with_header("Accept", LIST_TYPE) catch { _ => fail trouble("can't make the request") }
+        let list = decoded<std.json.Value>(call(TOKEN, move request)?)?
+        if field(list, "items") is .List { items } {
+            for i in 0..items.len() {
+                let meta = field(items.get(i), "metadata")
+                if is_ours(meta) { all.push(("$collection/${string_at(meta, "name")}", glimpse_of(collection, meta))) }
+            }
+        }
+        next = string_at(field(list, "metadata"), "continue")
+        if next.is_empty() {
+            let version = string_at(field(list, "metadata"), "resourceVersion")
+            if version.is_empty() { fail trouble("a list without a version") }
+            Sight.open(collection, all)
+            return version
+        }
+    }
+}
+
+/// Returns the version to go on from when the connection ends, which is no reason to doubt what it said.
+priv fn listen(base: str, collection: str, from: str) -> str needs { http.Client, Sight, std.sys.Fs } fails { Trouble } {
+    let request = http.ClientRequest.get("$base$collection?watch=1&allowWatchBookmarks=true&timeoutSeconds=300&resourceVersion=$from")
+        .with_timeout(http.ClientTimeout { total_ms: 0, idle_ms: 90_000 })
+        .with_header("Accept", EVENT_TYPE) catch { _ => fail trouble("can't make the request") }
+    let request = with_token(TOKEN, move request)?
+    let opened = http.Client.open(request) catch { e => fail trouble(e.describe()) }
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status != 200 { fail trouble("HTTP $status") }
+    let version = from.clone()
+    let line = std.bytes.Bytes.new()
+    loop {
+        let chunk = http.Client.read_body(mut body, 16_384) catch { _ => return version }
+        let start: u64 = 0
+        for i in 0..chunk.data.len() {
+            if chunk.data[i] != '\n' { continue }
+            line.push_bytes(chunk.data.view_of()[start..i])
+            start = i + 1
+            if !line.is_empty() {
+                let text = line.to_str() catch { _ => fail trouble("an event isn't UTF-8") }
+                let now = hear(collection, text)?
+                if !now.is_empty() { version = now }
+            }
+            line.clear()
+        }
+        line.push_bytes(chunk.data.view_of()[start..chunk.data.len()])
+        if line.len() > LONGEST_EVENT { fail trouble("an event is too long") }
+        if chunk.done { return version }
+    }
+}
+
+/// One event. Returns the version that the watch has reached with it.
+priv fn hear(collection: str, text: str) -> str needs { Sight } fails { Trouble } {
+    let event = std.json.decode<std.json.Value>(text) catch { _ => fail trouble("invalid event") }
+    let object = field(event, "object")
+    let meta = field(object, "metadata")
+    let path = "$collection/${string_at(meta, "name")}"
+    match string_at(event, "type") {
+        "ADDED" | "MODIFIED" => Sight.note(path, glimpse_of(collection, meta), is_ours(meta))
+        "DELETED" => Sight.gone(path)
+        "BOOKMARK" => {}
+        // Such as 410, when Kubernetes has forgotten the version to go on from.
+        _ => fail trouble("the watch ended: ${std.json.encode(field(object, "code"))} ${string_at(object, "message")}")
+    }
+    string_at(meta, "resourceVersion")
+}

@@ -179,7 +179,7 @@ test "the tree has what leads to the Deployment, with its details" {
     t.emit_route("/apps/s/web/ingress~site")
     assert t.render_html().contains("a.example/b") && t.render_html().contains("*/c")
     t.emit_route("/apps/s/web/service~web")
-    assert t.render_html().contains("80, 443")
+    assert t.render_html().contains(">443<")
     // They have no health, so a filter for it leaves them out.
     assert count_parts(groups(t.state().board)[0], [.Kind(.Entry)]) == 1 && count_parts(groups(t.state().board)[0], [.Health(.Ready), .Kind(.Service)]) == 0
 }
@@ -319,7 +319,7 @@ test "a StatefulSet and a Deployment of the same name have pages of their own" {
     t.emit_route("/apps/s/statefulset~db")
     let html = t.render_html()
     assert html.contains(">db</h1>") && html.contains("3 of 3 ready, 1 old") && html.contains("Kept by partition 1") && !html.contains("Being replaced")
-    assert html.contains("ControllerRevisions") && !html.contains("ReplicaSet")
+    assert html.contains(">Revisions<") && !html.contains("ReplicaSet")
     t.emit_route("/apps/s/statefulset~db/statefulset~db")
     assert t.render_html().contains("minor") && t.render_html().contains("which molt leaves alone")
     t.emit_route("/apps/s/statefulset~db/db-a")
@@ -402,4 +402,212 @@ test "settings have their own page even when there are no filters" {
     assert t.click("preferences/dark") && t.state().theme == "dark"
     assert t.click("preferences/system") && t.state().theme == "system"
     assert t.submit("preferences/leave", [])
+}
+
+test "paused is an image status of its own, with a filter, whatever the health" {
+    let b = release()
+    b.apps[1].paused = true
+    b.apps[1].problem = "https://r.example/v2/a/manifests/b: HTTP 401"
+    b.apps[1].health = .Failing
+    let g = groups(b)[1].clone()
+    assert g.tag() == .Paused && g.health() == .Failing && check_trouble(b.apps[1]) is .None
+    assert tag_of(App { blocked: "x", problem: "x" }) == .Blocked && tag_of(App { from_git: true, paused: true }) == .Git
+    let t = web.TestApp.new(app(), Props { board: b.clone() })?
+    assert t.toggle("picks/image-paused", true)
+    assert [g.id.clone() for g in listed(t.state())] == ["shop"] && t.render_html().contains("Paused")
+    // Another one that needs a look doesn't hide it.
+    b.apps[2].problem = "x"
+    assert groups(b)[1].tag() == .Failed && fits(groups(b)[1], .Image(.Paused))
+    t.emit_route("/apps/s/shop/deployment~shop-bot")
+    assert !t.render_html().contains("refused")
+}
+
+/// One that molt may control, and can take back.
+priv fn controlled() -> Props {
+    let p = rolling()
+    p.token = "pass"
+    p.route = .Item { space: "s", name: "web", item: "deployment~web" }
+    p.board.controls = true
+    p.board.apps[0].policy = "force"
+    p.board.apps[0].version = "7"
+    p.board.apps[0].undo = [Swap { name: "app", from: "ghcr.io/acme/web:main@sha256:new", to: "ghcr.io/acme/web:main@sha256:old" }]
+    p
+}
+
+priv fn sent(r: web.Request) -> str { match r.body { .Form(f) => "${r.url}?${f.to_urlencoded()}", .Bytes(b) => "${r.url}?${std.text.from_utf8_lossy(b)}", .Text(t) => "${r.url}?$t", _ => "" } }
+
+test "a rollback takes two steps, and a page that changed starts over" {
+    let t = web.TestApp.new(app(), controlled())?
+    assert t.render_html().contains("Pause updates") && !t.render_html().contains("Roll back now")
+    let a = t.state().board.apps[0].clone()
+    t.send(.Ask(a.clone()))
+    let html = t.render_html()
+    assert html.contains("Roll back now") && html.contains("acme/web:main old") && t.fetches().is_empty()
+    t.send(.Unask)
+    assert !t.render_html().contains("Roll back now")
+
+    t.send(.Ask(a))
+    // Pods come and go, which is no reason to ask again. The order has the version from now.
+    let b = controlled().board
+    b.apps[0].version = "8"
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(b) })
+    assert t.render_html().contains("Roll back now") && t.render_html().contains("value=\"8\"")
+    b.apps[0].rollouts.insert(0, Rollout { set: "web-4", revision: 4 })?
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(b) })
+    assert !t.render_html().contains("Roll back now") && t.render_html().contains("changed while you were looking")
+}
+
+test "an order goes out once, and the page says what came of it" {
+    let t = web.TestApp.new(app(), controlled())?
+    let order = Order { action: ROLLBACK.clone(), space: "s", kind: "Deployment", name: "web", version: "7" }
+    t.send(.Order(order.clone()))
+    t.send(.Order(order))
+    assert t.fetches().len() == 1 && sent(t.fetches()[0].1) == "/control?token=pass&action=rollback&space=s&kind=Deployment&name=web&version=7&confirm=web"
+    assert t.render_html().contains("Asking molt")
+    let id = t.fetches()[0].0
+    t.reply_text(id, 409, "web changed in the meantime.")
+    assert t.render_html().contains("web changed in the meantime.") && t.state().control.failed && t.reloads() == 0
+    t.send(.Order(Order { action: PAUSE.clone(), space: "s", kind: "Deployment", name: "web" }))
+    let id = t.fetches()[1].0
+    t.reply_text(id, 200, "Updates are paused.")
+    assert t.render_html().contains("Updates are paused.") && !t.state().control.failed
+    // The login is over.
+    t.send(.Order(Order { action: PAUSE.clone(), space: "s", kind: "Deployment", name: "web" }))
+    let id = t.fetches()[2].0
+    t.reply_text(id, 401, "")
+    assert t.reloads() == 1
+}
+
+test "only what molt may control has buttons" {
+    let free = controlled()
+    free.board.controls = false
+    let git = controlled()
+    git.board.apps[0].from_git = true
+    git.board.apps[0].source = "shop"
+    git.route = .Item { space: "s", name: "git~shop", item: "deployment~web" }
+    for p in [free, git] {
+        let html = web.TestApp.new(app(), p.clone())?.render_html()
+        assert html.contains("Close details") && !html.contains("/control") && !html.contains("Roll back") && !html.contains("Manage updates")
+    }
+}
+
+test "a Git application is none of Helm's, also before it has workloads" {
+    let b = release()
+    b.apps.push(App { space: "s", name: "shop-job", release: "shop", source: "shop", from_git: true, ready: 1, wanted: 1 })
+    b.sources = [Source { space: "s", name: "shop", state: "OutOfSync", revision: "bbbbbbbbbbbbbbbbbbbb", applied: "aaaaaaaaaaaaaaaaaaaa", repo: "acme/deploy", branch: "main", path: "prod", auto: true, parts: [Part { kind: "ConfigMap", name: "settings" }, Part { kind: "Deployment", name: "shop-job", drift: .Changed, fields: ["~/spec/replicas"] }], history: [Synced { at: 40, revision: "aaaaaaaaaaaaaaaaaaaa" }] }, Source { space: "s", name: "late", state: "Error", problem: "no such branch" }]
+    assert [g.id.clone() for g in groups(b)] == ["git~late", "lone", "git~shop", "shop"]
+    assert groups(b)[3].apps.len() == 2 && groups(b)[2].tag() == .Git && groups(b)[0].bad() && !fits(groups(b)[0], .Health(.Stopped))
+    let t = web.TestApp.new(app(), Props { board: b.clone(), token: "pass" })?
+    assert t.render_html().contains("Out of sync") && t.render_html().contains("Sync failed") && t.render_html().contains("1 of 2 differ")
+    // It has no images, so it isn't one that Git sets them for.
+    assert !web.TestApp.new(app(), Props { board: Board { spaces: ["s"], sources: b.sources.clone(), loaded: true } })?.render_html().contains("image-git")
+    t.emit_route("/apps/s/git~late")
+    assert t.render_html().contains("no such branch") && !t.render_html().contains("Active rollout")
+    t.emit_route("/apps/s/git~shop")
+    let html = t.render_html()
+    for part in [">shop</h1>", "https://github.com/acme/deploy/commit/bbbbbbbbbbbbbbbbbbbb", ">aaaaaaa<", "https://github.com/acme/deploy/tree/main/prod", "Deployment/shop-job", "1 difference<", "configmap~settings", "60 s ago"] { assert html.contains(part) }
+    assert !html.contains("Sync now")
+    b.controls = true
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(b) })
+    assert t.submit("git/sync", [])
+    assert sent(t.fetches()[0].1) == "/control?token=pass&action=sync&space=s&kind=Git&name=shop"
+    // Its settings are gone, but what it applied is still there.
+    b.sources = []
+    t.emit_event("live-0", .Event { id: "", name: BOARD.clone(), data: std.json.encode(b) })
+    assert t.render_html().contains("no longer have this application") && !t.render_html().contains("Sync now")
+}
+
+/// What Git has against the cluster: one of each, and many that are fine.
+priv fn from_git() -> Props {
+    let p = Props { token: "pass", board: release(), route: .One { space: "s", name: "git~infra" } }
+    p.board.controls = true
+    p.board.apps = [App { space: "s", kind: "DaemonSet", name: "agent", source: "infra", from_git: true, ready: 1, wanted: 1 }]
+    let parts = [Part { kind: "ConfigMap", name: "map-$n" } for n in 10..30u64]
+    parts.push(Part { kind: "ConfigMap", name: "new", drift: .Missing })
+    parts.push(Part { kind: "DaemonSet", name: "agent", drift: .Changed, fields: ["~/spec/template", "-/metadata/labels/x"] })
+    parts.push(Part { kind: "Service", name: "old", drift: .Extra })
+    p.board.sources = [Source { space: "s", name: "infra", state: "OutOfSync", repo: "acme/deploy", branch: "main", path: "infra", auto: true, heal: true, prune: true, revision: "b", applied: "a", parts }]
+    p
+}
+
+test "everything from Git is in the tree, and of many only those that need a look" {
+    let t = web.TestApp.new(app(), from_git())?
+    let html = t.render_html()
+    for part in ["configmap~new", "service~old", "all~ConfigMap", "daemonset~agent"] { assert html.contains("/apps/s/git~infra/$part\"") }
+    assert !html.contains("configmap~map-10") && html.contains("20 more ConfigMaps") && html.contains("3 of 23 differ")
+    t.emit_route("/apps/s/git~infra/all~ConfigMap")
+    assert t.render_html().contains("configmap~map-10")
+    t.emit_route("/apps/s/git~infra/daemonset~agent")
+    for text in ["A sync would change these fields", ">spec/template<", ">metadata/labels/x<", "Remove"] { assert t.render_html().contains(text) }
+    t.emit_route("/apps/s/git~infra/service~old")
+    assert t.render_html().contains("A sync deletes it") && t.render_html().contains("kubectl -n s get service old -o yaml")
+    t.emit_route("/apps/s/git~infra/configmap~new")
+    assert t.render_html().contains("A sync creates it") && !t.render_html().contains("kubectl -n s get configmap new")
+    // The filters of the tree count them too.
+    t.emit_route("/apps/s/git~infra")
+    assert t.toggle("picks/kind-config", true)
+    assert t.render_html().contains("configmap~map-29")
+}
+
+test "a sync that deletes something takes two steps, and a pause one" {
+    let p = from_git()
+    let t = web.TestApp.new(app(), p.clone())?
+    let of = Order { action: SYNC.clone(), space: "s", kind: "Git", name: "infra" }
+    assert t.render_html().contains("Sync now…") && !t.submit("git/sync", [])
+    t.send(.Weigh(of))
+    assert t.render_html().contains("Git no longer has Service old") && t.fetches().is_empty()
+    assert t.submit("git/confirm/sync", [])
+    assert sent(t.fetches()[0].1) == "/control?token=pass&action=sync&space=s&kind=Git&name=infra"
+    let id = t.fetches()[0].0
+    t.reply_text(id, 200, "Sync requested.")
+    assert t.render_html().contains("Sync requested.") && !t.render_html().contains("Git no longer has Service old")
+    assert t.submit("git/pausing", []) && sent(t.fetches()[1].1).contains("action=pause&space=s&kind=Git")
+    // Nothing goes, so there is nothing to confirm.
+    p.board.sources[0].prune = false
+    p.board.sources[0].paused = true
+    let html = web.TestApp.new(app(), p)?.render_html()
+    assert !html.contains("Sync now…") && html.contains("Resume automatic sync") && html.contains("Automatic sync, paused, self-heal")
+}
+
+test "a restart and the end of a pod take two steps" {
+    let p = controlled()
+    p.board.apps[0].wanted = 2
+    p.board.apps[0].hold = "OnDelete"
+    let t = web.TestApp.new(app(), p)?
+    t.send(.Weigh(Order { action: RESTART.clone(), space: "s", kind: "Deployment", name: "web" }))
+    assert t.render_html().contains("OnDelete keeps them") && !t.render_html().contains("Roll back now") && t.fetches().is_empty()
+    t.send(.Unask)
+    t.emit_route("/apps/s/web/web-2-a")
+    assert t.render_html().contains("Delete pod…")
+    t.send(.Weigh(Order { action: DELETE.clone(), space: "s", kind: "Pod", name: "web-2-a" }))
+    assert t.render_html().contains("web makes a new pod in its place")
+    // Of another pod, nothing is asked.
+    t.emit_route("/apps/s/web/web-3-a")
+    assert !t.render_html().contains("makes a new pod")
+}
+
+test "who only follows images sees nothing of Git, and the other way around" {
+    let images = web.TestApp.new(app(), Props { board: release() })?.render_html()
+    assert images.contains("image-good") && images.contains("Image status") && !images.contains("sync-") && !images.contains("Git<") && !images.contains("Commit")
+    let of = release()
+    of.controls = true
+    for a in mut of.apps { a.policy = "force"; a.version = "1" }
+    let one = web.TestApp.new(app(), Props { board: of, token: "pass", route: .One { space: "s", name: "shop" } })?.render_html()
+    assert one.contains("Check for updates") && one.contains("Active rollouts") && !one.contains("ConfigMaps") && !one.contains("automatic sync") && !one.contains("Sync now")
+
+    let p = from_git()
+    let t = web.TestApp.new(app(), p)?
+    assert !t.render_html().contains("Check for updates") && !t.render_html().contains("Image status")
+    t.emit_route("/")
+    let git = t.render_html()
+    assert git.contains("sync-warn") && git.contains("3 of 23 differ") && !git.contains("Image") && !git.contains("image-")
+}
+
+test "warnings stand with the part that they are about" {
+    let p = rolling()
+    p.board.apps[0].warnings = [Warning { about: "web-2-a", reason: "Unhealthy", text: "probe failed", times: 4, at: 90 }]
+    for (item, there) in [("deployment~web", true), ("web-2", false), ("web-2-a", true), ("web-3-a", false)] {
+        p.route = .Item { space: "s", name: "web", item: item.clone() }
+        assert web.TestApp.new(app(), p.clone())?.render_html().contains("probe failed") == there
+    }
 }

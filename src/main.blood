@@ -1,6 +1,6 @@
 namespace molt
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
 priv const ACCOUNT: str = "/var/run/secrets/kubernetes.io/serviceaccount"
 pub const TOKEN: str = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
@@ -46,15 +46,14 @@ pub fn settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Trouble 
 /// Retries within a few seconds. What still fails is tried again at the next poll.
 pub fn retries() -> http.RetryConfig { http.RetryConfig.backoff(.{ attempts: 4, base_ms: 500, max_delay_ms: 5_000, max_retry_after_ms: 10_000, deadline_ms: .Some(60_000) }) }
 
-/// Polls until a signal. With a `hook`, it also polls whenever someone asks for it there.
-pub fn run(watched: Watched, hook: Option<Hook>, stop: std.sys.SignalWatcher)
+/// Polls until a signal. With a `hook`, it also polls whenever someone asks for it there, or through
+/// `asked` if `listening`.
+pub fn run(watched: Watched, hook: Option<Hook>, asked: std.sync.Shared<std.sync.Atomic<bool>>, listening: bool, stop: std.sys.SignalWatcher)
     needs { Cluster, Registry, Checks, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.Log }
     fails { std.sys.IoError }
 {
     std.Log.info("molt $VERSION watches ${std.text.join(watched.spaces, ", ")} every ${watched.interval} s")
-    let asked = Shared.new_atomic<bool>(false)
-    defer Shared.release_atomic(move asked)
-    let .Some(hook) = hook else { return keep_polling(watched, asked, watched.interval, stop)? }
+    let .Some(hook) = hook else { return keep_polling(watched, asked, if listening { 1 } else { watched.interval }, stop)? }
     provide { Webhook(asked, std.Redacted.new(hook.token.expose().to_owned())), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         scope {
             // Without it, molt is still worth running.
@@ -83,7 +82,7 @@ priv fn keep_polling(watched: Watched, asked: std.sync.Shared<std.sync.Atomic<bo
             // Always first, so that no amount of requests keeps molt from stopping.
             if std.sys.Signals.wait(stop, .Some(step * 1_000_000_000))? is .Some { return }
             // Also hears of what was pushed during the poll, which may have missed it.
-            if was_asked(asked) { std.Log.info("the webhook asked for a check"); break }
+            if was_asked(asked) { std.Log.info("someone asked for a check"); break }
             waited += step
         }
     }
@@ -94,6 +93,7 @@ pub fn main() -> u8 {
         try {
             if std.sys.Env.var("MOLT_UI_PORT") is .Some(_) { fail trouble("MOLT_UI_PORT is set, but this molt comes without the page: use the image whose tag ends with -ui") }
             let settings = settings()?
+            let git = git_settings(settings.watched)?
             let hook = hook()?
             // Before other threads start, so that they don't take the signals. As a container's first
             // process, molt wouldn't stop on SIGTERM by itself.
@@ -102,9 +102,15 @@ pub fn main() -> u8 {
             // Pod networks and registries at home have private addresses.
             let config = http.ClientReactorConfig { allow_private_ips: true }
             // Two clients, as the cluster's authority has no say about registries, nor the other way around.
-            provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), http.Client.Retry(retries()), Registry.Live } {
-                provide { ClusterRoots(settings.ca.clone()), tls.awslc.Live, http.Client.Reactor(config), http.Client.Retry(retries()), Cluster.Live(settings.api.clone(), TOKEN.clone(), false), Checks.Ignored } {
-                    run(settings.watched, hook, stop)?
+            provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), GitHub, http.Client.Redirects(.{}), http.Client.Retry(retries()), Registry.Live } {
+                provide { ClusterRoots(settings.ca.clone()), tls.awslc.Live, http.Client.Reactor(config), http.Client.Retry(retries()), Kubernetes(settings.api.clone()), Sight.Live, Cluster.Live(settings.api.clone(), TOKEN.clone(), false), Checks.Ignored } {
+                    scope {
+                        let tracking = fork { git_loop(git, settings.api, settings.watched.interval) catch { std.tasks.Cancelled => () } }
+                        defer std.tasks.Task.cancel(move tracking)
+                        let asked = Shared.new_atomic<bool>(false)
+                        defer Shared.release_atomic(move asked)
+                        run(settings.watched, hook, asked, false, stop)?
+                    }
                 }
             }
             0

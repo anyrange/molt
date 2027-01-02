@@ -69,8 +69,8 @@ priv const LIST: str = r#"{"kind":"DeploymentList","metadata":{"resourceVersion"
 
 test "workloads, and what molt writes to them" {
     let list = std.json.decode<WorkloadList>(LIST)?
-    assert read_workload(.Deployment, list.items[0]) is .None
-    let .Some(d) = read_workload(.Deployment, list.items[1]) else { assert false; return }
+    assert read_workload(.Deployment, list.items[0], 0) is .None
+    let .Some(d) = read_workload(.Deployment, list.items[1], 0) else { assert false; return }
     assert d.space == "n" && d.name == "on" && d.policy == "force" && d.deployed == "" && d.label() == "n/on"
     assert followed(.Force, d.slots) == ["a:1", "b:1"]
     assert d.pull_secrets == ["ghcr"]

@@ -1,0 +1,155 @@
+/// Does what the buttons of the page ask for. Everything that decides whether it may is checked here
+/// again, as a request can say anything.
+namespace molt.page
+
+/// What people do to a cluster by hand, and the poll never does.
+pub shareable service Hands {
+    /// Replaces the pods of a workload, as its strategy has it.
+    fn restart(space: str, kind: molt.Kind, name: str) fails { molt.Trouble }
+    fn delete_pod(space: str, name: str) fails { molt.Trouble }
+}
+
+@derive(std.Json)
+priv struct RestartNotes { @std.Json(rename: "kubectl.kubernetes.io/restartedAt") at: str }
+@derive(std.Json)
+priv struct RestartMeta { annotations: RestartNotes }
+@derive(std.Json)
+priv struct RestartTemplate { metadata: RestartMeta }
+@derive(std.Json)
+priv struct RestartSpec { template: RestartTemplate }
+@derive(std.Json)
+priv struct Restart { spec: RestartSpec }
+
+pub layer Hands.Live(move base: str, move token_path: str): Hands needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    /// As `kubectl rollout restart` does. molt's own annotation would claim that it deployed something.
+    fn restart(space: str, kind: molt.Kind, name: str) fails { molt.Trouble } {
+        let at = std.time.format_rfc3339(std.sys.Clock.wall())
+        let body = std.json.encode(Restart { spec: RestartSpec { template: RestartTemplate { metadata: RestartMeta { annotations: RestartNotes { at } } } } })
+        molt.write(token_path, http.ClientRequest.patch("$base/apis/apps/v1/namespaces/$space/${kind.plural()}/$name?fieldManager=molt-ui"), body)?
+    }
+    fn delete_pod(space: str, name: str) fails { molt.Trouble } { molt.write(token_path, http.ClientRequest.new(.Delete, "$base/api/v1/namespaces/$space/pods/$name"), "{}")? }
+}
+
+/// On a thread of its own, unlike the rest of the page.
+pub layer Orders(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.WorkerHandler needs { molt.Cluster, Sources, Hands, std.sys.Clock, std.Log } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(control(desk, door, asked, site, req)) }
+}
+
+/// Why an order wasn't carried out, in words for the page.
+priv struct Refused { status: u16, why: str }
+priv fn refused(status: u16, why: str) -> Refused { Refused { status, why: why.clone() } }
+
+priv fn control(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, site: Site, req: http.Request) -> http.Response needs { molt.Cluster, Sources, Hands, std.sys.Clock, std.Log } {
+    let form = http.Form.parse(std.text.from_utf8_lossy(req.body_bytes()))
+    try {
+        if !site.controls { fail refused(404, "This page only shows things.") }
+        let user = admitted(door, site, req, form)?
+        let said = carry_out(desk, asked, form, user)?
+        Shared.with_mutex<Desk, ()>(desk) { mut d => d.hurry() }
+        // A browser that sent the form by itself needs a page to go to.
+        if req.header("Sec-Fetch-Mode") == .Some("navigate") { return move_on("/", "") }
+        http.Response.text(200, said).with_header("Cache-Control", "no-store")
+    } catch {
+        Refused { status, why } => http.Response.text(status, why).with_header("Cache-Control", "no-store")
+    }
+}
+
+/// Who sends this, if it is someone with a login who uses molt's own page.
+priv fn admitted(door: std.sync.Shared<std.sync.Mutex<Door>>, site: Site, req: http.Request, form: Vec<(str, str)>) -> str needs { std.sys.Clock } fails { Refused } {
+    let host = req.header("Host") ?? ""
+    let outside = is_public(host, site.public)
+    if !outside && !is_local(host) { fail refused(403, "This page has another name.") }
+    // Browsers always send the first with a form, and newer ones the second.
+    let origin = req.header("Origin")
+    if origin is .None || !from_here(origin, host, outside) || (req.header("Sec-Fetch-Site") ?? "same-origin") != "same-origin" { fail refused(403, "This request doesn't come from molt's page.") }
+    let token = http.Cookie.get(req.header("Cookie") ?? "", cookie_name(host)) ?? ""
+    let at = now()
+    let user = ""
+    let known = false
+    Shared.with_mutex<Door, ()>(door) { d => known = d.knows(token, at); user = d.username() }
+    if !known { fail refused(401, "Your login is over. Log in again.") }
+    if !std.crypto.ct_eq(std.bytes.of_str(field_of(form, "token")), std.bytes.of_str(form_token(token))) { fail refused(403, "This page is out of date. Reload it and try again.") }
+    user
+}
+
+priv fn field_of(form: Vec<(str, str)>, name: str) -> str { http.Form.get_cloned(form, name) ?? "" }
+
+/// Returns what to tell the user.
+priv fn carry_out(desk: std.sync.Shared<std.sync.Mutex<Desk>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, form: Vec<(str, str)>, user: str) -> str needs { molt.Cluster, Sources, Hands, std.Log } fails { Refused } {
+    let (action, space, kind, name) = (field_of(form, "action"), field_of(form, "space"), field_of(form, "kind"), field_of(form, "name"))
+    let board = view(desk, 0)
+    if action == molt.ui.CHECK {
+        Shared.with(asked) { a => a.store(true, .Release) }
+        std.Log.info("$user asked for a check")
+        return "Checking the registries now."
+    }
+    if kind == "Git" && (action == molt.ui.SYNC || action == molt.ui.PAUSE || action == molt.ui.RESUME) {
+        for x in board.sources {
+            if x.space != space || x.name != name { continue }
+            let about = "Git application $space/$name"
+            let of = GitApp { space, name }
+            try { if action == molt.ui.SYNC { Sources.sync(of)? } else { Sources.pause(of, action == molt.ui.PAUSE)? } } catch { molt.Trouble { why } => fail failed(about, action, why) }
+            std.Log.info("$about: $user asked for a $action")
+            return if action == molt.ui.PAUSE { "Automatic sync is paused. Sync now still works." } else if action == molt.ui.RESUME { "Automatic sync goes on." }
+                else { "Sync requested. It usually starts at once, and otherwise within ${board.interval} s." }
+        }
+        fail refused(404, "molt has no Git application with this name.")
+    }
+    if action == molt.ui.RESTART || action == molt.ui.DELETE {
+        // Only what the page shows, whatever else its service account may reach.
+        for a in board.apps {
+            if a.space != space { continue }
+            if action == molt.ui.RESTART && a.kind == kind && a.name == name {
+                if a.wanted == 0 { fail refused(409, "$name runs no pods.") }
+                for k in molt.KINDS { if k.name() == kind { Hands.restart(space, k, name) catch { molt.Trouble { why } => fail failed("$space/$name ($kind)", action, why) } } }
+                std.Log.info("$space/$name ($kind): $user asked for a restart")
+                return if a.hold.is_empty() { "Restarting. New pods replace the old ones step by step." } else { "Restarting, but ${a.hold} keeps old pods until you delete them." }
+            }
+            if action == molt.ui.DELETE && kind == "Pod" && has_pod(a, name) {
+                Hands.delete_pod(space, name) catch { molt.Trouble { why } => fail failed("$space/$name (Pod)", action, why) }
+                std.Log.info("$space/$name (Pod): $user deleted it")
+                return "Deleted. ${a.name} makes a new one."
+            }
+        }
+        fail refused(404, "molt doesn't follow $name any more.")
+    }
+    if action != molt.ui.PAUSE && action != molt.ui.RESUME && action != molt.ui.ROLLBACK { fail refused(400, "molt doesn't know this action.") }
+    // Only where molt works at all, whatever else its service account may reach.
+    if !board.spaces.contains(space) { fail refused(404, "molt doesn't watch this namespace.") }
+    let w = find_workload(space, kind, name)?
+    if w.from_git { fail refused(409, "The images of $name come from Git. Change them there.") }
+    if action == molt.ui.ROLLBACK {
+        if field_of(form, "confirm") != name { fail refused(400, "A rollback needs a confirmation.") }
+        // A pause is right whatever happened in between, but a rollback is about what someone saw.
+        if field_of(form, "version") != w.version { fail refused(409, "$name changed in the meantime, so nothing was rolled back. Look at it again first.") }
+        if !w.can_rollback() { fail refused(409, "molt has no earlier images of $name that are safe to go back to.") }
+    }
+    molt.control(w, action) catch { molt.Trouble { why } => fail failed(w.label(), action, why) }
+    std.Log.info("${w.label()}: $user asked for a $action")
+    if action == molt.ui.PAUSE { "Updates are paused." } else if action == molt.ui.RESUME { "Updates go on with the next check." }
+    else { "Rolling back. Updates are paused until you resume them." }
+}
+
+priv fn has_pod(a: molt.ui.App, name: str) -> bool {
+    for r in a.rollouts { if [p.name.clone() for p in r.pods].contains(name) { return true } }
+    false
+}
+
+/// As it is now, and only if it opted in.
+priv fn find_workload(space: str, kind: str, name: str) -> molt.Workload needs { molt.Cluster } fails { Refused } {
+    for k in molt.KINDS {
+        if k.name() != kind { continue }
+        let all = molt.Cluster.workloads(space, k) catch { molt.Trouble { .. } => fail refused(502, "molt can't read $name right now. Nothing was changed.") }
+        for w in all { if w.name == name { return w.clone() } }
+    }
+    fail refused(404, "molt doesn't follow $name any more.")
+}
+
+/// The log has the whole reason. It can name addresses inside the cluster, so the page doesn't.
+priv fn failed(about: str, action: str, why: str) -> Refused needs { std.Log } {
+    std.Log.warn("$about: can't $action: $why")
+    if why.contains("HTTP 409") { return refused(409, "It changed at the same moment, so nothing was done. Look at it again first.") }
+    if why.contains("HTTP 403") { return refused(502, "Kubernetes doesn't allow molt to do this. Check its access rights.") }
+    if why.contains("HTTP 404") { return refused(404, "It isn't there, or molt hasn't set it up yet. Try again after its next check.") }
+    refused(502, "Kubernetes didn't accept it. The log of molt says why.")
+}

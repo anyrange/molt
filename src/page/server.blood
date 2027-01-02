@@ -15,10 +15,12 @@ pub struct Desk {
     priv board: molt.ui.Board
     /// By `space/kind/name`, and `space//` for the namespace as a whole.
     priv checks: Map<str, Check>
+    priv hurried: bool = false
 }
 
-pub fn Desk.new(watched: molt.Watched) -> Desk {
-    Desk { board: molt.ui.Board { version: molt.VERSION.clone(), spaces: watched.spaces.clone(), interval: watched.interval }, checks: Map.new() }
+/// With `controls`, the page has buttons that change the cluster.
+pub fn Desk.new(watched: molt.Watched, sources: Vec<molt.ui.Source> = [], controls: bool = false) -> Desk {
+    Desk { board: molt.ui.Board { version: molt.VERSION.clone(), spaces: watched.spaces.clone(), interval: watched.interval, controls, sources: sources.clone() }, checks: Map.new() }
 }
 
 pub fn Desk.check(mut desk: Desk, about: str, problem: str, at: i64) {
@@ -26,6 +28,9 @@ pub fn Desk.check(mut desk: Desk, about: str, problem: str, at: i64) {
     if desk.checks.lookup(about) is .Some(before) { if before.problem == problem { since = before.since } }
     desk.checks.insert(about.clone(), Check { at, problem: problem.clone(), since })
 }
+
+/// Has [[watch]] read the cluster at once, as someone just changed something there.
+pub fn Desk.hurry(mut desk: Desk) { desk.hurried = true }
 
 /// The board as the browser gets it.
 pub fn Desk.view(desk: Desk, now: i64) -> molt.ui.Board {
@@ -35,6 +40,8 @@ pub fn Desk.view(desk: Desk, now: i64) -> molt.ui.Board {
         if desk.checks.lookup("$space//") is .Some(c) { if !c.problem.is_empty() && ![b.space.clone() for b in board.blocked].contains(space) { board.blocked.push(molt.ui.Blocked { space: space.clone(), why: c.problem.clone() }) } }
     }
     for a in mut board.apps {
+        // Nobody checks those, so what the last check said may be long over.
+        if a.paused || a.from_git { continue }
         if desk.checks.lookup("${a.space}/${a.kind}/${a.name}") is .Some(c) {
             a.checked = c.at
             a.problem = c.problem.clone()
@@ -61,11 +68,13 @@ priv fn view(desk: std.sync.Shared<std.sync.Mutex<Desk>>, at: i64) -> molt.ui.Bo
 
 /// Reads the cluster for the page and tells the browsers what changed, until it is cancelled. It runs
 /// beside the poll, so nothing that happens here can hold up a rollout.
-pub fn watch(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>) needs { Inventory, http.SseHub, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+pub fn watch(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>) needs { Inventory, Sources, http.SseHub, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     let sent = molt.ui.Board {}
     let waited = GLANCE
     while true {
-        if waited >= (if http.SseHub.subscriber_count(molt.ui.LIVE) > 0 { LOOK } else { GLANCE }) {
+        let hurried = false
+        Shared.with_mutex<Desk, ()>(desk) { mut d => hurried = d.hurried; d.hurried = false }
+        if hurried || waited >= (if http.SseHub.subscriber_count(molt.ui.LIVE) > 0 { LOOK } else { GLANCE }) {
             look(desk)
             waited = 0
         }
@@ -82,7 +91,7 @@ pub fn watch(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<
 }
 
 /// Keeps showing the last known workloads of a namespace that can't be read now.
-priv fn look(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Inventory } {
+priv fn look(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Inventory, Sources } {
     let old = view(desk, 0)
     let apps: Vec<molt.ui.App> = []
     let blocked: Vec<molt.ui.Blocked> = []
@@ -94,7 +103,23 @@ priv fn look(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Inventory } {
             }
         }
     }
+    let sources: Vec<molt.ui.Source> = []
+    for x in old.sources {
+        let now = Sources.status(GitApp { space: x.space.clone(), name: x.name.clone() }) catch {
+            // Its last known state, with why it may be old.
+            molt.Trouble { why } => { let last = x.clone(); last.problem = "molt can't read how the last sync went: $why"; last }
+        }
+        // Those are in molt's settings, and not in the cluster.
+        now.repo = x.repo.clone()
+        now.branch = x.branch.clone()
+        now.path = x.path.clone()
+        now.auto = x.auto
+        now.heal = x.heal
+        now.prune = x.prune
+        sources.push(now)
+    }
     Shared.with_mutex<Desk, ()>(desk) { mut d =>
+        d.board.sources = sources.clone()
         d.board.apps = apps.clone()
         d.board.blocked = blocked.clone()
         d.board.loaded = true
@@ -134,6 +159,7 @@ priv const LOGIN: u32 = 6
 priv const LOGOUT: u32 = 7
 priv const LOGIN_PAGE: u32 = 8
 priv const SETTINGS: u32 = 9
+priv const CONTROL: u32 = 10
 
 pub struct Site {
     /// The name the page also answers to, over HTTPS, or empty.
@@ -142,9 +168,11 @@ pub struct Site {
     pub secret: str = ""
     /// The folder with what `ui/build.sh` made.
     pub assets: str
+    /// Whether the page may change the cluster. Without it there is nothing to send an order to.
+    pub controls: bool = false
 }
 
-pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, move site: Site): http.Exchange needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, move site: Site): http.Exchange needs { molt.Cluster, Sources, Hands, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ALL)?
         b.add(.Get, "/settings", SETTINGS)?
@@ -156,6 +184,8 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
         b.add(.Get, "/login", LOGIN_PAGE)?
         b.add_with_plan(.Post, "/login", LOGIN, .Buffer { max_bytes: .Some(4096) })?
         b.add_with_plan(.Post, "/logout", LOGOUT, .Buffer { max_bytes: .Some(4096) })?
+        // Kubernetes may take its time, and everyone else's page must not wait for that.
+        if site.controls { b.add_with_plan(.Post, molt.ui.CONTROL, CONTROL, .Worker { max_bytes: .Some(4096) })? }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -165,6 +195,7 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
         if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
         if meta.route_id == ASSET { return .Reply(web.http.serve_assets(req, dir: site.assets.clone()) ?? http.Response.status(404)) }
         // Everything above is the same for everyone.
+        if meta.route_id == CONTROL { return .Reply(control(desk, door, asked, site, req)) }
         let cookie = cookie_name(host)
         let token = http.Cookie.get(req.header("Cookie") ?? "", cookie) ?? ""
         let at = now()
@@ -194,7 +225,7 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
         let route = web.Route.parse<molt.ui.Route>(std.text.from_utf8_lossy(req.path())) ?? molt.ui.Route.All
         if meta.route_id == LOGIN_PAGE { return .Reply(move_on("/", "")) }
         if !known { return .Reply(login_page(401, molt.ui.Login { to: web.Route.href(route), command })) }
-        let props = molt.ui.Props { user, board: view(desk, now()), route: route.clone() }
+        let props = molt.ui.Props { user, token: if site.controls { form_token(token) } else { "" }, board: view(desk, now()), route: route.clone() }
         .Reply(web.http.auto_page(head(molt.ui.title(route)), gzip: web.http.accepts_gzip(req)) { v =>
             v.mount(molt.ui.app().with(props.clone()), src: "/assets/page.wasm", build_id: molt.VERSION, class: "page")
         })
@@ -264,23 +295,42 @@ priv fn without_port(host: str) -> str {
 
 /// Polls until a signal, like [[run]], with the page beside it on threads of its own.
 pub fn run_with_page(watched: molt.Watched, hook: Option<molt.Hook>, port: u16, site: Site, desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, stop: std.sys.SignalWatcher)
-    needs { molt.Cluster, molt.Registry, molt.Checks, Inventory, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log }
+    needs { molt.Cluster, molt.Registry, molt.Checks, Inventory, Sources, Hands, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log }
     fails { std.sys.IoError }
 {
-    provide { http.SseHub.Memory(.{}), Beat, http.WorkerLane.None, http.PipeLane.None, Page(desk, door, site.clone()) } {
-        scope {
-            // Without the page, molt is still worth running.
-            let serving = fork {
-                serve(port, site.public) catch {
-                    std.sys.IoError { path, kind } => std.Log.error("the page on port $port stopped: $path: $kind")
-                    _ => std.Log.error("the page on port $port stopped: two routes clash")
-                }
-            }
-            let watching = fork { watch(desk, door) catch { std.tasks.Cancelled => () } }
-            // Ends both, along with any open connection.
-            defer { std.tasks.Task.cancel(move serving); std.tasks.Task.cancel(move watching) }
-            molt.run(watched, hook, stop)?
+    let asked = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move asked)
+    provide { http.SseHub.Memory(.{}), Beat, http.PipeLane.None, Orders(desk, door, asked, site.clone()), Page(desk, door, asked, site.clone()) } {
+        if !site.controls {
+            provide { http.WorkerLane.None } { beside(watched, hook, port, site, desk, door, asked, stop)? }
+            return
         }
+        let pool = http.WorkerPool.new(.{ workers: 1, offload: .{ max_in_flight: 8 } }) catch { _ => fail std.sys.io(.Invalid, "the page's worker") }
+        defer pool.release()
+        scope {
+            let working = fork { pool.run() }
+            defer { pool.close(); std.tasks.Task.cancel(move working) }
+            provide { http.WorkerLane.FromPool(pool) } { beside(watched, hook, port, site, desk, door, asked, stop)? }
+        }
+    }
+}
+
+priv fn beside(watched: molt.Watched, hook: Option<molt.Hook>, port: u16, site: Site, desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, asked: std.sync.Shared<std.sync.Atomic<bool>>, stop: std.sys.SignalWatcher)
+    needs { molt.Cluster, molt.Registry, molt.Checks, Inventory, Sources, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.Log }
+    fails { std.sys.IoError }
+{
+    scope {
+        // Without the page, molt is still worth running.
+        let serving = fork {
+            serve(port, site.public) catch {
+                std.sys.IoError { path, kind } => std.Log.error("the page on port $port stopped: $path: $kind")
+                _ => std.Log.error("the page on port $port stopped: two routes clash")
+            }
+        }
+        let watching = fork { watch(desk, door) catch { std.tasks.Cancelled => () } }
+        // Ends both, along with any open connection.
+        defer { std.tasks.Task.cancel(move serving); std.tasks.Task.cancel(move watching) }
+        molt.run(watched, hook, asked, site.controls, stop)?
     }
 }
 

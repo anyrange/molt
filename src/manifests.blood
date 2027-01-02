@@ -1,0 +1,191 @@
+/// Plain Kubernetes manifests. No filesystem, external renderer or access to a cluster.
+namespace molt
+
+priv fn json_text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+priv fn string_at(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+
+/// Copy an object, replacing one member or removing it when the value is null.
+priv fn member(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != key { out.push(keys.get(i), values.get(i)) } }
+    }
+    if !(value is .Null) { out.push(key, value) }
+    out.finish()
+}
+
+priv fn as_json(doc: yaml.Doc, node: yaml.NodeId) -> std.json.Value fails { Trouble } {
+    if doc.tag(node) is .Some { fail trouble("YAML tags aren't supported") }
+    match doc.kind(node) {
+        .Scalar => {
+            let text = doc.as_str(node) ?? fail trouble("invalid scalar")
+            if doc.scalar_style(node) == .Plain {
+                if doc.is_null(node) { return .Null }
+                if doc.as_bool(node) is .Some(value) { return .Bool { value } }
+                if doc.as_i64(node) is .Some(value) { return std.json.Value.from_i64(value) }
+                if doc.as_u64(node) is .Some(value) { return std.json.Value.from_u64(value) }
+                if doc.as_f64(node) is .Some(value) {
+                    let number = std.json.Value.from_f64(value)
+                    if number is .Null { fail trouble("non-finite number") }
+                    return number
+                }
+            }
+            json_text(text)
+        }
+        .Map => {
+            let obj = std.json.object()
+            let next = doc.first_child(node)
+            while next is .Some(key) {
+                let name = doc.as_str(key) ?? fail trouble("expected a YAML string key")
+                if name == "<<" || doc.tag(key) is .Some { fail trouble("unsupported YAML key") }
+                let value = doc.next_child(node, key) ?? fail trouble("missing YAML value")
+                obj.push(name, as_json(doc, value)?)
+                next = doc.next_child(node, value)
+            }
+            obj.finish()
+        }
+        .Seq => {
+            let items = std.buf.new<std.json.Value>()
+            let next = doc.first_child(node)
+            while next is .Some(child) {
+                items.push(as_json(doc, child)?)
+                next = doc.next_child(node, child)
+            }
+            .List { items }
+        }
+        _ => fail trouble("YAML aliases aren't supported")
+    }
+}
+
+priv fn safe_part(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn resource_url(space: str, kind: str, name: str) -> str fails { Trouble } {
+    if !safe_part(space) || !safe_part(name) || kind == "ConfigMap" && name.starts_with("molt-sync-") { fail trouble("invalid or reserved resource name") }
+    for k in KINDS { if k.name() == kind { return "/apis/apps/v1/namespaces/$space/${k.plural()}/$name" } }
+    match kind {
+        "Service" => "/api/v1/namespaces/$space/services/$name"
+        "ConfigMap" => "/api/v1/namespaces/$space/configmaps/$name"
+        "Ingress" => "/apis/networking.k8s.io/v1/namespaces/$space/ingresses/$name"
+        _ => fail trouble("unsupported resource kind")
+    }
+}
+
+priv struct Manifest { kind: str, name: str, path: str, body: str }
+priv fn manifest(source: Source, v: std.json.Value) -> Manifest fails { Trouble } {
+    let kind = string_at(v, "kind")
+    let meta = field(v, "metadata")
+    let name = string_at(meta, "name")
+    let path = resource_url(source.space, kind, name)?
+    let api = match kind { "Service" | "ConfigMap" => "v1", "Ingress" => "networking.k8s.io/v1", _ => "apps/v1" }
+    if string_at(v, "apiVersion") != api { fail trouble("$kind/$name needs $api") }
+    if meta.get_view("namespace") is .Some && string_at(meta, "namespace") != source.space { fail trouble("$kind/$name outside target namespace") }
+    if v.get_view("status") is .Some { fail trouble("$kind/$name contains status") }
+    for key in ["uid", "resourceVersion", "ownerReferences", "managedFields", "deletionTimestamp", "finalizers"] {
+        if meta.get_view(key) is .Some { fail trouble("$kind/$name contains metadata.$key") }
+    }
+    let annotations = field(meta, "annotations")
+    if !(annotations is .Null) && !annotations.is_object() { fail trouble("$kind/$name has invalid annotations") }
+    for key in ["molt/source", "molt/deployed", "molt/restarted-at", "molt/previous", "molt/pinned", "molt/paused"] {
+        if annotations.get_view(key) is .Some { fail trouble("$kind/$name contains reserved $key") }
+    }
+    let owner = string_at(annotations, "molt/image-owner")
+    if annotations.get_view("molt/image-owner") is .Some && owner != "git" && owner != "registry" { fail trouble("$kind/$name has invalid image owner") }
+    if owner == "registry" && Policy.parse(string_at(annotations, POLICY)) is .None { fail trouble("$kind/$name needs an image policy") }
+    let tags = member(annotations, "molt/source", json_text(source.name))
+    // Make returning to Git ownership explicit even on objects initially created by POST.
+    if api == "apps/v1" && owner.is_empty() { tags = member(tags, "molt/image-owner", json_text("git")) }
+    let template = field(field(v, "spec"), "template")
+    for key in ["molt/deployed", "molt/restarted-at", "molt/pinned"] {
+        if annotations_of(template).get_view(key) is .Some { fail trouble("$kind/$name contains reserved template $key") }
+    }
+    let metadata = member(member(meta, "annotations", tags), "namespace", json_text(source.space))
+    Manifest { kind, name, path, body: std.json.encode(member(v, "metadata", metadata)) }
+}
+
+priv fn manifests(source: Source, files: Vec<str>) -> Vec<Manifest> fails { Trouble } {
+    let out: Vec<Manifest> = []
+    for file in files {
+        let doc = yaml.Doc.parse(std.bytes.of_str(file), .{ documents: .Stream, allow_duplicate_keys: false, max_depth: 48, max_nodes: 24_000, max_input_bytes: 524_288, max_decoded_bytes: 1_048_576 }) catch {
+            yaml.Error { line, col, .. } => fail trouble("invalid YAML at $line:$col")
+        }
+        for i in 0..doc.doc_count() {
+            let .Some(root) = doc.doc_root(i) else { continue }
+            if doc.is_null(root) { continue }
+            let item = manifest(source, as_json(doc, root)?)?
+            if out.len() >= 256 { fail trouble("more than 256 objects") }
+            for earlier in out { if item.path == earlier.path { fail trouble("duplicate ${item.kind}/${item.name}") } }
+            out.push(move item)
+        }
+    }
+    if out.is_empty() { fail trouble("refusing an empty source") }
+    out
+}
+
+priv fn annotations_of(v: std.json.Value) -> std.json.Value { field(field(v, "metadata"), "annotations") }
+
+/// Preserve the selected tag or pin across ordinary Git changes. A new container
+/// or a different repository is bootstrapped by Git.
+priv fn delegated(desired: std.json.Value, live: std.json.Value) -> std.json.Value {
+    if string_at(annotations_of(desired), "molt/image-owner") != "registry" { return desired.clone() }
+    let spec = field(desired, "spec")
+    let template = field(spec, "template")
+    let pod = field(template, "spec")
+    let current = field(field(field(live, "spec"), "template"), "spec")
+    for key in ["containers", "initContainers"] {
+        let .List { items: slots } = field(pod, key) else { continue }
+        let old = field(current, key)
+        let items = std.buf.new<std.json.Value>()
+        for i in 0..slots.len() {
+            let slot = slots.get(i).clone()
+            for j in 0..old.len() {
+                let .Ok(before) = (try old.at(j)) else { break }
+                if string_at(slot, "name") != string_at(before, "name") { continue }
+                let image = string_at(before, "image")
+                let .Some(a) = Image.parse(string_at(slot, "image")) else { continue }
+                let .Some(b) = Image.parse(image.split("@")[0]) else { continue }
+                if a.registry == b.registry && a.repo == b.repo { slot = member(slot, "image", json_text(image)) }
+            }
+            items.push(move slot)
+        }
+        pod = member(pod, key, .List { items })
+    }
+    member(desired, "spec", member(spec, "template", member(template, "spec", pod)))
+}
+
+/// Compare Kubernetes' predicted object with its current one. Never include the
+/// values in a diff (they may contain inline credentials).
+priv fn differences(a: std.json.Value, b: std.json.Value, prefix: str, mut changes: Vec<str>) {
+    if changes.len() >= 12 || a == b { return }
+    if a is .Object { keys, values } && b.is_object() {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if prefix == "" && name == "status" { continue }
+            if prefix == "/metadata" && (name == "managedFields" || name == "generation" || name == "resourceVersion" || name == "creationTimestamp") { continue }
+            let path = "$prefix/$name"
+            if b.get_view(name) is .Some(value) { differences(values.get(i), value, path, mut changes) }
+            else { changes.push("-$path") }
+            if changes.len() >= 12 { return }
+        }
+        if b is .Object { keys: other, .. } {
+            for i in 0..other.len() {
+                let name = other.get(i)
+                if a.get_view(name) is .None && name != "managedFields" { changes.push("+$prefix/$name") }
+                if changes.len() >= 12 { return }
+            }
+        }
+        return
+    }
+    if a is .List { items } && b is .List { items: other } && items.len() == other.len() {
+        for i in 0..items.len() { differences(items.get(i), other.get(i), "$prefix/$i", mut changes) }
+        return
+    }
+    changes.push("~$prefix")
+}

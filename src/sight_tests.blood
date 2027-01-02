@@ -1,0 +1,206 @@
+namespace molt
+
+priv const MAPS: str = "/api/v1/namespaces/team/configmaps"
+
+priv fn meta_of(name: str, version: str, source: str) -> str { "{\"metadata\":{\"name\":\"$name\",\"uid\":\"u-$name\",\"resourceVersion\":\"$version\",\"annotations\":{\"molt/source\":\"$source\"}}}" }
+priv fn event_of(kind: str, object: str) -> str { "{\"type\":\"$kind\",\"object\":$object}" }
+
+test "a watch knows what changed, and only says so about what comes from Git" {
+    provide { Sight.Live } {
+        assert Sight.look("$MAPS/a") == .Blind
+        Sight.open(MAPS, [("$MAPS/a", Glimpse { mark: "1", uid: "u-a" })])
+        assert Sight.wait(0) && !Sight.wait(0)
+        assert Sight.look("$MAPS/a") == .There { glimpse: Glimpse { mark: "1", uid: "u-a" } } && Sight.look("$MAPS/b") == .Gone
+        assert Sight.look("/api/v1/namespaces/team/services/a") == .Blind
+        // Nothing new.
+        assert hear(MAPS, event_of("MODIFIED", meta_of("a", "1", "shop")))? == "1" && !Sight.wait(0)
+        // Somebody else's.
+        let _ = hear(MAPS, event_of("ADDED", "{\"metadata\":{\"name\":\"leader\",\"resourceVersion\":\"2\"}}"))?
+        assert !Sight.wait(0) && Sight.look("$MAPS/leader") == .Gone
+        let _ = hear(MAPS, event_of("MODIFIED", meta_of("a", "3", "shop")))?
+        let _ = hear(MAPS, event_of("ADDED", meta_of("b", "4", "shop")))?
+        assert Sight.wait(0) && !Sight.wait(0)
+        assert hear(MAPS, event_of("BOOKMARK", "{\"metadata\":{\"resourceVersion\":\"9\"}}"))? == "9" && !Sight.wait(0)
+        let _ = hear(MAPS, event_of("DELETED", meta_of("a", "10", "shop")))?
+        assert Sight.wait(0) && Sight.look("$MAPS/a") == .Gone
+        assert (try hear(MAPS, event_of("ERROR", "{\"code\":410,\"message\":\"too old\"}"))) is .Err
+        // A new list replaces everything that the old one said.
+        Sight.open(MAPS, [])
+        assert Sight.look("$MAPS/b") == .Gone
+        Sight.lost(MAPS)
+        assert Sight.look("$MAPS/b") == .Blind
+    }
+}
+
+test "the status of a workload is no change, and its description and metadata are" {
+    let apps = "/apis/apps/v1/namespaces/team/deployments"
+    let of = test_json("{\"uid\":\"u\",\"resourceVersion\":\"1\",\"generation\":1,\"annotations\":{\"a\":\"b\"}}")
+    let before = glimpse_of(apps, of)
+    assert glimpse_of(apps, member(of, "resourceVersion", json_text("2"))) == before
+    assert glimpse_of(apps, member(of, "generation", std.json.Value.from_i64(2))) != before
+    assert glimpse_of(apps, member(of, "annotations", .Null)) != before
+    assert glimpse_of(MAPS, of).mark == "1"
+}
+
+test "a watch reads events that arrive in pieces" {
+    let events = "${event_of("ADDED", meta_of("a", "5", "shop"))}\n${event_of("MODIFIED", meta_of("a", "6", "shöp"))}\n"
+    for size in [1u64, 7, 4096] {
+        provide { std.sys.MemFs, Sight.Live, http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(size).with_default_reply(http.StubReply.Ok { status: 200, body: std.bytes.of_str(events) })) } {
+            std.sys.Fs.make_dir_all(ACCOUNT)?
+            std.sys.write_text(TOKEN, "token")?
+            Sight.open(MAPS, [])
+            assert listen("https://k", MAPS, "4")? == "6"
+            assert Sight.look("$MAPS/a") == .There { glimpse: Glimpse { mark: "6", uid: "u-a" } }
+        }
+    }
+}
+
+/// A cluster with the ConfigMaps of one application, and a GitHub with one commit. Both count.
+priv struct Town { objects: Map<str, str>, version: u64, reads: u64, writes: u64, heads: u64, fetches: u64, rev: str, listing: str, broken: bool }
+priv fn Town.new() -> Town { Town { objects: Map.new(), version: 10, reads: 0, writes: 0, heads: 0, fetches: 0, rev: "a", listing: "app 1", broken: false } }
+
+/// Writes like a person would, whom the watch hears but the sync doesn't know of.
+priv fn Town.put(mut w: Town, path: str, name: str, data: str, notes: str) -> str {
+    w.version += 1
+    let text = "{\"metadata\":{\"name\":\"$name\",\"uid\":\"u-$name\",\"resourceVersion\":\"${w.version}\",\"annotations\":{$notes}},\"data\":$data}"
+    w.objects.insert(path.clone(), text.clone())
+    text
+}
+
+priv layer Simulated(world: std.sync.Shared<std.sync.Mutex<Town>>): Objects, Repository needs { Sight } {
+    fn send(method: http.Method, path: str, body: str, _media: str) -> std.json.Value fails { Trouble } {
+        let out: std.json.Value = .Null
+        let dry = path.contains("dryRun=All")
+        let at = path.split("?")[0].clone()
+        let sent = test_json(body)
+        let name = if method == .Post { string_at(field(sent, "metadata"), "name") } else { at[collection_of(at).len() + 1..at.len()].clone() }
+        if method == .Post { at = "$at/$name" }
+        Shared.with_mutex<Town, ()>(world) { mut w =>
+            let old = test_json(w.objects.lookup(at) ?? "null")
+            if method == .Get { w.reads += 1; out = old }
+            else if dry { w.reads += 1; out = member(old, "data", field(sent, "data")) }
+            else {
+                w.writes += 1
+                let notes = "\"molt/source\":\"shop\""
+                out = test_json(w.put(at, name, std.json.encode(field(sent, "data")), notes))
+            }
+        }
+        if method != .Get && !dry { let _ = hear(collection_of(at), event_of("MODIFIED", std.json.encode(out)))? }
+        out
+    }
+    fn head(_s: Source, _token: str, etag: str) -> Tip fails { Trouble } {
+        let out = Tip { rev: "", etag: "" }
+        let broken = false
+        Shared.with_mutex<Town, ()>(world) { mut w => w.heads += 1; broken = w.broken; out = Tip { rev: if etag == w.rev { "" } else { w.rev.clone() }, etag: w.rev.clone() } }
+        if broken { fail trouble("GitHub unavailable") }
+        out
+    }
+    fn files(_s: Source, _token: str, _rev: str, known: str) -> Files fails { Trouble } {
+        let out = Files { listing: "", texts: [] }
+        Shared.with_mutex<Town, ()>(world) { mut w =>
+            w.fetches += 1
+            out.listing = w.listing.clone()
+            if known != w.listing { out.texts = ["apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app}\ndata: {mode: safe}"] }
+        }
+        out
+    }
+}
+
+priv fn counted(world: std.sync.Shared<std.sync.Mutex<Town>>) -> (u64, u64, u64, u64) {
+    let out: (u64, u64, u64, u64) = (0, 0, 0, 0)
+    Shared.with_mutex<Town, ()>(world) { mut w => out = (w.reads, w.writes, w.heads, w.fetches); w.reads = 0; w.writes = 0; w.heads = 0; w.fetches = 0 }
+    out
+}
+priv fn mode(world: std.sync.Shared<std.sync.Mutex<Town>>) -> str {
+    let out = ""
+    Shared.with_mutex<Town, ()>(world) { mut w => out = string_at(field(test_json(w.objects.lookup("$MAPS/app") ?? "null"), "data"), "mode") }
+    out
+}
+priv fn meddle(world: std.sync.Shared<std.sync.Mutex<Town>>) needs { Sight } fails { Trouble } {
+    let text = ""
+    Shared.with_mutex<Town, ()>(world) { mut w => text = w.put("$MAPS/app", "app", "{\"mode\":\"manual\"}", "\"molt/source\":\"shop\"") }
+    let _ = hear(MAPS, event_of("MODIFIED", text))?
+}
+
+test "a quiet application costs nothing, and a manual change is repaired without asking GitHub" {
+    let world = Shared.new_mutex<Town>(Town.new())
+    defer Shared.release_mutex(move world)
+    let s = demo_source()
+    s.heal = true
+    let status = status_path(s)
+    Shared.with_mutex<Town, ()>(world) { mut w => let _ = w.put(status, "molt-sync-shop", "{}", "") }
+    let cache = Snapshot {}
+    let branches: Vec<Branch> = []
+    let turn: u64 = 1
+    provide { std.sys.Clock.Fixed, std.Log.Null, Sight.Live, Simulated(world) } {
+        Sight.open(MAPS, [])
+        check_source(s, "", mut cache, mut branches, mut turn, false)?
+        assert mode(world) == "safe"
+        // The next check confirms what the first one wrote.
+        turn += 1
+        check_source(s, "", mut cache, mut branches, mut turn, false)?
+        let _ = counted(world)
+        for _ in 0..3 {
+            turn += 1
+            check_source(s, "", mut cache, mut branches, mut turn, false)?
+        }
+        assert counted(world) == (0, 0, 3, 0)
+        assert !is_stale(s, cache)
+
+        meddle(world)?
+        assert is_stale(s, cache)
+        check_source(s, "", mut cache, mut branches, mut turn, true)?
+        assert mode(world) == "safe" && !is_stale(s, cache) && cache.repairs == 1
+        let (_, _, heads, fetches) = counted(world)
+        assert heads == 0 && fetches == 0
+
+        // Another source on the same branch knows from the first where it is.
+        let other = s.clone()
+        other.name = "other"
+        assert head_of(other, "", mut branches, turn)? == "a" && counted(world).2 == 0
+
+        // A commit that leaves the directory alone needs its listing, and no look at the cluster.
+        turn += 1
+        check_source(s, "", mut cache, mut branches, mut turn, false)?
+        let _ = counted(world)
+        Shared.with_mutex<Town, ()>(world) { mut w => w.rev = "b" }
+        turn += 1
+        check_source(s, "", mut cache, mut branches, mut turn, false)?
+        let (reads, writes, _, fetches) = counted(world)
+        assert reads == 0 && writes == 1 && fetches == 1 && cache.rev == "b"
+
+        // While GitHub is down, that stays the state, and repairs go on.
+        Shared.with_mutex<Town, ()>(world) { mut w => w.broken = true }
+        turn += 1
+        check_source(s, "", mut cache, mut branches, mut turn, false)?
+        assert string_at(field(cache.status, "data"), "state") == "Error"
+        meddle(world)?
+        check_source(s, "", mut cache, mut branches, mut turn, true)?
+        assert mode(world) == "safe" && string_at(field(cache.status, "data"), "state") == "Error"
+
+        // A pause keeps the repair away, but not the comparison, nor a sync that someone asks for.
+        Shared.with_mutex<Town, ()>(world) { mut w =>
+            w.broken = false
+            let data = std.json.encode(field(test_json(w.objects.lookup(status) ?? "null"), "data"))
+            let _ = w.put(status, "molt-sync-shop", data, "\"molt/paused\":\"true\"")
+        }
+        // What the sync wrote itself is no call, and this is.
+        assert !is_called(s, cache)
+        let text = ""
+        Shared.with_mutex<Town, ()>(world) { mut w => text = w.objects.lookup(status) ?? "" }
+        let _ = hear(MAPS, event_of("MODIFIED", text))?
+        assert is_called(s, cache)
+        Sight.lost(MAPS)
+        meddle(world)?
+        turn += 1
+        check_source(s, "", mut cache, mut branches, mut turn, false)?
+        assert mode(world) == "manual" && string_at(field(cache.status, "data"), "state") == "OutOfSync" && string_at(field(cache.status, "data"), "paused") == "true"
+        Shared.with_mutex<Town, ()>(world) { mut w =>
+            let data = std.json.encode(field(test_json(w.objects.lookup(status) ?? "null"), "data"))
+            let _ = w.put(status, "molt-sync-shop", data, "\"molt/paused\":\"true\",\"molt/request\":\"1\"")
+        }
+        turn += 1
+        check_source(s, "", mut cache, mut branches, mut turn, false)?
+        assert mode(world) == "safe" && string_at(field(cache.status, "data"), "state") == "Synced"
+    }
+}

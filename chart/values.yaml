@@ -16,13 +16,28 @@ namespaces: []
 # Seconds between polls.
 interval: 60
 
+# Optional GitHub directories. One name per application, unique in the release.
+sources: []
+# - name: shop
+#   namespace: my-app
+#   repo: owner/repository
+#   branch: main
+#   path: deploy/shop
+#   existingSecret: github-read  # key token in molt's namespace, optional for public repos
+#   auto: true
+#   selfHeal: false
+#   prune: false
+
 # A read-only page that shows what molt follows and what it rolled out. Without a `host`, it only
 # answers connections that come through Kubernetes itself:
 #   kubectl -n molt port-forward svc/molt 8080
-# With this on, molt can also list ReplicaSets, ControllerRevisions, pods, Services, Ingresses and HTTPRoutes in the
-# namespaces above.
+# With this on, molt can also list ReplicaSets, ControllerRevisions, pods, Services, Ingresses, HTTPRoutes and events
+# in the namespaces above.
 ui:
   enabled: false
+  # Allow the signed-in administrator to change things: updates, syncs, restarts, and the end of a pod, which molt may then
+  # delete in the namespaces above.
+  controls: false
   username: admin
   # A secret in molt's own namespace with the key `password`, of 16 characters or more. Without one, the chart makes a password
   # and keeps it. Name one if something else than Helm itself installs the chart: with only

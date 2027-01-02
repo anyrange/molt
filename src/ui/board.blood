@@ -16,6 +16,7 @@ pub struct Pod {
     pub at: i64 = 0
     /// The machine it runs on, or `""` while it has none.
     pub node: str = ""
+    pub ip: str = ""
     /// Why Kubernetes finds no machine for it, or `""`.
     pub unplaced: str = ""
     pub containers: Vec<Container> = []
@@ -35,6 +36,9 @@ pub struct Container {
     pub status: str = ""
     pub ready: bool = false
     pub restarts: u64 = 0
+    /// How it last ended, such as `OOMKilled, exit code 137`, or `""`, and when.
+    pub ended: str = ""
+    pub ended_at: i64 = 0
 }
 
 /// A ReplicaSet, or the ControllerRevision of the other kinds: what one change to the workload's pods
@@ -47,6 +51,8 @@ pub struct Rollout {
     pub at: i64 = 0
     /// Whether molt caused it, and not someone who changed the workload.
     pub by_molt: bool = false
+    /// Whether someone only asked for new pods, as `kubectl rollout restart` does.
+    pub restarted: bool = false
     pub images: Vec<Tagged> = []
     pub pods: Vec<Pod> = []
 }
@@ -58,6 +64,9 @@ pub struct Service {
     /// Such as `ClusterIP`.
     pub reach: str = ""
     pub ports: Vec<u64> = []
+    /// The same with what they lead to, such as `http 80 to 8080`.
+    pub targets: Vec<str> = []
+    pub ip: str = ""
     pub at: i64 = 0
 }
 
@@ -68,6 +77,9 @@ pub struct Entry {
     /// `Ingress` or `HTTPRoute`.
     pub kind: str = ""
     pub ways: Vec<Way> = []
+    /// What serves an Ingress, or `""`, and the hosts that have a certificate.
+    pub class: str = ""
+    pub secure: Vec<str> = []
     pub at: i64 = 0
 }
 /// One address of it. An empty host stands for any.
@@ -95,8 +107,20 @@ pub struct App {
     pub name: str = ""
     /// The Helm release that it came with, or `""`.
     pub release: str = ""
-    /// As its annotation says it, such as `force`.
+    /// The Git application that applied it, or `""`.
+    pub source: str = ""
+    /// Whether its images come from Git too, so that molt neither updates nor controls them.
+    pub from_git: bool = false
+    /// As its annotation says it, such as `force`, or `""` for one that only came from Git.
     pub policy: str = ""
+    /// Whether someone told molt to leave its images alone for now.
+    pub paused: bool = false
+    /// Why molt holds an update back, or `""`.
+    pub blocked: str = ""
+    /// What a rollback would change, or nothing if molt has no safe way back.
+    pub undo: Vec<Swap> = []
+    /// The version that the page shows, for a rollback, or `""` when nobody may control it here.
+    pub version: str = ""
     pub images: Vec<Tagged> = []
     pub health: Health = .Ready
     pub ready: u64 = 0
@@ -105,6 +129,8 @@ pub struct App {
     pub held: u64 = 0
     /// What can keep them: `OnDelete`, or `partition 2`, or `""`.
     pub hold: str = ""
+    /// How its pods are replaced, such as `RollingUpdate`.
+    pub strategy: str = ""
     /// When molt last asked the registry, or 0 if it hasn't yet.
     pub checked: i64 = 0
     /// Why molt can't update it, or `""`.
@@ -114,11 +140,97 @@ pub struct App {
     pub rollouts: Vec<Rollout> = []
     pub services: Vec<Service> = []
     pub entries: Vec<Entry> = []
+    /// What Kubernetes warned of lately, about it or its pods. Newest first.
+    pub warnings: Vec<Warning> = []
 }
+
+/// An event of Kubernetes, such as a probe that failed.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Warning {
+    /// The workload, revision or pod that it is about.
+    pub about: str = ""
+    pub reason: str = ""
+    pub text: str = ""
+    pub times: u64 = 1
+    /// When it last happened.
+    pub at: i64 = 0
+}
+
+/// What a rollback does to a container: both images with their digests.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Swap { pub name: str = "", pub from: str = "", pub to: str = "" }
 
 /// Its name among the parts of an application. Two kinds can share a name, and Kubernetes allows no
 /// `~` in one.
 pub fn App.item(a: App) -> str { "${std.text.ascii_lower_str(a.kind)}~${a.name}" }
+
+/// What a button asks molt for, as `/control` gets it.
+pub const PAUSE: str = "pause"
+pub const RESUME: str = "resume"
+pub const ROLLBACK: str = "rollback"
+pub const SYNC: str = "sync"
+/// Has molt ask the registries now.
+pub const CHECK: str = "check"
+pub const RESTART: str = "restart"
+/// Of a pod, which its workload replaces.
+pub const DELETE: str = "delete"
+
+/// How something from Git differs from the cluster.
+@derive(Copy, Eq, Show, Default, web.Wire, std.Json)
+pub enum Drift {
+    @std.Default(default)
+    None
+    /// It has other values there.
+    Changed
+    /// It isn't there.
+    Missing
+    /// It is still there, and no longer in Git.
+    Extra
+}
+
+/// One thing that an application from Git is made of.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Part {
+    pub kind: str = ""
+    pub name: str = ""
+    pub drift: Drift = .None
+    /// The places that differ, such as `~/spec/replicas`, and never their values.
+    pub fields: Vec<str> = []
+}
+
+/// A sync that changed the commit in the cluster.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Synced { pub at: i64 = 0, pub revision: str = "" }
+
+/// An application that molt applies from Git, as its last sync left it. Only what people need to see:
+/// neither the values in the files nor the credentials.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct Source {
+    pub space: str = ""
+    pub name: str = ""
+    /// On GitHub, such as `acme/deploy`.
+    pub repo: str = ""
+    pub branch: str = ""
+    pub path: str = ""
+    /// What its settings allow: a sync of each new commit, a repair of manual changes, and the deletion
+    /// of what Git no longer has.
+    pub auto: bool = false
+    pub heal: bool = false
+    pub prune: bool = false
+    /// Whether someone stopped the first two for now.
+    pub paused: bool = false
+    /// `Synced`, `OutOfSync`, `Error` or `Pending`.
+    pub state: str = ""
+    /// The newest commit that molt saw, and the one that the cluster has.
+    pub revision: str = ""
+    pub applied: str = ""
+    /// Why it couldn't sync, or `""`.
+    pub problem: str = ""
+    /// Newest first.
+    pub history: Vec<Synced> = []
+    /// By kind, then by name.
+    pub parts: Vec<Part> = []
+}
 
 /// A namespace that molt can't read.
 @derive(Eq, Show, web.Wire, std.Json)
@@ -135,6 +247,9 @@ pub struct Board {
     pub interval: u64 = 0
     pub spaces: Vec<str> = []
     pub blocked: Vec<Blocked> = []
+    /// Whether the page has buttons that change the cluster.
+    pub controls: bool = false
+    pub sources: Vec<Source> = []
     /// In the order of `spaces`, then by name.
     pub apps: Vec<App> = []
 }

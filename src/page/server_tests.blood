@@ -21,6 +21,22 @@ test "the board has the last check of each workload" {
     assert desk.view(50).apps[0].problem == "" && desk.view(50).blocked.is_empty()
 }
 
+/// No Git applications.
+priv layer NoSources: Sources {
+    fn status(_of: GitApp) -> molt.ui.Source fails { molt.Trouble } { fail molt.trouble("HTTP 403") }
+    fn sync(_of: GitApp) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
+    fn pause(_of: GitApp, _on: bool) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
+}
+priv layer NoHands: Hands {
+    fn restart(_space: str, _kind: molt.Kind, _name: str) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
+    fn delete_pod(_space: str, _name: str) fails { molt.Trouble } { fail molt.trouble("HTTP 404") }
+}
+priv layer NoCluster: molt.Cluster {
+    fn workloads(_space: str, _kind: molt.Kind) -> Vec<molt.Workload> fails { molt.Trouble } { [] }
+    fn logins(_space: str, _secret: str) -> Vec<molt.Login> fails { molt.Trouble } { [] }
+    fn save(_w: molt.Workload, _deployed: str, _restart: Option<str>, _steps: Vec<molt.Step>) fails { molt.Trouble } {}
+}
+
 /// Namespace `a` has one Deployment. `b` can't be read.
 priv layer HalfInventory: Inventory {
     fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble } {
@@ -34,7 +50,7 @@ test "a namespace that can't be read keeps its last known workloads" {
     old.board.apps = [molt.ui.App { space: "a", name: "gone" }, molt.ui.App { space: "b", name: "y" }]
     let desk = Shared.new_mutex<Desk>(move old)
     defer Shared.release_mutex(move desk)
-    provide { HalfInventory } { look(desk) }
+    provide { HalfInventory, NoSources } { look(desk) }
     let board = view(desk, 0)
     assert board.loaded
     assert [a.name.clone() for a in board.apps] == ["x", "y"]
@@ -63,7 +79,9 @@ test "the page's routes" {
     defer Shared.release_mutex(move desk)
     let door = Shared.new_mutex<Door>(Door.new("admin", std.Redacted.new("a b&c")))
     defer Shared.release_mutex(move door)
-    provide { std.sys.Host, http.SseHub.Memory(.{}), Page(desk, door, Site { public: "molt.example", secret: "tools/molt-login", assets: "src/ui" }) } {
+    let asked = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move asked)
+    provide { std.sys.Host, molt.Log.Stderr, NoCluster, NoSources, NoHands, http.SseHub.Memory(.{}), Page(desk, door, asked, Site { public: "molt.example", secret: "tools/molt-login", assets: "src/ui" }) } {
         let server = http.TestServer.new()?
         // Without a login, no page tells more than which one was asked for.
         for path in PATHS {
@@ -104,6 +122,9 @@ test "the page's routes" {
         assert get(server, "/apps/a/storefront", "localhost", mine).body_text()?.contains("Active rollout")
         assert get(server, "/apps/a/storefront/storefront", "localhost", mine).body_text()?.contains("Close details")
         assert server.call(http.TestReq.post("/").host("localhost")).status == 405
+        // Without the setting there are no buttons, and nothing that hears them.
+        assert post(server, "/control", "action=pause", "http://localhost").status == 404
+        assert !get(server, "/apps/a/storefront", "localhost", mine).body_text()?.contains("/control")
         for path in PATHS {
             let refused = get(server, path, "evil.example", mine)
             assert refused.status == 403 && !refused.body_text()?.contains("storefront")

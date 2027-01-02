@@ -19,14 +19,17 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
 // The side: filters for the list, or the kinds of parts for one application
 
 priv const HEALTHS: [Health; 4] = [.Ready, .Rolling, .Failing, .Stopped]
-priv const KINDS: [Kind; 5] = [.Entry, .Service, .Workload, .Set, .Pod]
-priv const TAGS: [Tag; 3] = [.Current, .Failed, .Unchecked]
+priv const KINDS: [Kind; 6] = [.Entry, .Service, .Config, .Workload, .Set, .Pod]
+priv const SYNCS: [Sync; 4] = [.Synced, .Behind, .Failed, .Pending]
+priv const TAGS: [Tag; 5] = [.Current, .Paused, .Failed, .Blocked, .Unchecked]
 
 priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
         v.link("/", class: "brand", label: "molt, all applications") { v => v.strong { v => v.text("molt") }; if !s.board.version.is_empty() { v.span { v => v.text("v${s.board.version}") } } }
-        if !s.board.apps.is_empty() {
-            draw_filters(s, group_at(s.board, s.route), mut v)
+        if !groups(s.board).is_empty() {
+            let here = group_at(s.board, s.route)
+            // A Git application without workloads has nothing to filter.
+            if here is .Some(g) && g.apps.is_empty() && g.parts().is_empty() { () } else { draw_filters(s, here, mut v) }
         }
         v.link_to(Route.Settings, class: "settings-link") { v => v.text("Settings") }
     }
@@ -65,16 +68,21 @@ priv fn draw_filters(s: State, here: Option<Group>, mut v: web.View<Msg>) {
     v.el("search", key: "picks", class: if s.filtering { "picks open" } else { "picks" }, label: "Filters") { v =>
         draw_group("Health", mut v) { v => for h in HEALTHS { draw_pick(s, here, .Health(h), mut v) } }
         if here is .Some(_) {
-            draw_group("Kind", mut v) { v => for k in KINDS { draw_pick(s, here, .Kind(k), mut v) } }
+            draw_group("Kind", mut v) { v => for k in KINDS { if k != .Config || here is .Some(g) && count_parts(g, [.Kind(k)]) != 0 { draw_pick(s, here, .Kind(k), mut v) } } }
             return
         }
-        draw_group("Image", mut v) { v =>
+        // Some only follow images, and others only Git. Neither needs the filters of the other.
+        let all = groups(s.board)
+        if !s.board.sources.is_empty() {
+            draw_group("Git", mut v) { v => for x in SYNCS { if x != .Pending || ![1u64 for g in all if fits(g, .Sync(x))].is_empty() || s.picks.contains(.Sync(x)) { draw_pick(s, here, .Sync(x), mut v) } } }
+        }
+        if ![1u64 for g in all if g.follows()].is_empty() { draw_group("Image", mut v) { v =>
             for t in TAGS {
-                // Only for a moment after molt starts.
-                if t == .Unchecked && ![g.tag() for g in groups(s.board)].contains(t) && !s.picks.contains(.Image(t)) { continue }
+                // Most clusters never have the others.
+                if (t == .Blocked || t == .Unchecked) && [1u64 for g in all if fits(g, .Image(t))].is_empty() && !s.picks.contains(.Image(t)) { continue }
                 draw_pick(s, here, .Image(t), mut v)
             }
-        }
+        } }
         draw_group("Namespace", mut v) { v =>
             for space in s.board.spaces {
                 let stuck: Option<Blocked> = .None
@@ -104,12 +112,14 @@ priv fn draw_group(name: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) ->
 priv fn draw_pick(s: State, here: Option<Group>, p: Pick, mut v: web.View<Msg>) {
     let (key, text, icon) = match p {
         .Health(h) => ("health-${h.class()}", h.label(), h.icon())
-        .Image(t) => ("image-${t.class()}", t.label(), t.icon())
+        .Image(t) => ("image-${t.filter_key()}", t.label(), t.icon())
+        .Sync(x) => ("sync-${x.class()}", x.label(), x.icon())
         .Space(space) => ("in-$space", space.clone(), SPACE)
         .Kind(.Entry) => ("kind-entry", "Ingresses", ENTRY)
         .Kind(.Service) => ("kind-service", "Services", SERVICE)
+        .Kind(.Config) => ("kind-config", "ConfigMaps", CONFIG)
         .Kind(.Workload) => ("kind-workload", if here is .Some(g) { if g.apps.len() == 1 { g.kind() } else { same(g, { a => "${a.kind}s" }, "Workloads") } } else { "" }, DEPLOY)
-        .Kind(.Set) => ("kind-set", if here is .Some(g) { same(g, { a => "${a.set_kind()}s" }, "Revisions") } else { "" }, SET)
+        .Kind(.Set) => ("kind-set", if here is .Some(g) { same(g, { a => if a.kind == "Deployment" { "ReplicaSets" } else { "Revisions" } }, "Revisions") } else { "" }, SET)
         .Kind(.Pod) => ("kind-pod", "Pods", POD)
     }
     let (on, fit) = if here is .Some(g) { (s.parts.contains(p), count_parts(g, [p.clone()])) } else { (s.picks.contains(p), [1u64 for g in groups(s.board) if fits(g, p)].len()) }
@@ -123,6 +133,7 @@ priv fn draw_pick(s: State, here: Option<Group>, p: Pick, mut v: web.View<Msg>) 
 
 /// What to call something in all workloads of an application, if they agree on it.
 priv fn same(g: Group, name: (App) -> str, otherwise: str) -> str {
+    if g.apps.is_empty() { return otherwise.clone() }
     let out = name(g.apps[0])
     for a in g.apps { if name(a) != out { return otherwise.clone() } }
     out
@@ -166,7 +177,7 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
         if !space.is_empty() { draw_trail("", mut v) }
         v.el("h1", key: "heading", tab: .Skip) { v => v.text(if space.is_empty() { "Applications" } else { space }) }
         v.p(class: "soft", role: "status") { v => if fewer { v.text(filtered) } }
-        if !b.loaded || !b.apps.is_empty() {
+        if !b.loaded || all != 0 {
             v.el("search", class: "search") { v =>
                 draw_icon(SEARCH, mut v)
                 v.field("query", "Search by name or image", s.query, kind: .Search, placeholder: "Search by name or image", autocomplete: "off", attrs: [("spellcheck", "false"), ("autocapitalize", "none"), ("aria-keyshortcuts", "/")]) { move text => .Searched(move text) }
@@ -177,7 +188,7 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
     v.div(class: "body") { v =>
         draw_lost(s.link, mut v)
         if !b.loaded { draw_loading(mut v); return }
-        if b.apps.is_empty() {
+        if all == 0 {
             if b.blocked.is_empty() { draw_empty(b, mut v) }
             // Next to other applications, the filter for the namespace says it.
             v.each(b.blocked, { x => "blocked-${x.space}" }) { stuck, v =>
@@ -207,20 +218,31 @@ priv fn draw_card(g: Group, now: i64, mut v: web.View<Msg>) {
         v.class(g.health().class())
         v.header { v =>
             v.h2 { v => v.link_to(g.route()) { v => v.text(g.name) } }
-            v.p(class: "hidden") { v => v.text(g.health().label()) }
+            if !g.apps.is_empty() { v.p(class: "hidden") { v => v.text(g.health().label()) } }
         }
         v.dl { v =>
+            if g.from_git { fact("Git", mut v) { v => if g.sync() is .Some(x) { draw_sync(x, mut v) } else { v.text("No longer synced") } } }
+            if g.git is .Some(x) { draw_git_facts(g, x, mut v) }
+            if g.from_git && !g.follows() { fact("Namespace", mut v) { v => v.text(g.space) }; return }
             if !images.is_empty() { fact("Image status", mut v) { v => draw_tag(g.tag(), mut v) } }
             fact("Image", mut v) { v =>
-                if images.is_empty() { v.text("None to follow"); return }
+                if images.is_empty() { v.text(if g.apps.is_empty() { "None yet" } else { "None to follow" }); return }
                 v.code { v => draw_path(short_image(images[0].image), mut v) }
                 if images.len() != 1 { v.text(" and ${images.len() - 1} more") }
             }
+            // The one from Git is long enough.
+            if g.from_git { fact("Namespace", mut v) { v => v.text(g.space) }; return }
             fact("Rollout", mut v) { v => if g.at_last() == 0 { v.text("None yet") } else { draw_time(g.at_last(), now, mut v) } }
             fact("Kind", mut v) { v => v.text(g.kind()) }
             fact("Namespace", mut v) { v => v.text(g.space) }
         }
     }
+}
+
+priv fn draw_git_facts(g: Group, x: Source, mut v: web.View<Msg>) {
+    fact("Commit", mut v) { v => if x.applied.is_empty() { v.text("None yet") } else { v.code { v => v.text(short_commit(x.applied)) }; if x.applied != x.revision { v.text(", newer in Git") } } }
+    fact("Resources", mut v) { v => let n = x.behind().len(); v.text(if x.parts.is_empty() { "None yet" } else if n == 0 { "${x.parts.len()}" } else { "$n of ${x.parts.len()} differ" }) }
+    fact("Pods", mut v) { v => draw_pod_count(g, mut v) }
 }
 
 /// Long ones break after a slash.
@@ -236,5 +258,6 @@ priv fn draw_empty(b: Board, mut v: web.View<Msg>) {
     v.section(class: "empty") { v =>
         v.p { v => v.text("No Deployment, StatefulSet or DaemonSet in ${std.text.join(b.spaces, " or ")} asks for updates. Add this annotation to one, and it shows up here within seconds:") }
         v.pre { v => v.code { v => v.text("metadata:\n  annotations:\n    molt/policy: force") } }
+        v.p { v => v.text("To deploy from Git instead, list a repository under “sources” in the values of the chart.") }
     }
 }

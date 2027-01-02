@@ -234,6 +234,9 @@ main:has(> .settings)::after { content: none; }
   .panel dl > div { grid-template-columns: auto; grid-template-rows: auto 1fr; align-items: start; gap: 4px; }
   .panel dd { line-height: 24px; white-space: nowrap; }
 }
+@container body (inline-size >= 860px) {
+  .git dl { gap: 16px 32px; }
+}
 @container body (inline-size < 620px) {
   .images { display: block; }
   .images li { display: flex; flex-wrap: wrap; gap: 0 10px; }
@@ -286,6 +289,13 @@ main:has(> .settings)::after { content: none; }
 a.node:hover { background: var(--fill); }
 .node[aria-current], .node[aria-current]:hover { background: var(--fill); }
 
+/* Parts that nothing hangs on, next to each other. The line leads to the first of them. */
+.tree li.kin { flex-wrap: wrap; gap: 12px; width: calc(var(--w) * 3 + var(--half) * 4); }
+.tree li.kin::before { top: 41px !important; }
+.tree li.kin:last-child::after { bottom: auto; height: 42px; }
+.tree li.kin:first-child::after { top: 41px; }
+.kin > :first-child > .node::before { content: ""; position: absolute; top: calc(50% - 4px); left: -6px; border: solid transparent; border-width: 4px 0 4px 6px; border-left-color: var(--wire); }
+
 /* The old revision is an empty skin. */
 .shed .node { background: var(--canvas); outline: 1px dashed var(--wire); outline-offset: -1px; color: var(--soft); }
 .shed .node:focus-visible { outline: 2px solid var(--ink); }
@@ -309,6 +319,9 @@ a.node:hover { background: var(--fill); }
   .tree li li::before { top: 41px; left: -15px; width: 15px; }
   .tree li li::after, .tree li li:first-child::after { left: -15px; top: 0; bottom: 0; }
   .tree li li:last-child::after { bottom: auto; height: 42px; }
+  .tree li.kin { width: auto; }
+  .kin > div + div { margin-top: 12px; }
+  .kin > :first-child > .node::before { content: none; }
   .node { width: auto; max-width: 340px; }
 }
 
@@ -338,6 +351,35 @@ a.node:hover { background: var(--fill); }
 .change { padding: 10px 12px; background: var(--card); border-radius: 6px; }
 .change p:last-child { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 
+/* The buttons that change the cluster, and what came of them. */
+.controls, .confirm { display: grid; gap: 10px; }
+.confirm { padding: 12px; border-radius: 8px; box-shadow: inset 0 0 0 1px var(--wire); }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.button:disabled { opacity: .55; cursor: default; }
+.confirm form .button { background: var(--ink); color: var(--ground); }
+.confirm form .button:hover { background: color-mix(in oklab, var(--ink) 88%, var(--ground)); }
+.said { overflow-wrap: anywhere; color: var(--soft); }
+.said:empty { display: none; }
+.said.failed { color: var(--ink); }
+.panel header { align-items: center; }
+.panel header .button { min-height: 28px; margin-block: -4px; padding: 0 10px; font-size: 14px; background: var(--fill); }
+.panel header .button:hover { background: var(--wire); }
+.panel header .button { white-space: nowrap; }
+.panel .confirm { margin: 8px 13px 4px; }
+.commits { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0 8px; }
+.commits .icon { width: 12px; height: 12px; color: var(--soft); }
+.commits .copy { margin-left: -4px; }
+.panel dd a:not(.why), .panel .list a { text-decoration: underline; text-decoration-color: var(--wire); text-decoration-thickness: 1px; text-underline-offset: 4px; }
+.panel dd a:hover, .panel .list a:hover { text-decoration-color: currentColor; }
+.lines .list { margin: 2px -4px 0; }
+.lines .list li { padding-inline: 4px; }
+.warnings { display: grid; gap: 10px; overflow-wrap: anywhere; }
+.fields-list { display: grid; gap: 4px; }
+.fields-list li { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; font-size: 14px; }
+.panel > .said, .note, .lines { padding: 8px 13px 4px; overflow-wrap: anywhere; }
+.lines summary { width: fit-content; }
+.lines pre { max-height: 320px; overflow: auto; margin-top: 4px; font-size: 12px; line-height: 18px; color: var(--soft); }
+
 .list { margin: -6px -12px 0; }
 .list li { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; gap: 10px; align-items: center; min-height: 32px; padding: 6px 12px; font-size: 14px; line-height: 16px; }
 .list a, .trouble a { font: 12.5px/16px var(--mono); overflow-wrap: anywhere; }
@@ -364,7 +406,7 @@ a.node:hover { background: var(--fill); }
   .search .icon { top: 15px; }
   .search kbd { display: none; }
   .trail li { padding-block: 6px; }
-  .button, .copy, .list li { min-height: 44px; }
+  .button, .panel header .button, .copy, .list li { min-height: 44px; }
   .zoom { display: none; }
   .one { padding-top: 16px; }
   .command { flex-wrap: wrap; gap: 0; padding-right: 12px; }

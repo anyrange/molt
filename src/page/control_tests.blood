@@ -1,0 +1,151 @@
+namespace molt.page
+
+/// What the page asked the cluster for, and whether the cluster refuses it as too old.
+priv struct Calls { saves: Vec<str>, syncs: Vec<str>, hands: Vec<str>, conflict: bool }
+priv fn Calls.new() -> Calls { Calls { saves: [], syncs: [], hands: [], conflict: false } }
+
+priv const OLD: str = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+priv const NEW: str = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+/// `web` can go back, `lone` has nothing to go back to, and the images of `site` come from Git.
+priv layer Recorded(calls: std.sync.Shared<std.sync.Mutex<Calls>>): molt.Cluster {
+    fn workloads(space: str, kind: molt.Kind) -> Vec<molt.Workload> fails { molt.Trouble } {
+        if kind != .Deployment { return [] }
+        [molt.Workload {
+            kind, space: space.clone(), name: name.clone(), version: "7", policy: "force", deployed: "web:main@$NEW"
+            slots: [molt.Slot { name: "app", image: "web:main", pull: "Always" }], pull_secrets: []
+            previous: if name == "web" { "app=web:main@$OLD=web:main@$NEW" } else { "" }, from_git: name == "site"
+        } for name in ["web", "lone", "site"]]
+    }
+    fn logins(_space: str, _secret: str) -> Vec<molt.Login> fails { molt.Trouble } { [] }
+    fn save(w: molt.Workload, _deployed: str, _restart: Option<str>, steps: Vec<molt.Step>) fails { molt.Trouble } {
+        let refused = false
+        Shared.with_mutex<Calls, ()>(calls) { mut c =>
+            refused = c.conflict
+            if !refused { c.saves.push("${w.name}@${w.version} ${std.text.join(["${n.0}=${n.1}" for n in w.notes if n.0 == molt.PAUSED], "")} ${steps.len()}") }
+        }
+        if refused { fail molt.trouble("PATCH https://10.0.0.1/apis/apps/v1/x: HTTP 409") }
+    }
+}
+priv layer RecordedSources(calls: std.sync.Shared<std.sync.Mutex<Calls>>): Sources {
+    fn status(of: GitApp) -> molt.ui.Source fails { molt.Trouble } { source_of(of, ConfigMap {}) }
+    fn sync(of: GitApp) fails { molt.Trouble } { Shared.with_mutex<Calls, ()>(calls) { mut c => c.syncs.push("${of.space}/${of.name}") } }
+    fn pause(of: GitApp, on: bool) fails { molt.Trouble } { Shared.with_mutex<Calls, ()>(calls) { mut c => c.syncs.push("${of.space}/${of.name} $on") } }
+}
+
+priv layer RecordedHands(calls: std.sync.Shared<std.sync.Mutex<Calls>>): Hands {
+    fn restart(space: str, kind: molt.Kind, name: str) fails { molt.Trouble } { Shared.with_mutex<Calls, ()>(calls) { mut c => c.hands.push("restart $space/${kind.name()}/$name") } }
+    fn delete_pod(space: str, name: str) fails { molt.Trouble } { Shared.with_mutex<Calls, ()>(calls) { mut c => c.hands.push("delete $space/$name") } }
+}
+
+/// An order from the page itself, except for what a test changes.
+priv fn order(server: http.TestServer, body: str, cookie: str, origin: str = "http://localhost", site: str = "same-origin", host: str = "localhost") -> http.TestRes needs { http.Exchange } {
+    let request = http.TestReq.post("/control").host(host).header("Cookie", cookie).header("Content-Type", "application/x-www-form-urlencoded")
+    if !origin.is_empty() { request = request.header("Origin", origin) }
+    if !site.is_empty() { request = request.header("Sec-Fetch-Site", site) }
+    server.call(request.body_text(body))
+}
+
+test "orders come only from someone with a login, on molt's own page, and do one thing" {
+    let calls = Shared.new_mutex<Calls>(Calls.new())
+    defer Shared.release_mutex(move calls)
+    let old = Desk.new(watched(), [molt.ui.Source { space: "a", name: "shop" }], true)
+    old.board.loaded = true
+    old.board.apps = [
+        molt.ui.App { space: "a", name: "web", policy: "force", version: "7", wanted: 1, rollouts: [molt.ui.Rollout { set: "web-1", pods: [molt.ui.Pod { name: "web-1-a" }] }] }
+        molt.ui.App { space: "a", kind: "StatefulSet", name: "site", source: "shop", from_git: true, wanted: 1, hold: "OnDelete" }
+        molt.ui.App { space: "a", name: "idle" }
+    ]
+    let asked = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move asked)
+    let desk = Shared.new_mutex<Desk>(move old)
+    defer Shared.release_mutex(move desk)
+    let door = Shared.new_mutex<Door>(Door.new("admin", std.Redacted.new("right")))
+    defer Shared.release_mutex(move door)
+    provide { std.sys.Host, molt.Log.Stderr, Recorded(calls), RecordedSources(calls), RecordedHands(calls), http.SseHub.Memory(.{}), Page(desk, door, asked, Site { assets: "src/ui", controls: true }) } {
+        let at = now()
+        Shared.with_mutex<Door, ()>(door) { mut d => let _ = d.enter("admin", "right", "mine", at); let _ = d.enter("admin", "right", "other", at) }
+        let server = http.TestServer.new()?
+        let mine = "molt-80=mine"
+        let pass = "token=${form_token("mine")}"
+        let pause = "$pass&action=pause&space=a&kind=Deployment&name=web"
+        // The page brings along what an order needs.
+        assert get(server, "/apps/a/web/deployment~web", "localhost", mine).body_text()?.contains("value=\"${form_token("mine")}\"") && form_token("mine") != form_token("other")
+
+        assert order(server, pause, "").status == 401 && order(server, pause, "molt-80=guess").status == 401
+        for origin in ["", "null", "https://evil.example", "http://localhost:81", "http://localhost.evil.example"] { assert order(server, pause, mine, origin).status == 403 }
+        for site in ["cross-site", "same-site", "none"] { assert order(server, pause, mine, "http://localhost", site).status == 403 }
+        assert order(server, pause, mine, "http://evil.example", "same-origin", "evil.example").status == 403
+        for token in ["", "token=&", "token=mine&", "token=${form_token("other")}&"] { assert order(server, "${token}action=pause&space=a&kind=Deployment&name=web", mine).status == 403 }
+        assert get(server, "/control", "localhost", mine).status == 405
+
+        for what in ["action=scale&space=a&kind=Deployment&name=web", "action=&space=a&kind=Deployment&name=web"] { assert order(server, "$pass&$what", mine).status == 400 }
+        for what in ["space=elsewhere&kind=Deployment&name=web", "space=a&kind=Deployment&name=gone", "space=a&kind=Secret&name=web"] { assert order(server, "$pass&action=pause&$what", mine).status == 404 }
+        for action in ["pause", "resume", "rollback"] { assert order(server, "$pass&action=$action&space=a&kind=Deployment&name=site&version=7&confirm=site", mine).status == 409 }
+        // A rollback takes a confirmation, for what someone saw.
+        let back = "$pass&action=rollback&space=a&kind=Deployment"
+        assert order(server, "$back&name=web&version=7", mine).status == 400 && order(server, "$back&name=web&version=7&confirm=lone", mine).status == 400
+        let stale = order(server, "$back&name=web&version=6&confirm=web", mine)
+        assert stale.status == 409 && stale.body_text()?.contains("changed in the meantime")
+        assert order(server, "$back&name=lone&version=7&confirm=lone", mine).status == 409
+        assert order(server, "$pass&action=sync&space=a&kind=Git&name=other", mine).status == 404
+        for what in ["action=pause&space=a&kind=Git&name=other", "action=restart&space=a&kind=Deployment&name=gone", "action=restart&space=b&kind=Deployment&name=web", "action=restart&space=a&kind=Secret&name=web", "action=delete&space=a&kind=Pod&name=web", "action=delete&space=b&kind=Pod&name=web-1-a", "action=delete&space=a&kind=Deployment&name=web-1-a"] { assert order(server, "$pass&$what", mine).status == 404 }
+        assert order(server, "$pass&action=restart&space=a&kind=Deployment&name=idle", mine).status == 409
+        assert !Shared.with(asked) { a => a.load(.Acquire) }
+        Shared.with_mutex<Calls, ()>(calls) { c => assert c.saves.is_empty() && c.syncs.is_empty() && c.hands.is_empty() }
+
+        let done = order(server, pause, mine)
+        assert done.status == 200 && done.body_text()? == "Updates are paused."
+        assert order(server, "$back&name=web&version=7&confirm=web", mine, "http://localhost", "").status == 200
+        assert order(server, "$pass&action=sync&space=a&kind=Git&name=shop", mine).status == 200
+        assert order(server, "$pass&action=pause&space=a&kind=Git&name=shop", mine).status == 200 && order(server, "$pass&action=resume&space=a&kind=Git&name=shop", mine).status == 200
+        assert order(server, "$pass&action=restart&space=a&kind=Deployment&name=web", mine).status == 200
+        // Git owns its images, and not when its pods start over.
+        assert order(server, "$pass&action=restart&space=a&kind=StatefulSet&name=site", mine).body_text()?.contains("OnDelete keeps old pods")
+        assert order(server, "$pass&action=delete&space=a&kind=Pod&name=web-1-a", mine).body_text()? == "Deleted. web makes a new one."
+        assert order(server, "$pass&action=check", mine).status == 200 && Shared.with(asked) { a => a.load(.Acquire) }
+        Shared.with_mutex<Calls, ()>(calls) { mut c =>
+            assert c.saves == ["web@7 molt/paused=true 0", "web@7 molt/paused=true 1"] && c.syncs == ["a/shop", "a/shop true", "a/shop false"]
+            assert c.hands == ["restart a/Deployment/web", "restart a/StatefulSet/site", "delete a/web-1-a"]
+            c.conflict = true
+        }
+        // Someone else was faster, and the address of the cluster is nobody's business.
+        let late = order(server, pause, mine)
+        assert late.status == 409 && late.body_text()?.contains("nothing was done") && !late.body_text()?.contains("10.0.0.1")
+        Shared.with_mutex<Desk, ()>(desk) { d => assert d.hurried }
+    }
+}
+
+test "what the page knows of a Git application has neither values nor credentials" {
+    let names = sources_in(r#"[{"name":"shop","namespace":"a","repo":"acme/private","path":"deploy","existingSecret":"git-login"}]"#)?
+    assert names == [molt.ui.Source { name: "shop", space: "a", repo: "acme/private", branch: "main", path: "deploy", auto: true }] && sources_in("")?.is_empty() && sources_in("[]")?.is_empty()
+    for bad in ["hunter2", "{}", r#"[{"name":"hunter2"}]"#] {
+        let why = ""
+        let _ = sources_in(bad) catch { molt.Trouble { why: w } => { why = w; Vec.new<molt.ui.Source>() } }
+        assert !why.is_empty() && !why.contains("hunter2")
+    }
+    let c = std.json.decode<ConfigMap>(r#"{"metadata":{"annotations":{"molt/request":"1"}},"data":{"state":"OutOfSync","revision":"bbb","applied":"aaa","paused":"true","history":"2027-01-01T00:00:10Z aaa\n\nbroken\n","diff":"~ Deployment/web ~/spec/replicas, +/spec/paused\n+ ConfigMap/new\n- Service/old\nnonsense\n~ é","inventory":"[{\"kind\":\"Service\",\"name\":\"old\",\"uid\":\"1\"},{\"kind\":\"Deployment\",\"name\":\"web\",\"uid\":\"2\"},{\"kind\":\"ConfigMap\",\"name\":\"fine\",\"uid\":\"3\"}]"}}"#)?
+    let x = source_of(GitApp { space: "a", name: "shop" }, c)
+    assert x.state == "OutOfSync" && x.revision == "bbb" && x.applied == "aaa" && x.paused
+    assert x.history == [molt.ui.Synced { at: 1_798_761_610, revision: "aaa" }]
+    // What was never there is only in the differences, and what is fine only in the inventory.
+    assert x.parts == [
+        molt.ui.Part { kind: "ConfigMap", name: "fine" }, molt.ui.Part { kind: "ConfigMap", name: "new", drift: .Missing }
+        molt.ui.Part { kind: "Deployment", name: "web", drift: .Changed, fields: ["~/spec/replicas", "+/spec/paused"] }, molt.ui.Part { kind: "Service", name: "old", drift: .Extra }
+    ]
+    // Before the first sync there is nothing, and what can't be read is nothing either.
+    assert source_of(GitApp { space: "a", name: "shop" }, ConfigMap {}).state == "" && parts_of("hunter2", "Diff too large to display").is_empty()
+    assert clipped(std.text.join(["é" for _ in 0..200u64], "x")).len() <= WIDTH + 3
+}
+
+test "nobody checks a paused workload, so an old problem goes" {
+    let desk = Desk.new(watched())
+    desk.board.apps = [molt.ui.App { space: "a", name: "x", paused: true, health: .Failing }, molt.ui.App { space: "a", name: "y", from_git: true }]
+    for name in ["x", "y"] { desk.check("a/Deployment/$name", "HTTP 401", 10) }
+    let board = desk.view(20)
+    for a in board.apps { assert a.problem.is_empty() }
+    // Whether its pods run has nothing to do with it.
+    assert board.apps[0].health == .Failing && molt.ui.tag_of(board.apps[0]) == .Paused
+    desk.board.apps[0].paused = false
+    assert desk.view(20).apps[0].problem == "HTTP 401"
+}
