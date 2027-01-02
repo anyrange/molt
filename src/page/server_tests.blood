@@ -61,7 +61,7 @@ test "the page's routes" {
     defer Shared.release_mutex(move desk)
     let door = Shared.new_mutex<Door>(Door.new("admin", std.Redacted.new("a b&c")))
     defer Shared.release_mutex(move door)
-    provide { std.sys.Host, http.SseHub.Memory(.{}), Page(desk, door, "molt.example", "src/ui") } {
+    provide { std.sys.Host, http.SseHub.Memory(.{}), Page(desk, door, Site { public: "molt.example", secret: "tools/molt-login", assets: "src/ui" }) } {
         let server = http.TestServer.new()?
         // Without a login, no page tells more than which one was asked for.
         for path in PATHS {
@@ -72,6 +72,13 @@ test "the page's routes" {
         assert get(server, "/assets/page.css", "localhost").status == 200
         assert get(server, "/assets/nothing.css", "localhost").status == 404
         assert get(server, "/nothing", "localhost").status == 404
+
+        // The login says where the password is, in words for the visitor's computer.
+        let command = "kubectl -n tools get secret molt-login -o jsonpath=&#39;{.data.password}&#39; | base64 -d"
+        let hint = get(server, "/", "localhost").body_text()?
+        assert hint.contains(command) && !hint.contains("pbcopy")
+        assert server.call(http.TestReq.get("/").host("localhost").header("User-Agent", "Mozilla/5.0 (Macintosh)")).body_text()?.contains("$command | pbcopy")
+        assert password_command("", true) == ""
 
         let wrong = post(server, "/login", "username=admin&password=%3Cb%3E&to=/", "http://localhost")
         assert wrong.status == 401 && wrong.header("Set-Cookie") is .None && wrong.body_text()?.contains("Wrong username or password") && !wrong.body_text()?.contains("&lt;b")

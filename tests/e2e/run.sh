@@ -195,6 +195,9 @@ secret="$(password)"
 ui_on
 [ "$(password)" = "$secret" ] || fail "the password changed"
 ! curl -s "$page/" | grep -q public || fail "the page shows something without a login"
+curl -s "$page/" > "$work/login"
+grep -q "kubectl -n molt get secret molt-login " "$work/login" || fail "the login doesn't say where the password is"
+! grep -qF "$secret" "$work/login" || fail "the login has the password"
 log_in() { code "$page/login" -c "$work/cookies" --data-urlencode username=admin --data-urlencode "password=$1"; }
 [ "$(log_in wrong)" = 401 ] || fail "a wrong password is fine"
 [ "$(log_in "$secret")" = 303 ] || fail "the password is refused"

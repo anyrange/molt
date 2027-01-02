@@ -126,6 +126,15 @@ legend { margin: 0 12px 4px; }
 .login button { height: 44px; font: inherit; font-weight: 500; color: var(--ground); background: var(--ink); border: 0; border-radius: 10px; cursor: pointer; }
 .login button:hover { background: color-mix(in oklab, var(--ink) 88%, var(--ground)); }
 .problem { min-height: 20px; color: var(--bad); text-align: center; }
+/* The foot of the card, which copies its text. Only the text itself reacts, line by line. */
+.login .hint { height: auto; margin: 14px -24px -24px; padding: 12px 24px 13px; font: 9px/15px var(--mono); color: var(--soft); text-align: left; overflow-wrap: anywhere; border-radius: 0 0 16px 16px; }
+.login .hint, .login .hint:hover { background: light-dark(#f8f8f8, #171717); }
+.hint span { padding: 1px 3px; margin: 0 -3px; border-radius: 4px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.hint:hover span, .hint:focus-visible span { color: var(--ink); }
+.hint:active span, .hint:focus-visible span { background: light-dark(#e2e2e2, #333); }
+.hint[data-bw-copied] span { animation: copied .5s ease-out; }
+.hint:focus-visible { outline: none; }
+@keyframes copied { from { background: light-dark(#e2e2e2, #333); } }
 
 /* The same on all pages */
 

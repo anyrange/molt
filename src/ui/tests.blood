@@ -306,3 +306,8 @@ test "the tab says first what the page is about" {
     assert title(.One { space: "shop", name: "web" }) == "web - Molt" && title(.Item { space: "shop", name: "web", item: DETAILS }) == "web - Molt"
     assert title(.Item { space: "shop", name: "web", item: "web-1-a" }) == "web-1-a - web - Molt" && title(.Item { space: "shop", name: "web", item: service_item("front") }) == "front - web - Molt"
 }
+
+test "the login shows a short command" {
+    assert on_one_line("kubectl -n a get secret b -o jsonpath='{.data.password}' | base64 -d | pbcopy") == "kubectl -n a get secret b … | pbcopy"
+    assert on_one_line("kubectl -n a get secret b -o jsonpath='{.data.password}' | base64 -d") == "kubectl -n a get secret b … | base64 -d"
+}

@@ -134,9 +134,16 @@ priv const LOGIN: u32 = 6
 priv const LOGOUT: u32 = 7
 priv const LOGIN_PAGE: u32 = 8
 
-/// `public` is the name the page also answers to, over HTTPS, or empty. `assets` is the folder with what
-/// `ui/build.sh` made.
-pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, move public: str, move assets: str): http.Exchange needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+pub struct Site {
+    /// The name the page also answers to, over HTTPS, or empty.
+    pub public: str = ""
+    /// `namespace/name` of the Secret with the password, for the login to mention, or empty.
+    pub secret: str = ""
+    /// The folder with what `ui/build.sh` made.
+    pub assets: str
+}
+
+pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, move site: Site): http.Exchange needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ALL)?
         b.add(.Get, "/apps/{space}", SPACE)?
@@ -151,14 +158,15 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let host = req.header("Host") ?? ""
-        let outside = is_public(host, public)
-        if !outside && !is_local(host) { return .Reply(http.Response.text(403, if public.is_empty() { "Open this page as http://localhost" } else { "This page has another name" })) }
+        let outside = is_public(host, site.public)
+        if !outside && !is_local(host) { return .Reply(http.Response.text(403, if site.public.is_empty() { "Open this page as http://localhost" } else { "This page has another name" })) }
         if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
-        if meta.route_id == ASSET { return .Reply(web.http.serve_assets(req, dir: assets.clone()) ?? http.Response.status(404)) }
+        if meta.route_id == ASSET { return .Reply(web.http.serve_assets(req, dir: site.assets.clone()) ?? http.Response.status(404)) }
         // Everything above is the same for everyone.
         let cookie = cookie_name(host)
         let token = http.Cookie.get(req.header("Cookie") ?? "", cookie) ?? ""
         let at = now()
+        let command = password_command(site.secret, (req.header("User-Agent") ?? "").contains("Macintosh"))
         if meta.route_id == LOGIN || meta.route_id == LOGOUT {
             if !from_here(req.header("Origin"), host, outside) { return .Reply(http.Response.status(403)) }
             if meta.route_id == LOGOUT {
@@ -167,7 +175,7 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
                 show_out(door, at)
                 return .Reply(move_on("/", set_cookie(cookie, "", 0, outside)))
             }
-            return .Reply(log_in(door, cookie, outside, http.Form.parse(std.text.from_utf8_lossy(req.body_bytes())), at))
+            return .Reply(log_in(door, cookie, outside, command, http.Form.parse(std.text.from_utf8_lossy(req.body_bytes())), at))
         }
         let known = false
         if meta.route_id == STREAM {
@@ -182,7 +190,7 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
         Shared.with_mutex<Door, ()>(door) { d => known = d.knows(token, at) }
         let route = web.Route.parse<molt.ui.Route>(std.text.from_utf8_lossy(req.path())) ?? molt.ui.Route.All
         if meta.route_id == LOGIN_PAGE { return .Reply(move_on("/", "")) }
-        if !known { return .Reply(login_page(401, molt.ui.Login { to: web.Route.href(route) })) }
+        if !known { return .Reply(login_page(401, molt.ui.Login { to: web.Route.href(route), command })) }
         let props = molt.ui.Props { board: view(desk, now()), route: route.clone() }
         .Reply(web.http.auto_page(head(molt.ui.title(route)), gzip: web.http.accepts_gzip(req)) { v =>
             v.mount(molt.ui.app().with(props.clone()), src: "/assets/page.wasm", build_id: molt.VERSION, class: "page")
@@ -198,12 +206,12 @@ pub layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Share
 priv fn head(title: str) -> web.Head { web.Head { title: title.clone(), color_scheme: "light dark", icons: web.Icons { svg: "/assets/icon.svg" }, styles: ["/assets/page.css"] } }
 
 priv fn login_page(status: u16, login: molt.ui.Login) -> http.Response {
-    let page = web.http.auto_page(head("Login - Molt"), tier: .Some(.Static)) { v => molt.ui.draw_login(login, mut v) }
+    let page = web.http.auto_page(head("Login - Molt"), tier: .Some(if login.command.is_empty() { .Static } else { .Tap })) { v => molt.ui.draw_login(login, mut v) }
     page.status = status
     page
 }
 
-priv fn log_in(door: std.sync.Shared<std.sync.Mutex<Door>>, cookie: str, outside: bool, form: Vec<(str, str)>, at: i64) -> http.Response needs { std.sys.Random } {
+priv fn log_in(door: std.sync.Shared<std.sync.Mutex<Door>>, cookie: str, outside: bool, command: str, form: Vec<(str, str)>, at: i64) -> http.Response needs { std.sys.Random } {
     let user = http.Form.get_cloned(form, "username") ?? ""
     let password = http.Form.get_cloned(form, "password") ?? ""
     // Only ever a page of molt.
@@ -213,8 +221,15 @@ priv fn log_in(door: std.sync.Shared<std.sync.Mutex<Door>>, cookie: str, outside
     Shared.with_mutex<Door, ()>(door) { mut d => answer = d.enter(user, password, token, at) }
     match answer {
         .Welcome => move_on(to, set_cookie(cookie, token, DAY.to_u64(), outside))
-        .Wrong => login_page(401, molt.ui.Login { to, user, problem: "Wrong username or password." })
+        .Wrong => login_page(401, molt.ui.Login { to, user, command: command.clone(), problem: "Wrong username or password." })
     }
+}
+
+/// What gets the password out of the cluster, and on a Mac right into the clipboard.
+priv fn password_command(secret: str, mac: bool) -> str {
+    let parts = secret.split("/")
+    if parts.len() != 2 { return "" }
+    "kubectl -n ${parts[0]} get secret ${parts[1]} -o jsonpath='{.data.password}' | base64 -d${if mac { " | pbcopy" } else { "" }}"
 }
 
 /// `Secure` only under the public name: on localhost the page is plain HTTP, and not every browser
@@ -245,15 +260,15 @@ priv fn without_port(host: str) -> str {
 }
 
 /// Polls until a signal, like [[run]], with the page beside it on threads of its own.
-pub fn run_with_page(watched: molt.Watched, port: u16, public: str, assets: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, stop: std.sys.SignalWatcher)
+pub fn run_with_page(watched: molt.Watched, port: u16, site: Site, desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, stop: std.sys.SignalWatcher)
     needs { molt.Cluster, molt.Registry, molt.Checks, Inventory, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log }
     fails { std.sys.IoError }
 {
-    provide { http.SseHub.Memory(.{}), Beat, http.WorkerLane.None, http.PipeLane.None, Page(desk, door, public.clone(), assets.clone()) } {
+    provide { http.SseHub.Memory(.{}), Beat, http.WorkerLane.None, http.PipeLane.None, Page(desk, door, site.clone()) } {
         scope {
             // Without the page, molt is still worth running.
             let serving = fork {
-                serve(port, public) catch {
+                serve(port, site.public) catch {
                     std.sys.IoError { path, kind } => std.Log.error("the page on port $port stopped: $path: $kind")
                     _ => std.Log.error("the page on port $port stopped: two routes clash")
                 }
