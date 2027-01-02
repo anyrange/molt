@@ -1,0 +1,53 @@
+apiVersion: apps/v1
+kind: {{ .Values.kind }}
+metadata:
+  name: {{ .Release.Name }}
+  {{- with .Values.policy }}
+  annotations:
+    molt/policy: {{ . }}
+  {{- end }}
+spec:
+  {{- if ne .Values.kind "DaemonSet" }}
+  replicas: {{ .Values.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 50
+  {{- if eq .Values.kind "Deployment" }}
+  strategy:
+    type: Recreate
+  {{- else if .Values.updateStrategy }}
+  updateStrategy: {{ toJson .Values.updateStrategy }}
+  {{- end }}
+  {{- if eq .Values.kind "StatefulSet" }}
+  serviceName: {{ .Release.Name }}
+  {{- end }}
+  selector:
+    matchLabels: { app: {{ .Release.Name }} }
+  template:
+    metadata:
+      labels: { app: {{ .Release.Name }} }
+      annotations: { note: {{ .Values.note | quote }} }
+    spec:
+      terminationGracePeriodSeconds: 0
+      {{- with .Values.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- if .Values.init }}
+      initContainers:
+        - name: init
+          image: {{ .Values.image }}
+          command: ["true"]
+      {{- end }}
+      containers:
+        {{- with .Values.sidecar }}
+        - name: sidecar
+          image: {{ . }}
+          command: [sleep, "100000"]
+        {{- end }}
+        - name: app
+          image: {{ .Values.image }}
+          imagePullPolicy: {{ .Values.pull }}
+          command: [sh, -c, "busybox | head -1; sleep 100000"]
+          env: [{ name: KEEP, value: me }]

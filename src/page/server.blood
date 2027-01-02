@@ -13,7 +13,7 @@ priv struct Check { at: i64, problem: str, since: i64 }
 /// What the poll and [[watch]] found, for the page.
 pub struct Desk {
     priv board: molt.ui.Board
-    /// By `space/name`, and `space/` for the namespace as a whole.
+    /// By `space/kind/name`, and `space//` for the namespace as a whole.
     priv checks: Map<str, Check>
 }
 
@@ -32,10 +32,10 @@ pub fn Desk.view(desk: Desk, now: i64) -> molt.ui.Board {
     let board = desk.board.clone()
     board.now = now
     for space in board.spaces {
-        if desk.checks.lookup("$space/") is .Some(c) { if !c.problem.is_empty() && ![b.space.clone() for b in board.blocked].contains(space) { board.blocked.push(molt.ui.Blocked { space: space.clone(), why: c.problem.clone() }) } }
+        if desk.checks.lookup("$space//") is .Some(c) { if !c.problem.is_empty() && ![b.space.clone() for b in board.blocked].contains(space) { board.blocked.push(molt.ui.Blocked { space: space.clone(), why: c.problem.clone() }) } }
     }
     for a in mut board.apps {
-        if desk.checks.lookup("${a.space}/${a.name}") is .Some(c) {
+        if desk.checks.lookup("${a.space}/${a.kind}/${a.name}") is .Some(c) {
             a.checked = c.at
             a.problem = c.problem.clone()
             a.problem_since = c.since
@@ -45,9 +45,9 @@ pub fn Desk.view(desk: Desk, now: i64) -> molt.ui.Board {
 }
 
 pub layer Kept(desk: std.sync.Shared<std.sync.Mutex<Desk>>): molt.Checks needs { std.sys.Clock } {
-    fn done(space: str, name: str, problem: str) {
+    fn done(space: str, kind: str, name: str, problem: str) {
         let at = now()
-        Shared.with_mutex<Desk, ()>(desk) { mut d => d.check("$space/$name", problem, at) }
+        Shared.with_mutex<Desk, ()>(desk) { mut d => d.check("$space/$kind/$name", problem, at) }
     }
 }
 
@@ -81,7 +81,7 @@ pub fn watch(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<
     }
 }
 
-/// Keeps showing the last known Deployments of a namespace that can't be read now.
+/// Keeps showing the last known workloads of a namespace that can't be read now.
 priv fn look(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Inventory } {
     let old = view(desk, 0)
     let apps: Vec<molt.ui.App> = []
@@ -245,7 +245,7 @@ priv fn without_port(host: str) -> str {
 }
 
 /// Polls until a signal, like [[run]], with the page beside it on threads of its own.
-pub fn run_with_page(watched: molt.Watched, port: u16, public: str, assets: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, stop: std.sys.SignalWatcher)
+pub fn run_with_page(watched: molt.Watched, hook: Option<molt.Hook>, port: u16, public: str, assets: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, stop: std.sys.SignalWatcher)
     needs { molt.Cluster, molt.Registry, molt.Checks, Inventory, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.Log }
     fails { std.sys.IoError }
 {
@@ -261,7 +261,7 @@ pub fn run_with_page(watched: molt.Watched, port: u16, public: str, assets: str,
             let watching = fork { watch(desk, door) catch { std.tasks.Cancelled => () } }
             // Ends both, along with any open connection.
             defer { std.tasks.Task.cancel(move serving); std.tasks.Task.cancel(move watching) }
-            molt.run(watched, stop)?
+            molt.run(watched, hook, stop)?
         }
     }
 }

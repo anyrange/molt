@@ -46,12 +46,46 @@ pub fn settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Trouble 
 /// Retries within a few seconds. What still fails is tried again at the next poll.
 pub fn retries() -> http.RetryConfig { http.RetryConfig.backoff(.{ attempts: 4, base_ms: 500, max_delay_ms: 5_000, max_retry_after_ms: 10_000, deadline_ms: .Some(60_000) }) }
 
-pub fn run(watched: Watched, stop: std.sys.SignalWatcher) needs { Cluster, Registry, Checks, std.sys.Clock, std.sys.Signals, std.Log } fails { std.sys.IoError } {
+/// Polls until a signal. With a `hook`, it also polls whenever someone asks for it there.
+pub fn run(watched: Watched, hook: Option<Hook>, stop: std.sys.SignalWatcher)
+    needs { Cluster, Registry, Checks, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.Log }
+    fails { std.sys.IoError }
+{
     std.Log.info("molt $VERSION watches ${std.text.join(watched.spaces, ", ")} every ${watched.interval} s")
+    let asked = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move asked)
+    let .Some(hook) = hook else { return keep_polling(watched, asked, watched.interval, stop)? }
+    provide { Webhook(asked, std.Redacted.new(hook.token.expose().to_owned())), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        scope {
+            // Without it, molt is still worth running.
+            let serving = fork {
+                serve_webhook(hook.port) catch {
+                    std.sys.IoError { path, kind } => std.Log.error("the webhook on port ${hook.port} stopped: $path: $kind")
+                    _ => std.Log.error("the webhook on port ${hook.port} stopped: two routes clash")
+                }
+            }
+            defer std.tasks.Task.cancel(move serving)
+            keep_polling(watched, asked, 1, stop)?
+        }
+    }
+}
+
+/// Between polls, it looks every `step` seconds whether someone asked for one.
+priv fn keep_polling(watched: Watched, asked: std.sync.Shared<std.sync.Atomic<bool>>, step: u64, stop: std.sys.SignalWatcher)
+    needs { Cluster, Registry, Checks, std.sys.Clock, std.sys.Signals, std.Log }
+    fails { std.sys.IoError }
+{
     let notes = Notes.new()
     while true {
         poll(watched.spaces, mut notes)
-        if std.sys.Signals.wait(stop, .Some(watched.interval * 1_000_000_000))? is .Some { return }
+        let waited: u64 = 0
+        while waited < watched.interval {
+            // Always first, so that no amount of requests keeps molt from stopping.
+            if std.sys.Signals.wait(stop, .Some(step * 1_000_000_000))? is .Some { return }
+            // Also hears of what was pushed during the poll, which may have missed it.
+            if was_asked(asked) { std.Log.info("the webhook asked for a check"); break }
+            waited += step
+        }
     }
 }
 
@@ -60,6 +94,7 @@ pub fn main() -> u8 {
         try {
             if std.sys.Env.var("MOLT_UI_PORT") is .Some(_) { fail trouble("MOLT_UI_PORT is set, but this molt comes without the page: use the image whose tag ends with -ui") }
             let settings = settings()?
+            let hook = hook()?
             // Before other threads start, so that they don't take the signals. As a container's first
             // process, molt wouldn't stop on SIGTERM by itself.
             let stop = std.sys.Signals.open([.Term, .Int])?
@@ -69,7 +104,7 @@ pub fn main() -> u8 {
             // Two clients, as the cluster's authority has no say about registries, nor the other way around.
             provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), http.Client.Retry(retries()), Registry.Live } {
                 provide { ClusterRoots(settings.ca.clone()), tls.awslc.Live, http.Client.Reactor(config), http.Client.Retry(retries()), Cluster.Live(settings.api.clone(), TOKEN.clone(), false), Checks.Ignored } {
-                    run(settings.watched, stop)?
+                    run(settings.watched, hook, stop)?
                 }
             }
             0

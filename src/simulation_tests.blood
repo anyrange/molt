@@ -48,31 +48,32 @@ priv fn digest_in(text: str, image: str) -> str {
 }
 
 priv layer SimCluster(state: std.sync.Shared<std.sync.Mutex<Sim>>): Cluster {
-    fn deployments(_space: str) -> Vec<Deployment> fails { Trouble } {
-        let out: Vec<Deployment> = []
+    fn workloads(_space: str, kind: Kind) -> Vec<Workload> fails { Trouble } {
+        let out: Vec<Workload> = []
         let fails = false
         Shared.with_mutex<Sim, ()>(state) { mut s =>
             fails = s.list_fails
             for i in 0..s.deployments.len() {
                 let d = s.deployments[i]
-                if d.on { out.push(Deployment { space: "n", name: "$i", version: "${d.version}", policy: "force", deployed: d.annotation.clone(), images: [IMAGES[n].clone() for n in d.images], pull_secrets: ["ghcr"] }) }
+                if d.on && kind == KINDS[i] { out.push(Workload { kind, space: "n", name: "$i", version: "${d.version}", policy: "force", deployed: d.annotation.clone(), slots: [Slot { name: "c$n", image: IMAGES[n].clone(), pull: "Always" } for n in d.images], pull_secrets: ["ghcr"] }) }
             }
         }
         if fails { fail trouble("list") }
         out
     }
-    /// The first thing that the poll asks about each Deployment.
+    /// The first thing that the poll asks about each workload.
     fn logins(_space: str, _secret: str) -> Vec<Login> fails { Trouble } {
         let fails = false
         Shared.with_mutex<Sim, ()>(state) { mut s => s.failed = s.secret_fails; fails = s.secret_fails }
         if fails { fail trouble("secret") }
         []
     }
-    fn save(d: Deployment, deployed: str, restart: Option<str>) fails { Trouble } {
+    fn save(d: Workload, deployed: str, restart: Option<str>, steps: Vec<Step>) fails { Trouble } {
         let refused = false
         Shared.with_mutex<Sim, ()>(state) { mut s =>
             let i = std.num.parse_u64(d.name) ?? 0
             s.writes += 1
+            if !steps.is_empty() { s.broken.push("changed a tag without being asked to") }
             if s.failed { s.broken.push("wrote after a failure") }
             if !s.deployments[i].on { s.broken.push("wrote to a Deployment that is off") }
             if s.write == .Raced { s.deployments[i].version += 1 }
@@ -118,6 +119,7 @@ priv layer SimRegistry(state: std.sync.Shared<std.sync.Mutex<Sim>>): Registry {
         }
         out ?? fail trouble("registry")
     }
+    fn tags(_image: Image, _logins: Vec<Login>) -> Vec<str> fails { Trouble } { fail trouble("nobody should ask") }
 }
 
 /// Points a tag at a digest.
@@ -172,6 +174,102 @@ test "any sequence of events" (seed: u64, mut t: std.Tape) {
             assert s.broken == []
             assert s.writes == 0
             for d in s.deployments { if d.on { for n in d.images { assert digest_in(d.annotation, IMAGES[n]) == digest_text(s.tags[n]) } } }
+        }
+    }
+    Shared.release_mutex(move state)
+}
+
+/// One workload that follows versions, and its registry.
+priv struct Versions {
+    policy: str
+    image: str
+    deployed: str = ""
+    tags: Vec<str>
+    version: u64 = 1
+    tags_fail: bool = false
+    digest_fails: bool = false
+    write: Write = .Works
+    writes: u64 = 0
+    broken: Vec<str> = []
+}
+
+priv layer VersionCluster(state: std.sync.Shared<std.sync.Mutex<Versions>>): Cluster {
+    fn workloads(_space: str, kind: Kind) -> Vec<Workload> fails { Trouble } {
+        let out: Vec<Workload> = []
+        if kind != .StatefulSet { return out }
+        Shared.with_mutex<Versions, ()>(state) { mut s =>
+            out.push(Workload { kind, space: "n", name: "db", version: "${s.version}", policy: s.policy.clone(), deployed: s.deployed.clone(), slots: [Slot { name: "db", image: s.image.clone(), pull: "IfNotPresent" }, Slot { name: "side", image: "r.io/side:latest", pull: "Always" }], pull_secrets: [] })
+        }
+        out
+    }
+    fn logins(_space: str, _secret: str) -> Vec<Login> fails { Trouble } { [] }
+    fn save(w: Workload, deployed: str, restart: Option<str>, steps: Vec<Step>) fails { Trouble } {
+        let refused = false
+        Shared.with_mutex<Versions, ()>(state) { mut s =>
+            s.writes += 1
+            if s.tags_fail || s.digest_fails { s.broken.push("wrote after a failure") }
+            if restart.is_some() == steps.is_empty() { s.broken.push("replaced pods for the same version") }
+            if s.write == .Raced { s.version += 1 }
+            if s.write == .Refused || w.version != "${s.version}" { refused = true }
+            else {
+                for step in steps {
+                    if step.from != s.image { s.broken.push("changed another image") }
+                    let (.Some(a), .Some(b)) = (Version.parse(step.from.split(":")[1]), Version.parse(step.to.split(":")[1])) else { s.broken.push("${step.to} isn't a version"); return }
+                    if !b.newer(a) { s.broken.push("went back from ${step.from} to ${step.to}") }
+                    if s.policy != "major" && a.major != b.major || s.policy == "patch" && a.minor != b.minor { s.broken.push("${s.policy} went from ${step.from} to ${step.to}") }
+                    s.image = step.to.clone()
+                }
+                s.version += 1
+                s.deployed = deployed.clone()
+                if s.write == .Lost { refused = true }
+            }
+        }
+        if refused { fail trouble("write") }
+    }
+}
+
+priv layer VersionRegistry(state: std.sync.Shared<std.sync.Mutex<Versions>>): Registry {
+    fn digest(image: Image, _logins: Vec<Login>) -> str fails { Trouble } {
+        let fails = false
+        Shared.with_mutex<Versions, ()>(state) { mut s => fails = s.digest_fails }
+        if fails { fail trouble("digest") }
+        "sha256:${image.tag}"
+    }
+    fn tags(image: Image, _logins: Vec<Login>) -> Vec<str> fails { Trouble } {
+        if image.repo != "db" { fail trouble("nobody should ask") }
+        let out: Option<Vec<str>> = .None
+        Shared.with_mutex<Versions, ()>(state) { mut s => if !s.tags_fail { out = .Some(s.tags.clone()) } }
+        out ?? fail trouble("tags")
+    }
+}
+
+test "versions only ever go up, as far as the policy says" (seed: u64, mut t: std.Tape) {
+    let policy: str = ["patch", "minor", "major"][t.pick(3)].clone()
+    let state = Shared.new_mutex<Versions>(Versions { policy, image: "r.io/db:1.1.1", tags: ["1.1.1", "latest"] })
+    provide { std.sys.Clock.Fixed, std.Log.Null, Checks.Ignored, VersionCluster(state), VersionRegistry(state) } {
+        let notes = Notes.new()
+        for _ in 0..t.pick(30) {
+            let what = t.pick(6)
+            let tag = "${t.pick(3)}.${t.pick(4)}.${t.pick(12)}${["", "", "-rc.1", "-alpine"][t.pick(4)]}"
+            t.show("event", "$what $tag")
+            Shared.with_mutex<Versions, ()>(state) { mut s =>
+                s.tags_fail = what == 1
+                s.digest_fails = what == 2
+                s.write = if what == 3 { .Refused } else if what == 4 { .Lost } else if what == 5 { .Raced } else { .Works }
+                s.tags.push(tag.clone())
+            }
+            poll(["n"], mut notes)
+            Shared.with_mutex<Versions, ()>(state) { mut s => assert s.broken == [] }
+        }
+        Shared.with_mutex<Versions, ()>(state) { mut s => s.tags_fail = false; s.digest_fails = false; s.write = .Works }
+        poll(["n"], mut notes)
+        Shared.with_mutex<Versions, ()>(state) { mut s => s.writes = 0 }
+        poll(["n"], mut notes)
+        Shared.with_mutex<Versions, ()>(state) { mut s =>
+            assert s.broken == [] && s.writes == 0
+            let .Some(policy) = Policy.parse(s.policy) else { assert false; return }
+            assert newest(policy, s.image.split(":")[1], s.tags) is .None
+            assert s.deployed == "${s.image}@sha256:${s.image.split(":")[1]}"
         }
     }
     Shared.release_mutex(move state)

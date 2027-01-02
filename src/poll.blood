@@ -1,6 +1,6 @@
 namespace molt
 
-/// What was last said about each Deployment, so that a lasting problem is logged once.
+/// What was last said about each workload, so that a lasting problem is logged once.
 pub struct Notes { priv said: Map<str, str> }
 pub fn Notes.new() -> Notes { Notes { said: Map.new() } }
 
@@ -13,40 +13,83 @@ priv fn Notes.fine(mut notes: Notes, about: str) needs { std.Log } {
     if notes.said.remove(about) is .Some { std.Log.info("$about: working again") }
 }
 
-/// Looks at every Deployment once. A problem with one doesn't stop the others.
+/// Looks at every workload once. A problem with one doesn't stop the others.
 pub fn poll(spaces: Vec<str>, mut notes: Notes) needs { Cluster, Registry, Checks, std.sys.Clock, std.Log } {
     for space in spaces {
-        let all = Cluster.deployments(space) catch { Trouble { why } => { notes.problem(space, why); Checks.done(space, "", why); continue } }
-        notes.fine(space)
-        Checks.done(space, "", "")
-        for d in all {
-            let about = "${d.space}/${d.name}"
-            update(d) catch { Trouble { why } => { notes.problem(about, why); Checks.done(d.space, d.name, why); continue } }
+        let blocked = ""
+        for kind in KINDS {
+            let about = "$space, ${kind.plural()}"
+            let all = Cluster.workloads(space, kind) catch { Trouble { why } => { notes.problem(about, why); if blocked.is_empty() { blocked = why }; continue } }
             notes.fine(about)
-            Checks.done(d.space, d.name, "")
+            for w in all {
+                let problem = ""
+                update(w) catch { Trouble { why } => problem = why }
+                if problem.is_empty() { notes.fine(w.label()) } else { notes.problem(w.label(), problem) }
+                Checks.done(w.space, kind.name(), w.name, problem)
+            }
+        }
+        Checks.done(space, "", "", blocked)
+    }
+}
+
+/// Any failure ends this before the write, so a workload changes only when everything about all of its
+/// images is known.
+priv fn update(w: Workload) needs { Cluster, Registry, std.sys.Clock, std.Log } fails { Trouble } {
+    let .Some(policy) = Policy.parse(w.policy) else { fail trouble("unknown policy `${w.policy}`: use `force`, `patch`, `minor` or `major`") }
+    let images: Vec<(str, Image)> = []
+    for text in followed(policy, w.slots) { if Image.parse(text) is .Some(image) { images.push((text.clone(), image)) } }
+    if images.is_empty() {
+        fail trouble(if policy == .Force { "no image to follow: it needs a tag, and `imagePullPolicy: Always`" } else { "no image to follow: `${w.policy}` needs a tag like `1.2.3`" })
+    }
+    let logins: Vec<Login> = []
+    for secret in w.pull_secrets { for login in move Cluster.logins(w.space, secret)? { logins.push(login) } }
+    if policy == .Force { refresh(w, images, logins)? } else { upgrade(w, policy, images, logins)? }
+}
+
+/// Replaces the pods when a tag points to something else than before.
+priv fn refresh(w: Workload, images: Vec<(str, Image)>, logins: Vec<Login>) needs { Cluster, Registry, std.sys.Clock, std.Log } fails { Trouble } {
+    let found: Vec<Found> = []
+    for pair in images { found.push(Found { image: pair.0.clone(), digest: Registry.digest(pair.1, logins)? }) }
+    match plan(w.deployed, found) {
+        .Nothing => ()
+        .Adopt { deployed } => adopt(w, deployed)?
+        .RollOut { deployed } => {
+            Cluster.save(w, deployed, .Some(time()), [])?
+            std.Log.info("${w.label()}: rolling out $deployed${held(w)}")
         }
     }
 }
 
-/// Any failure ends this before the write, so a Deployment rolls out only when every digest is known.
-priv fn update(d: Deployment) needs { Cluster, Registry, std.sys.Clock, std.Log } fails { Trouble } {
-    if d.policy != "force" { fail trouble("unknown policy `${d.policy}`, only `force` is supported") }
-    let images: Vec<(str, Image)> = []
-    for text in d.images { if Image.parse(text) is .Some(image) { images.push((text.clone(), image)) } }
-    if images.is_empty() { fail trouble("no image to follow: it needs a tag, and `imagePullPolicy: Always`") }
-    let logins: Vec<Login> = []
-    for secret in d.pull_secrets { for login in move Cluster.logins(d.space, secret)? { logins.push(login) } }
-    let found: Vec<Found> = []
-    for pair in images { found.push(Found { image: pair.0.clone(), digest: Registry.digest(pair.1, logins)? }) }
-    match plan(d.deployed, found) {
-        .Nothing => ()
-        .Adopt { deployed } => {
-            Cluster.save(d, deployed, .None)?
-            std.Log.info("${d.space}/${d.name}: following $deployed")
-        }
-        .RollOut { deployed } => {
-            Cluster.save(d, deployed, .Some(std.time.format_rfc3339(std.sys.Clock.wall())))?
-            std.Log.info("${d.space}/${d.name}: rolling out $deployed")
-        }
+/// Moves to the newest tags that the policy allows. What a tag points to only matters for the page,
+/// as a version isn't supposed to change.
+priv fn upgrade(w: Workload, policy: Policy, images: Vec<(str, Image)>, logins: Vec<Login>) needs { Cluster, Registry, std.sys.Clock, std.Log } fails { Trouble } {
+    let saved = saved_digests(w.deployed)
+    let steps: Vec<Step> = []
+    let now: Vec<(str, Image)> = []
+    let known = true
+    for pair in images {
+        let tag = newest(policy, pair.1.tag, Registry.tags(pair.1, logins)?) ?? pair.1.tag.clone()
+        let text = "${pair.0[0..pair.0.len() - pair.1.tag.len()]}$tag"
+        if text != pair.0 { steps.push(Step { from: pair.0.clone(), to: text.clone() }) }
+        if !saved.contains(text) { known = false }
+        // Two versions of an image can end up at the same one.
+        if [n.0.clone() for n in now].contains(text) { continue }
+        now.push((text, Image { registry: pair.1.registry.clone(), repo: pair.1.repo.clone(), tag }))
     }
+    if steps.is_empty() && known { return }
+    // This also makes sure that the registry really has what its list of tags promises.
+    let found: Vec<Found> = []
+    for pair in now { found.push(Found { image: pair.0.clone(), digest: Registry.digest(pair.1, logins)? }) }
+    let deployed = saved_as(found)
+    if steps.is_empty() { adopt(w, deployed)?; return }
+    Cluster.save(w, deployed, .Some(time()), steps)?
+    std.Log.info("${w.label()}: updating ${std.text.join(["${s.from} to ${s.to}" for s in steps], ", ")}${held(w)}")
 }
+
+priv fn adopt(w: Workload, deployed: str) needs { Cluster, std.Log } fails { Trouble } {
+    Cluster.save(w, deployed, .None, [])?
+    std.Log.info("${w.label()}: following $deployed")
+}
+
+priv fn time() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+priv fn held(w: Workload) -> str { if w.hold.is_empty() { "" } else { ", where ${w.hold} keeps old pods" } }

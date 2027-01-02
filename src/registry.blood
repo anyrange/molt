@@ -4,26 +4,76 @@ namespace molt
 /// container runtimes do. Indexes come first: their digest covers every platform.
 priv const MANIFESTS: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 
+/// As many tags as registries give at once. Some give fewer, and then say where the next ones are.
+priv const PAGE: u64 = 1000
+/// More pages than this are a registry that goes around in circles.
+priv const PAGES: u64 = 200
+
 /// Asks registries that speak the OCI distribution API, as all common ones do.
 pub layer Registry.Live: Registry needs { http.Client } {
     fn digest(image: Image, logins: Vec<Login>) -> str fails { Trouble } {
         let url = "https://${image.host()}/v2/${image.repo}/manifests/${image.tag}"
-        let login = login_for(image, logins)
-        let answer = ask(url, .None)?
-        if answer.status == 401 {
-            let wanted = Challenge.parse(answer.header("www-authenticate") ?? "")
-            answer = ask(url, .Some(authorize(wanted, image, login)?))?
-        }
-        let answer = answer.filter_status_ok() catch { e => fail trouble(e.describe()) }
+        // Docker Hub doesn't count a `HEAD` towards its pull limit.
+        let pass: Option<str> = .None
+        let answer = ask(.Head, url, image, logins, mut pass)?
         let digest = answer.header("docker-content-digest") ?? ""
         if !is_digest(digest) { fail trouble("$url: the registry sent no valid digest") }
         digest
     }
+
+    /// Fails unless it gets all of them: with only some, an older version could look like the newest.
+    fn tags(image: Image, logins: Vec<Login>) -> Vec<str> fails { Trouble } {
+        let host = "https://${image.host()}"
+        let path = "/v2/${image.repo}/tags/list?n=$PAGE"
+        let pass: Option<str> = .None
+        let out: Vec<str> = []
+        for _ in 0..PAGES {
+            let answer = ask(.Get, "$host$path", image, logins, mut pass)?
+            let page = answer.json<TagList>() catch { e => fail trouble(e.describe()) }
+            // `null` when a repository has none.
+            for tag in page.tags ?? [] { out.push(tag.clone()) }
+            let .Some(link) = answer.header("link") else { return out }
+            let .Some(next) = next_page(link) else { fail trouble("$host$path: the registry sent a link to more tags that can't be read") }
+            if next == path { fail trouble("$host$path: the registry's list of tags has no end") }
+            path = next
+        }
+        fail trouble("$host/v2/${image.repo}/tags/list: more than $PAGES pages of tags")
+    }
 }
 
-/// A `HEAD` request, which Docker Hub doesn't count towards its pull limit.
-priv fn ask(url: str, authorization: Option<str>) -> http.ClientResponse needs { http.Client } fails { Trouble } {
-    let request = http.ClientRequest.head(url).with_header("Accept", MANIFESTS) catch { _ => fail trouble("$url: can't make the request") }
+@derive(std.Json)
+priv struct TagList { tags: Option<Vec<str>> = .None }
+
+/// The path in `<https://r.io/v2/app/tags/list?last=b&n=2>; rel="next"`. The host is left out: molt
+/// asks the same one again, so that no link can send its login elsewhere.
+pub fn next_page(link: str) -> Option<str> {
+    let from = link.find("<") catch { _ => return .None }
+    let to = link.find(">") catch { _ => return .None }
+    if to < from { return .None }
+    let url = link[from + 1..to].clone()
+    for scheme in ["https://", "http://"] {
+        if !url.starts_with(scheme) { continue }
+        let slash = url.find_from("/", scheme.len()) catch { _ => return .None }
+        url = url[slash..url.len()].clone()
+    }
+    if url.starts_with("/v2/") { .Some(url) } else { .None }
+}
+
+/// Asks without a login first, as registries then say which kind they want. `pass` is what answered
+/// that, for the next request.
+priv fn ask(method: http.Method, url: str, image: Image, logins: Vec<Login>, mut pass: Option<str>) -> http.ClientResponse needs { http.Client } fails { Trouble } {
+    let answer = send(method, url, pass)?
+    if answer.status == 401 && pass is .None {
+        let wanted = Challenge.parse(answer.header("www-authenticate") ?? "")
+        pass = .Some(authorize(wanted, image, login_for(image, logins))?)
+        answer = send(method, url, pass)?
+    }
+    answer.filter_status_ok() catch { e => fail trouble(e.describe()) }
+}
+
+priv fn send(method: http.Method, url: str, authorization: Option<str>) -> http.ClientResponse needs { http.Client } fails { Trouble } {
+    let request = http.ClientRequest.new(method, url)
+    if method == .Head { request = request.with_header("Accept", MANIFESTS) catch { _ => fail trouble("$url: can't make the request") } }
     let request = authorized(move request, authorization)?
     http.Client.execute(request) catch { e => fail trouble(e.describe()) }
 }

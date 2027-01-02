@@ -15,17 +15,17 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     }
 }
 
-// The side: filters for the list, or the other Deployments next to one
+// The side: filters for the list, or the kinds of parts for one workload
 
 priv const HEALTHS: [Health; 4] = [.Ready, .Rolling, .Failing, .Stopped]
-priv const KINDS: [Kind; 5] = [.Entry, .Service, .Deployment, .Set, .Pod]
+priv const KINDS: [Kind; 5] = [.Entry, .Service, .Workload, .Set, .Pod]
 priv const TAGS: [Tag; 3] = [.Current, .Failed, .Unchecked]
 
 priv fn draw_side(s: State, mut v: web.View<Msg>) {
     v.div(class: "side") { v =>
         v.link("/", class: "brand", label: "molt, all applications") { v => v.strong { v => v.text("molt") }; if !s.board.version.is_empty() { v.span { v => v.text("v${s.board.version}") } } }
         let here: Option<App> = .None
-        for a in s.board.apps { if owner(s.route) == .Some(Route.One { space: a.space.clone(), name: a.name.clone() }) { here = .Some(a.clone()) } }
+        for a in s.board.apps { if owner(s.route) == .Some(Route.One { space: a.space.clone(), name: a.id() }) { here = .Some(a.clone()) } }
         if !s.board.apps.is_empty() { draw_filters(s, here, mut v) }
         draw_leave(mut v)
     }
@@ -35,7 +35,7 @@ priv fn draw_leave(mut v: web.View<Msg>) {
     v.form("leave", "/logout", { move _ => .Leave }) { v => v.submit("Log out") }
 }
 
-/// For the list, or for the tree of the Deployment on the page. Both start with the same ones.
+/// For the list, or for the tree of the workload on the page. Both start with the same ones.
 priv fn draw_filters(s: State, here: Option<App>, mut v: web.View<Msg>) {
     v.button_with("filters", .Filtering, class: "more") { v => v.aria(.Expanded(s.filtering)); let on = if here is .Some(_) { s.parts.len() } else { s.picks.len() }; v.text(if on == 0 { "Filters" } else { "Filters, $on on" }) }
     v.el("search", key: "picks", class: if s.filtering { "picks open" } else { "picks" }, label: "Filters") { v =>
@@ -84,8 +84,8 @@ priv fn draw_pick(s: State, here: Option<App>, p: Pick, mut v: web.View<Msg>) {
         .Space(space) => ("in-$space", space.clone(), SPACE)
         .Kind(.Entry) => ("kind-entry", "Ingresses", ENTRY)
         .Kind(.Service) => ("kind-service", "Services", SERVICE)
-        .Kind(.Deployment) => ("kind-deployment", "Deployment", DEPLOY)
-        .Kind(.Set) => ("kind-set", "ReplicaSets", SET)
+        .Kind(.Workload) => ("kind-workload", if here is .Some(a) { a.kind.clone() } else { "" }, DEPLOY)
+        .Kind(.Set) => ("kind-set", if here is .Some(a) { "${a.set_kind()}s" } else { "" }, SET)
         .Kind(.Pod) => ("kind-pod", "Pods", POD)
     }
     let (on, fit) = if here is .Some(a) { (s.parts.contains(p), count_parts(a, [p.clone()])) } else { (s.picks.contains(p), [1u64 for a in s.board.apps if fits(a, p)].len()) }
@@ -122,7 +122,7 @@ priv fn draw_trail(space: str, mut v: web.View<Msg>) {
     }
 }
 
-// All Deployments
+// All workloads
 
 priv fn draw_all(s: State, mut v: web.View<Msg>) {
     let b = s.board
@@ -164,7 +164,7 @@ priv fn draw_all(s: State, mut v: web.View<Msg>) {
             }
             return
         }
-        v.ul(key: "apps", class: "cards", role: "list") { v => v.each(apps, { a => "${a.space}/${a.name}" }) { a, v => v.li { v => draw_card(a, b.now, mut v) } } }
+        v.ul(key: "apps", class: "cards", role: "list") { v => v.each(apps, { a => "${a.space}/${a.id()}" }) { a, v => v.li { v => draw_card(a, b.now, mut v) } } }
     }
 }
 
@@ -173,7 +173,7 @@ priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
     v.el("article", class: "card") { v =>
         v.class(a.health.class())
         v.header { v =>
-            v.h2 { v => v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }) { v => v.text(a.name) } }
+            v.h2 { v => v.link_to(Route.One { space: a.space.clone(), name: a.id() }) { v => v.text(a.name) } }
             v.p(class: "hidden") { v => v.text(a.health.label()) }
         }
         v.dl { v =>
@@ -184,6 +184,7 @@ priv fn draw_card(a: App, now: i64, mut v: web.View<Msg>) {
                 if a.images.len() != 1 { v.text(" and ${a.images.len() - 1} more") }
             }
             fact("Rollout", mut v) { v => if a.rollouts.is_empty() { v.text("None yet") } else { draw_time(a.rollouts[0].at, now, mut v) } }
+            fact("Kind", mut v) { v => v.text(a.kind) }
             fact("Namespace", mut v) { v => v.text(a.space) }
         }
     }
@@ -200,7 +201,7 @@ priv fn draw_path(image: str, mut v: web.View<Msg>) {
 
 priv fn draw_empty(b: Board, mut v: web.View<Msg>) {
     v.section(class: "empty") { v =>
-        v.p { v => v.text("No Deployment in ${std.text.join(b.spaces, " or ")} asks for updates. Add this annotation to one, and it shows up here within seconds:") }
+        v.p { v => v.text("No Deployment, StatefulSet or DaemonSet in ${std.text.join(b.spaces, " or ")} asks for updates. Add this annotation to one, and it shows up here within seconds:") }
         v.pre { v => v.code { v => v.text("metadata:\n  annotations:\n    molt/policy: force") } }
     }
 }

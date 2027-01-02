@@ -27,7 +27,7 @@ pub fn draw_login(l: Login, mut v: web.View<()>) {
     }
 }
 
-/// The canvas of the tree, where the login stands in for the Deployment: what leads to it on the left,
+/// The canvas of the tree, where the login stands in for the workload: what leads to it on the left,
 /// and on the right its pods, with the old ones about to go. No names, as nobody has logged in yet.
 priv fn draw_backdrop(mut v: web.View<()>) {
     v.div(class: "backdrop", decorative: true) { v =>

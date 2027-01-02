@@ -12,3 +12,9 @@ Log in as {{ .Values.ui.username }}. This prints the password:
 
   kubectl -n {{ .Release.Namespace }} get secret {{ $secret }} -o jsonpath='{.data.password}' | base64 -d
 {{- end }}
+{{- if (.Values.webhook | default dict).enabled }}
+
+After a push, this makes molt look right away, from inside the cluster:
+
+  curl -X POST -H "Authorization: Bearer $TOKEN" http://{{ .Release.Name }}-webhook.{{ .Release.Namespace }}.svc:8081/webhook
+{{- end }}

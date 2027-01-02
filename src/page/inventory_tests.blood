@@ -12,7 +12,7 @@ priv fn by_molt(at: str, digest: str) -> str { "\"molt/restarted-at\":\"$at\",\"
 
 priv fn read(deployment: str, sets: Vec<str>, pods: Vec<str>) -> Vec<molt.ui.App> fails { std.json.Bad } {
     let all = [std.json.decode<PodItem>(p)? for p in pods]
-    apps_of([std.json.decode<RunningDeployment>(deployment)?], [std.json.decode<ReplicaSet>(s)? for s in sets], all, Traffic {})
+    apps_of([(.Deployment, [std.json.decode<Running>(deployment)?])], Past { sets: [std.json.decode<ReplicaSet>(s)? for s in sets], pods: all }, 0, Traffic {})
 }
 
 test "rollouts come from ReplicaSets, and only molt's own have its name on them" {
@@ -34,7 +34,7 @@ test "rollouts come from ReplicaSets, and only molt's own have its name on them"
     assert [r.images[0].digest.clone() for r in a.rollouts] == ["sha256:new", "", "sha256:old", ""]
 }
 
-test "only followed Deployments show" {
+test "only followed workloads show" {
     assert read(APP.replace("molt/policy", "other/policy"), [], [])?.is_empty()
 }
 
@@ -87,7 +87,7 @@ test "health of a Deployment" {
 }
 
 test "only what leads to the Deployment's pods shows as its traffic" {
-    let app = std.json.decode<RunningDeployment>(APP.replace("\"template\":{\"spec\"", "\"template\":{\"metadata\":{\"labels\":{\"app\":\"a\",\"tier\":\"web\"}},\"spec\""))?
+    let app = std.json.decode<Running>(APP.replace("\"template\":{\"spec\"", "\"template\":{\"metadata\":{\"labels\":{\"app\":\"a\",\"tier\":\"web\"}},\"spec\""))?
     let services = [std.json.decode<ServiceItem>(s)? for s in [
         r#"{"metadata":{"name":"web"},"spec":{"type":"ClusterIP","selector":{"app":"a"},"ports":[{"port":80,"targetPort":"http"},{"port":443,"targetPort":8443}]}}"#
         r#"{"metadata":{"name":"other"},"spec":{"selector":{"app":"a","tier":"db"}}}"#
@@ -97,7 +97,7 @@ test "only what leads to the Deployment's pods shows as its traffic" {
     let fallback = std.json.decode<IngressItem>(r#"{"metadata":{"name":"rest"},"spec":{"defaultBackend":{"service":{"name":"web"}}}}"#)?
     let unrelated = std.json.decode<IngressItem>(r#"{"metadata":{"name":"none"},"spec":{"rules":[{"host":"b.example","http":{"paths":[{"path":"/","backend":{"service":{"name":"other"}}}]}}]}}"#)?
     let route = std.json.decode<HttpRoute>(r#"{"metadata":{"name":"gate"},"spec":{"hostnames":["c.example"],"rules":[{"backendRefs":[{"name":"web","port":80},{"name":"web","namespace":"elsewhere"}]}]}}"#)?
-    let a = apps_of([app], [], [], Traffic { services, ingresses: [ingress, fallback, unrelated], routes: [route] })[0].clone()
+    let a = apps_of([(.Deployment, [app])], Past {}, 0, Traffic { services, ingresses: [ingress, fallback, unrelated], routes: [route] })[0].clone()
     assert a.services == [molt.ui.Service { name: "web", reach: "ClusterIP", ports: [80, 443] }]
     assert a.entries == [
         molt.ui.Entry { name: "gate", kind: "HTTPRoute", ways: [molt.ui.Way { host: "c.example", path: "/", service: "web" }] }
@@ -105,4 +105,73 @@ test "only what leads to the Deployment's pods shows as its traffic" {
         molt.ui.Entry { name: "site", kind: "Ingress", ways: [molt.ui.Way { host: "a.example", path: "/", service: "web" }] }
     ]
     assert !std.json.encode(a).contains("hidden")
+}
+
+/// A StatefulSet with three pods, and a DaemonSet of the same name, on three nodes.
+priv fn stateful(strategy: str, status: str) -> Running fails { std.json.Bad } {
+    std.json.decode<Running>("{\"metadata\":{\"name\":\"db\",\"namespace\":\"n\",\"uid\":\"d\",\"generation\":2,\"annotations\":{\"molt/policy\":\"minor\",\"molt/deployed\":\"db:1.3.0@sha256:new\"}},\"spec\":{\"replicas\":3,\"updateStrategy\":$strategy,\"template\":{\"spec\":{\"containers\":[{\"name\":\"db\",\"image\":\"db:1.3.0\",\"imagePullPolicy\":\"IfNotPresent\"},{\"name\":\"side\",\"image\":\"side:latest\",\"imagePullPolicy\":\"Always\"}]}}},\"status\":$status}")?
+}
+priv const ROLLING: str = r#"{"type":"RollingUpdate","rollingUpdate":{"partition":0}}"#
+priv const ALL_NEW: str = r#"{"observedGeneration":2,"replicas":3,"updatedReplicas":3,"readyReplicas":3}"#
+
+priv fn revision_of(name: str, revision: u64, image: str, notes: str) -> ControllerRevision fails { std.json.Bad } {
+    std.json.decode<ControllerRevision>("{\"metadata\":{\"name\":\"$name\",\"creationTimestamp\":\"1970-01-01T00:00:0${revision}Z\",\"ownerReferences\":[{\"uid\":\"d\"}]},\"revision\":$revision,\"data\":{\"spec\":{\"template\":{\"$$patch\":\"replace\",\"metadata\":{\"creationTimestamp\":null,\"annotations\":{$notes}},\"spec\":{\"containers\":[{\"name\":\"db\",\"image\":\"$image\"}]}}}}}")?
+}
+priv fn pod_with(name: str, hash: str, ready: bool) -> PodItem fails { std.json.Bad } {
+    std.json.decode<PodItem>("{\"metadata\":{\"name\":\"$name\",\"creationTimestamp\":\"1970-01-01T00:16:40Z\",\"labels\":{\"controller-revision-hash\":\"$hash\"},\"ownerReferences\":[{\"uid\":\"d\"}]},\"status\":{\"phase\":\"Running\",\"containerStatuses\":[{\"name\":\"db\",\"ready\":$ready,\"state\":{\"running\":{}}}]}}")?
+}
+
+test "rollouts of a StatefulSet and a DaemonSet come from their revisions" {
+    let revisions: Vec<ControllerRevision> = [
+        revision_of("db-new", 3, "db:1.3.0", "\"molt/restarted-at\":\"1970-01-01T00:01:00Z\",\"molt/deployed\":\"db:1.3.0@sha256:new\"")?
+        revision_of("db-old", 2, "db:1.2.0", "")?
+    ]
+    let w = stateful(ROLLING, ALL_NEW)?
+    for c in [(molt.Kind.StatefulSet, "db-"), (molt.Kind.DaemonSet, "")] {
+        let pods: Vec<PodItem> = [pod_with("db-1", "${c.1}new", true)?, pod_with("db-0", "${c.1}new", true)?, pod_with("db-2", "${c.1}old", true)?, pod_with("db-3", "", true)?]
+        let a = apps_of([(c.0, [w.clone()])], Past { revisions: revisions.clone(), pods }, 0, Traffic {})[0].clone()
+        assert a.kind == c.0.name() && a.policy == "minor" && a.id() == "${std.text.ascii_lower_str(a.kind)}~db"
+        // Not the sidecar, whose tag is no version.
+        assert a.images == [molt.ui.Tagged { image: "db:1.3.0", digest: "sha256:new" }]
+        assert [r.set.clone() for r in a.rollouts] == ["db-new", "db-old"]
+        assert a.rollouts[0].by_molt && a.rollouts[0].at == 60 && !a.rollouts[1].by_molt && a.rollouts[1].images == [molt.ui.Tagged { image: "db:1.2.0" }]
+        assert [p.name.clone() for p in a.rollouts[0].pods] == ["db-0", "db-1"] && [p.name.clone() for p in a.rollouts[1].pods] == ["db-2"]
+    }
+}
+
+test "pods that OnDelete or a partition keep are no unfinished rollout" {
+    let one_old = r#"{"observedGeneration":2,"replicas":3,"updatedReplicas":2,"readyReplicas":3}"#
+    let all_old = r#"{"observedGeneration":2,"replicas":3,"updatedReplicas":0,"readyReplicas":3}"#
+    let cases: Vec<(str, str, u64, molt.ui.Health)> = [
+        (ROLLING.clone(), ALL_NEW.clone(), 0, .Ready)
+        (ROLLING.clone(), one_old.clone(), 0, .Rolling)
+        (r#"{"type":"RollingUpdate","rollingUpdate":{"partition":1}}"#, one_old.clone(), 1, .Ready)
+        (r#"{"type":"RollingUpdate","rollingUpdate":{"partition":1}}"#, all_old.clone(), 1, .Rolling)
+        (r#"{"type":"RollingUpdate","rollingUpdate":{"partition":9}}"#, all_old.clone(), 3, .Ready)
+        (r#"{"type":"OnDelete"}"#, all_old.clone(), 3, .Ready)
+        (r#"{"type":"OnDelete"}"#, all_old.replace("\"readyReplicas\":3", "\"readyReplicas\":2"), 3, .Rolling)
+        (ROLLING.clone(), ALL_NEW.replace("\"observedGeneration\":2", "\"observedGeneration\":1"), 0, .Rolling)
+    ]
+    for c in cases {
+        let w = stateful(c.0, c.1)?
+        let pods = counted(.StatefulSet, w)
+        assert pods.held == c.2 && health_of(.StatefulSet, w, pods, [], 0) == c.3
+    }
+}
+
+test "health of a DaemonSet, and of pods that never become ready" {
+    let w = stateful(ROLLING, r#"{"observedGeneration":2,"desiredNumberScheduled":2,"currentNumberScheduled":2,"updatedNumberScheduled":2,"numberReady":2}"#)?
+    assert health_of(.DaemonSet, w, counted(.DaemonSet, w), [], 0) == .Ready
+    w.status.updated_number_scheduled = 1
+    assert health_of(.DaemonSet, w, counted(.DaemonSet, w), [], 0) == .Rolling
+    // No node fits it, which is different from not having looked yet.
+    w.status = RunningStatus { observed_generation: 2 }
+    assert health_of(.DaemonSet, w, counted(.DaemonSet, w), [], 0) == .Stopped
+    w.status = RunningStatus {}
+    assert health_of(.DaemonSet, w, counted(.DaemonSet, w), [], 0) == .Rolling
+
+    let slow: Vec<molt.ui.Rollout> = [molt.ui.Rollout { pods: [pod_of(pod_with("db-0", "x", false)?)] }]
+    let w = stateful(ROLLING, ALL_NEW.replace("\"readyReplicas\":3", "\"readyReplicas\":2"))?
+    assert health_of(.StatefulSet, w, counted(.StatefulSet, w), slow, 1100) == .Rolling
+    assert health_of(.StatefulSet, w, counted(.StatefulSet, w), slow, 2000) == .Failing
 }

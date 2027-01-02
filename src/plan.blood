@@ -1,4 +1,4 @@
-/// What to do about a Deployment. Nothing here talks to the outside.
+/// What to do about a workload whose policy is `force`. Nothing here talks to the outside.
 namespace molt
 
 /// The tag's digest as the registry reports it now.
@@ -14,7 +14,7 @@ pub enum Plan {
     RollOut { deployed: str }
 }
 
-/// Compares what the registry has with `deployed`, which an earlier plan saved on the Deployment.
+/// Compares what the registry has with `deployed`, which an earlier plan saved on the workload.
 ///
 /// Only an image with a saved digest can cause a rollout. A new image, or one that someone just
 /// changed in the spec, was pulled when its pods started, so its digest is only saved.
@@ -25,10 +25,13 @@ pub fn plan(deployed: str, found: Vec<Found>) -> Plan {
     for f in found {
         if saved.lookup(f.image) is .Some(digest) { if digest != f.digest { changed = true } }
     }
-    let now = std.text.join(["${f.image}@${f.digest}" for f in found], " ")
+    let now = saved_as(found)
     if changed { return .RollOut { deployed: now } }
     if now == deployed { .Nothing } else { .Adopt { deployed: now } }
 }
+
+/// What an annotation says for these images, in the form that [[saved_digests]] reads.
+pub fn saved_as(found: Vec<Found>) -> str { std.text.join(["${f.image}@${f.digest}" for f in found], " ") }
 
 /// Each image's digest in what a plan saved.
 pub fn saved_digests(deployed: str) -> Map<str, str> {

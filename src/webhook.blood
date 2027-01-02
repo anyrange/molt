@@ -1,0 +1,54 @@
+/// Lets a registry or a CI job say that it pushed something, so that molt looks right away. It is only
+/// a hint: nothing in the request is read, and molt asks the registry itself, as it does at each poll.
+namespace molt
+
+/// A token this long can't be guessed over the network.
+priv const LEAST: u64 = 16
+priv const PATH: str = "/webhook"
+
+pub struct Hook { pub port: u16, pub token: std.Redacted<str> }
+
+/// `.None` if the webhook is off.
+pub fn hook() -> Option<Hook> needs { std.sys.Env } fails { Trouble } {
+    let .Some(text) = std.sys.Env.var("MOLT_WEBHOOK_PORT") else { return .None }
+    let port = std.num.parse_u64(text) ?? 0
+    if port == 0 || port > 65_535 { fail trouble("MOLT_WEBHOOK_PORT is `$text`: it must be 1 to 65535") }
+    // Files and `kubectl create secret --from-file` often add a line break, which no header can have.
+    let token = (std.sys.Env.var("MOLT_WEBHOOK_TOKEN") ?? "").trim().clone()
+    if token.len() < LEAST { fail trouble("MOLT_WEBHOOK_TOKEN has ${token.len()} characters: it must have at least $LEAST") }
+    .Some(Hook { port: port.to_u16(), token: std.Redacted.new(move token) })
+}
+
+/// Whether someone asked for a poll since the last time this was called.
+priv fn was_asked(asked: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    Shared.with(asked) { a => a.compare_exchange(true, false, .AcqRel, .Acquire).1 }
+}
+
+/// Any number of requests during one poll lead to a single one after it.
+pub layer Webhook(asked: std.sync.Shared<std.sync.Atomic<bool>>, move token: std.Redacted<str>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, PATH, 0, .Buffer { max_bytes: .Some(1_048_576) })?
+    }
+
+    /// Strangers get their answer before molt reads any more of what they send.
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if token.eq_str(req.bearer() ?? "") { return .Proceed }
+        .Reply(http.Response.text(401, "This needs the header Authorization: Bearer <token>\n").with_header("WWW-Authenticate", "Bearer"))
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
+        Shared.with(asked) { a => a.store(true, .Release) }
+        .Reply(http.Response.text(202, "molt checks the registries now\n"))
+    }
+}
+
+priv fn serve_webhook(port: u16)
+    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let (server, handle) = http.BoundServer.bind(.{ addr: http.ANY_ADDR, port, max_conns: 16, config: http.Config { idle_ms: 10_000 } })?
+    defer handle.release()
+    std.Log.info("the webhook is on port $port, at $PATH")
+    server.run()?
+}

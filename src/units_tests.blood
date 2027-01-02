@@ -59,20 +59,70 @@ test "pull secrets" {
     assert (try read_logins(std.json.decode<Secret>("{\"data\":{\"token\":\"eA==\"}}")?)) is .Err
 }
 
-test "Deployments" {
-    let list = std.json.decode<DeploymentList>(r#"{"kind":"DeploymentList","metadata":{"resourceVersion":"9"},"items":[
-        {"metadata":{"name":"off","namespace":"n","resourceVersion":"1"},"spec":{"template":{"spec":{"containers":[{"image":"a"}]}}}},
-        {"metadata":{"name":"on","namespace":"n","resourceVersion":"2","annotations":{"molt/policy":"force"}},
-         "spec":{"replicas":1,"template":{"metadata":{},"spec":{"imagePullSecrets":[{"name":"ghcr"}],
-          "initContainers":[{"name":"i","image":"a:1","imagePullPolicy":"Always"}],
-          "containers":[{"name":"c","image":"b:1","imagePullPolicy":"Always"},{"name":"d","image":"a:1","imagePullPolicy":"Always"},{"name":"e","image":"c:1","imagePullPolicy":"IfNotPresent"}]}}}}
-    ]}"#)?
-    assert read_deployment(list.items[0]) is .None
-    let .Some(d) = read_deployment(list.items[1]) else { assert false; return }
-    assert d.space == "n" && d.name == "on" && d.policy == "force" && d.deployed == ""
-    assert d.images == ["a:1", "b:1"]
+priv const LIST: str = r#"{"kind":"DeploymentList","metadata":{"resourceVersion":"9"},"items":[
+    {"metadata":{"name":"off","namespace":"n","resourceVersion":"1"},"spec":{"template":{"spec":{"containers":[{"image":"a"}]}}}},
+    {"metadata":{"name":"on","namespace":"n","resourceVersion":"2","annotations":{"molt/policy":"force"}},
+     "spec":{"replicas":1,"template":{"metadata":{},"spec":{"imagePullSecrets":[{"name":"ghcr"}],
+      "initContainers":[{"name":"i","image":"a:1","imagePullPolicy":"Always"}],
+      "containers":[{"name":"c","image":"b:1","imagePullPolicy":"Always"},{"name":"d","image":"a:1","imagePullPolicy":"Always"},{"name":"e","image":"c:1","imagePullPolicy":"IfNotPresent"}]}}}}
+]}"#
+
+test "workloads, and what molt writes to them" {
+    let list = std.json.decode<WorkloadList>(LIST)?
+    assert read_workload(.Deployment, list.items[0]) is .None
+    let .Some(d) = read_workload(.Deployment, list.items[1]) else { assert false; return }
+    assert d.space == "n" && d.name == "on" && d.policy == "force" && d.deployed == "" && d.label() == "n/on"
+    assert followed(.Force, d.slots) == ["a:1", "b:1"]
     assert d.pull_secrets == ["ghcr"]
-    assert patch(d, "x", .None, true) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}}}"#
-    assert patch(d, "x", .Some("t"), true) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}},"spec":{"template":{"metadata":{"annotations":{"molt/restarted-at":"t","molt/deployed":"x"}}}}}"#
-    assert patch(d, "x", .Some("t"), false) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}},"spec":{"template":{"metadata":{"annotations":{"molt/restarted-at":"t"}}}}}"#
+    assert patch(d, "x", .None, [], true) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}}}"#
+    assert patch(d, "x", .Some("t"), [], true) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}},"spec":{"template":{"metadata":{"annotations":{"molt/restarted-at":"t","molt/deployed":"x"}}}}}"#
+    assert patch(d, "x", .Some("t"), [], false) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}},"spec":{"template":{"metadata":{"annotations":{"molt/restarted-at":"t"}}}}}"#
 }
+
+test "a new version goes to the containers that have the old one, and to no others" {
+    let slots: Vec<Slot> = [
+        Slot { name: "migrate", image: "r.io/app:1.2.3", pull: "IfNotPresent", first: true }
+        Slot { name: "app", image: "r.io/app:1.2.3", pull: "Always" }
+        Slot { name: "baked", image: "r.io/app:1.2.3", pull: "Never" }
+        Slot { name: "proxy", image: "r.io/proxy:latest", pull: "Always" }
+        Slot { name: "pinned", image: "r.io/app:1.2.3@sha256:00", pull: "Always" }
+    ]
+    assert followed(.Minor, slots) == ["r.io/app:1.2.3"]
+    let w = Workload { kind: .StatefulSet, space: "n", name: "db", version: "2", policy: "minor", deployed: "", slots, pull_secrets: [] }
+    assert w.label() == "n/db (StatefulSet)"
+    assert patch(w, "x", .Some("t"), [Step { from: "r.io/app:1.2.3", to: "r.io/app:1.3.0" }], false) == r#"{"metadata":{"resourceVersion":"2","annotations":{"molt/deployed":"x"}},"spec":{"template":{"metadata":{"annotations":{"molt/restarted-at":"t"}},"spec":{"initContainers":[{"name":"migrate","image":"r.io/app:1.3.0"}],"containers":[{"name":"app","image":"r.io/app:1.3.0"}]}}}}"#
+    w.slots = [w.slots[1].clone()]
+    // An empty list would be one of containers to keep.
+    assert !patch(w, "x", .Some("t"), [Step { from: "r.io/app:1.2.3", to: "r.io/app:1.3.0" }], false).contains("initContainers")
+}
+
+test "what keeps old pods" {
+    for c in [("{}", ""), (r#"{"type":"OnDelete"}"#, "OnDelete"), (r#"{"type":"RollingUpdate","rollingUpdate":{"partition":2}}"#, "partition 2"), (r#"{"type":"RollingUpdate","rollingUpdate":{"partition":0}}"#, ""), (r#"{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":"10%","maxSurge":0}}"#, "")] {
+        assert holds(std.json.decode<UpdateStrategy>(c.0)?) == c.1
+    }
+}
+
+test "only plain versions are stable" {
+    assert Version.parse("1.20.3") == .Some(Version { major: 1, minor: 20, patch: 3 }) && Version.parse("v0.0.0") is .Some(_)
+    for tag in ["", "v", "latest", "1", "1.2", "1.2.3.4", "1.2.3-rc.1", "1.2.3-alpine", "1.2.3_1", "01.2.3", "2026.01.05", "1..3", "+1.2.3", "-1.2.3", "V1.2.3", "vv1.2.3", "1.2.99999999999999999999", "1.2.é"] { assert Version.parse(tag) is .None }
+}
+
+test "the newest version that a policy allows" {
+    let all: Vec<str> = ["latest", "1.2.3", "1.2.9", "1.2.10", "1.2.11-rc.1", "1.9.0", "1.10.0", "2.0.0", "10.0.0", "11.0.0-beta", "v12.0.0", "0.9.0"]
+    assert newest(.Patch, "1.2.3", all) == .Some("1.2.10")
+    assert newest(.Minor, "1.2.3", all) == .Some("1.10.0")
+    assert newest(.Major, "1.2.3", all) == .Some("10.0.0")
+    assert newest(.Major, "v1.2.3", all) == .Some("v12.0.0")
+    assert newest(.Force, "1.2.3", all) is .None
+    // Never back, also if the registry no longer has the version that runs.
+    assert newest(.Major, "10.0.0", all) is .None && newest(.Patch, "1.3.0", all) is .None && newest(.Major, "20.0.0", all) is .None
+    assert newest(.Major, "latest", all) is .None && newest(.Major, "1.2.3", []) is .None
+    assert Policy.parse("minor") == .Some(.Minor) && Policy.parse("Force") is .None && Policy.parse("") is .None
+}
+
+test "the next page of tags is always at the same registry" {
+    assert next_page("</v2/o/a/tags/list?last=b&n=2>; rel=\"next\"") == .Some("/v2/o/a/tags/list?last=b&n=2")
+    assert next_page("<https://evil.example/v2/o/a/tags/list?n=2>; rel=\"next\"") == .Some("/v2/o/a/tags/list?n=2")
+    for link in ["", "next", "<>", ">/v2/<", "<https://r.io>", "<//evil.example/v2/>", "<@evil.example/v2/>", "<tags/list?n=2>"] { assert next_page(link) is .None }
+}
+

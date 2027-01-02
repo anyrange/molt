@@ -2,20 +2,22 @@ namespace molt.page
 
 priv fn watched() -> molt.Watched { molt.Watched { spaces: ["a", "b"], interval: 60 } }
 
-test "the board has the last check of each Deployment" {
+test "the board has the last check of each workload" {
     let desk = Desk.new(watched())
-    desk.board.apps = [molt.ui.App { space: "a", name: "x" }, molt.ui.App { space: "a", name: "y" }]
-    desk.check("a/x", "", 10)
-    desk.check("a/x", "HTTP 401", 20)
-    desk.check("a/x", "HTTP 401", 30)
-    desk.check("b/", "HTTP 403", 30)
+    desk.board.apps = [molt.ui.App { space: "a", name: "x" }, molt.ui.App { space: "a", name: "y" }, molt.ui.App { space: "a", kind: "DaemonSet", name: "x" }]
+    desk.check("a/Deployment/x", "", 10)
+    desk.check("a/Deployment/x", "HTTP 401", 20)
+    desk.check("a/Deployment/x", "HTTP 401", 30)
+    desk.check("b//", "HTTP 403", 30)
     let board = desk.view(40)
     assert board.now == 40
     assert board.apps[0].checked == 30 && board.apps[0].problem == "HTTP 401" && board.apps[0].problem_since == 20
     assert board.apps[1].checked == 0 && board.apps[1].problem == ""
+    // Another one with the same name.
+    assert board.apps[2].checked == 0 && board.apps[2].problem == ""
     assert board.blocked == [molt.ui.Blocked { space: "b", why: "HTTP 403" }]
-    desk.check("a/x", "", 50)
-    desk.check("b/", "", 50)
+    desk.check("a/Deployment/x", "", 50)
+    desk.check("b//", "", 50)
     assert desk.view(50).apps[0].problem == "" && desk.view(50).blocked.is_empty()
 }
 
@@ -27,7 +29,7 @@ priv layer HalfInventory: Inventory {
     }
 }
 
-test "a namespace that can't be read keeps its last known Deployments" {
+test "a namespace that can't be read keeps its last known workloads" {
     let old = Desk.new(watched())
     old.board.apps = [molt.ui.App { space: "a", name: "gone" }, molt.ui.App { space: "b", name: "y" }]
     let desk = Shared.new_mutex<Desk>(move old)

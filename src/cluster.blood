@@ -1,6 +1,6 @@
 namespace molt
 
-/// Turns molt on for a Deployment.
+/// Turns molt on for a workload, and says which updates it gets: see [[Policy]].
 pub const POLICY: str = "molt/policy"
 /// What molt last deployed: `image@digest`, separated by spaces.
 pub const DEPLOYED: str = "molt/deployed"
@@ -8,22 +8,24 @@ pub const DEPLOYED: str = "molt/deployed"
 pub const RESTARTED: str = "molt/restarted-at"
 
 /// Talks to the Kubernetes API at `base`, with the pod's own service account. With `history`, each
-/// rollout also notes its digests on the pods, so that old ReplicaSets say what they ran.
+/// rollout also notes its digests on the pods, so that old revisions say what they ran.
 pub layer Cluster.Live(move base: str, move token_path: str, history: bool): Cluster needs { http.Client, std.sys.Fs } {
-    fn deployments(space: str) -> Vec<Deployment> fails { Trouble } {
-        let list = read<DeploymentList>(token_path, "$base/apis/apps/v1/namespaces/$space/deployments")?
-        let out: Vec<Deployment> = []
-        for item in list.items { if read_deployment(item) is .Some(d) { out.push(d) } }
+    fn workloads(space: str, kind: Kind) -> Vec<Workload> fails { Trouble } {
+        let list = read<WorkloadList>(token_path, "$base/apis/apps/v1/namespaces/$space/${kind.plural()}")?
+        let out: Vec<Workload> = []
+        for item in list.items { if read_workload(kind, item) is .Some(w) { out.push(w) } }
         out
     }
     fn logins(space: str, secret: str) -> Vec<Login> fails { Trouble } {
         let found = read<Secret>(token_path, "$base/api/v1/namespaces/$space/secrets/$secret")?
         read_logins(found) catch { Trouble { why } => fail trouble("secret $space/$secret: $why") }
     }
-    fn save(d: Deployment, deployed: str, restart: Option<str>) fails { Trouble } {
-        let request = http.ClientRequest.patch("$base/apis/apps/v1/namespaces/${d.space}/deployments/${d.name}?fieldManager=molt")
-            .with_json_body(patch(d, deployed, restart, history))
-        let request = request.with_header("Content-Type", "application/merge-patch+json") catch { _ => fail trouble("can't make the request") }
+    fn save(w: Workload, deployed: str, restart: Option<str>, steps: Vec<Step>) fails { Trouble } {
+        let request = http.ClientRequest.patch("$base/apis/apps/v1/namespaces/${w.space}/${w.kind.plural()}/${w.name}?fieldManager=molt")
+            .with_json_body(patch(w, deployed, restart, steps, history))
+        // A merge patch would replace the whole list of containers. This one finds them by name.
+        let how = if steps.is_empty() { "application/merge-patch+json" } else { "application/strategic-merge-patch+json" }
+        let request = request.with_header("Content-Type", how) catch { _ => fail trouble("can't make the request") }
         let _ = accepted(call(token_path, request)?)?
     }
 }
@@ -58,7 +60,7 @@ pub fn find<T: std.Json>(token_path: str, url: str) -> Option<T> needs { http.Cl
 priv struct Meta { name: str = "", r#namespace: str = "", resource_version: str = "", annotations: Map<str, str> = Map.new() }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-pub struct Container { pub image: str = "", pub image_pull_policy: str = "" }
+pub struct Container { pub name: str = "", pub image: str = "", pub image_pull_policy: str = "" }
 @derive(std.Json)
 pub struct SecretRef { pub name: str = "" }
 @derive(std.Json)
@@ -67,35 +69,62 @@ pub struct PodSpec { pub containers: Vec<Container> = [], pub init_containers: V
 @derive(std.Json)
 priv struct PodTemplate { spec: PodSpec }
 @derive(std.Json)
-priv struct DeploymentSpec { template: PodTemplate }
+pub struct Partition { pub partition: u64 = 0 }
 @derive(std.Json)
-priv struct DeploymentItem { metadata: Meta, spec: DeploymentSpec }
+@std.Json(rename_all: "camelCase")
+pub struct UpdateStrategy { pub r#type: str = "", pub rolling_update: Option<Partition> = .None }
 @derive(std.Json)
-priv struct DeploymentList { items: Vec<DeploymentItem> = [] }
+@std.Json(rename_all: "camelCase")
+priv struct WorkloadSpec { template: PodTemplate, update_strategy: UpdateStrategy = UpdateStrategy {} }
+@derive(std.Json)
+priv struct WorkloadItem { metadata: Meta, spec: WorkloadSpec }
+@derive(std.Json)
+priv struct WorkloadList { items: Vec<WorkloadItem> = [] }
 
-priv fn read_deployment(item: DeploymentItem) -> Option<Deployment> {
+priv fn read_workload(kind: Kind, item: WorkloadItem) -> Option<Workload> {
     let .Some(policy) = item.metadata.annotations.lookup(POLICY) else { return .None }
     let pod = item.spec.template.spec
-    .Some(Deployment {
+    .Some(Workload {
+        kind
         space: item.metadata.r#namespace.clone()
         name: item.metadata.name.clone()
         version: item.metadata.resource_version.clone()
         policy
         deployed: item.metadata.annotations.lookup(DEPLOYED) ?? ""
-        images: followed(pod)
+        slots: pod.slots()
         pull_secrets: [s.name.clone() for s in pod.image_pull_secrets]
+        hold: holds(item.spec.update_strategy)
     })
 }
 
-/// The images that Kubernetes pulls again whenever a pod starts.
-pub fn followed(pod: PodSpec) -> Vec<str> {
+/// How many of a StatefulSet's first pods keep their revision.
+pub fn UpdateStrategy.kept(s: UpdateStrategy) -> u64 { if s.rolling_update is .Some(r) { r.partition } else { 0 } }
+
+/// What keeps old pods after a change, or `""`. molt only ever changes the description of the pods,
+/// and leaves it to Kubernetes to replace them, which respects this.
+pub fn holds(s: UpdateStrategy) -> str {
+    if s.r#type == "OnDelete" { "OnDelete" } else if s.kept() > 0 { "partition ${s.kept()}" } else { "" }
+}
+
+pub fn PodSpec.slots(pod: PodSpec) -> Vec<Slot> {
+    let out = [Slot { name: c.name.clone(), image: c.image.clone(), pull: c.image_pull_policy.clone(), first: true } for c in pod.init_containers]
+    for c in pod.containers { out.push(Slot { name: c.name.clone(), image: c.image.clone(), pull: c.image_pull_policy.clone() }) }
+    out
+}
+
+/// Whether a policy is about this container's image.
+priv fn follows(policy: Policy, s: Slot) -> bool {
+    // With another pull policy, a restarted pod could keep the old image.
+    if policy == .Force { return s.pull == "Always" }
+    // A new tag is a new image, which a pod pulls unless it may not.
+    if s.pull == "Never" { return false }
+    if Image.parse(s.image) is .Some(image) { Version.parse(image.tag) is .Some(_) } else { false }
+}
+
+/// The images that a policy is about, each once.
+pub fn followed(policy: Policy, slots: Vec<Slot>) -> Vec<str> {
     let images: Vec<str> = []
-    for list in [pod.init_containers.clone(), pod.containers.clone()] {
-        for c in list {
-            // With another pull policy, a restarted pod could keep the old image.
-            if c.image_pull_policy == "Always" && !images.contains(c.image) { images.push(c.image.clone()) }
-        }
-    }
+    for s in slots { if follows(policy, s) && !images.contains(s.image) { images.push(s.image.clone()) } }
     images
 }
 
@@ -139,13 +168,18 @@ priv struct PatchMeta { resource_version: str, annotations: Map<str, str> }
 @derive(std.Json)
 priv struct PodMeta { annotations: Map<str, str> }
 @derive(std.Json)
-priv struct PatchTemplate { metadata: PodMeta }
+priv struct NewImage { name: str, image: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PatchPod { @std.Json(omit_empty) init_containers: Vec<NewImage>, @std.Json(omit_empty) containers: Vec<NewImage> }
+@derive(std.Json)
+priv struct PatchTemplate { metadata: PodMeta, @std.Json(omit_empty) spec: Option<PatchPod> }
 @derive(std.Json)
 priv struct PatchSpec { template: PatchTemplate }
 @derive(std.Json)
 priv struct Patch { metadata: PatchMeta, @std.Json(omit_empty) spec: Option<PatchSpec> }
 
-priv fn patch(d: Deployment, deployed: str, restart: Option<str>, history: bool) -> str {
+priv fn patch(w: Workload, deployed: str, restart: Option<str>, steps: Vec<Step>, history: bool) -> str {
     let mine = Map.new<str, str>()
     mine.insert(DEPLOYED.clone(), deployed.clone())
     let spec: Option<PatchSpec> = .None
@@ -153,7 +187,17 @@ priv fn patch(d: Deployment, deployed: str, restart: Option<str>, history: bool)
         let pods = Map.new<str, str>()
         pods.insert(RESTARTED.clone(), at.clone())
         if history { pods.insert(DEPLOYED.clone(), deployed.clone()) }
-        spec = .Some(PatchSpec { template: PatchTemplate { metadata: PodMeta { annotations: pods } } })
+        let images: Option<PatchPod> = if steps.is_empty() { .None } else { .Some(PatchPod { init_containers: new_images(w, steps, true), containers: new_images(w, steps, false) }) }
+        spec = .Some(PatchSpec { template: PatchTemplate { metadata: PodMeta { annotations: pods }, spec: images } })
     }
-    std.json.encode(Patch { metadata: PatchMeta { resource_version: d.version.clone(), annotations: mine }, spec })
+    std.json.encode(Patch { metadata: PatchMeta { resource_version: w.version.clone(), annotations: mine }, spec })
+}
+
+priv fn new_images(w: Workload, steps: Vec<Step>, first: bool) -> Vec<NewImage> {
+    let out: Vec<NewImage> = []
+    for s in w.slots {
+        if s.first != first || s.pull == "Never" { continue }
+        for step in steps { if step.from == s.image { out.push(NewImage { name: s.name.clone(), image: step.to.clone() }) } }
+    }
+    out
 }

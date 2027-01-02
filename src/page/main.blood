@@ -25,6 +25,7 @@ pub fn main() -> u8 {
         try {
             let all = molt.settings()?
             let mine = settings()?
+            let hook = molt.hook()?
             let stop = std.sys.Signals.open([.Term, .Int])?
             defer std.sys.Signals.close(move stop)?
             let config = http.ClientReactorConfig { allow_private_ips: true }
@@ -34,7 +35,7 @@ pub fn main() -> u8 {
             defer Shared.release_mutex(move door)
             provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(config), http.Client.Redirects(.{}), http.Client.Retry(molt.retries()), molt.Registry.Live } {
                 provide { molt.ClusterRoots(all.ca.clone()), tls.awslc.Live, http.Client.Reactor(config), http.Client.Retry(molt.retries()), molt.Cluster.Live(all.api.clone(), molt.TOKEN.clone(), true), Inventory.Live(all.api.clone(), molt.TOKEN.clone()), Kept(desk) } {
-                    run_with_page(all.watched, mine.port, mine.public, ASSETS, desk, door, stop)?
+                    run_with_page(all.watched, hook, mine.port, mine.public, ASSETS, desk, door, stop)?
                 }
             }
             0

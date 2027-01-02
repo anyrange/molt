@@ -48,6 +48,12 @@ pub fn Rollout.health(r: Rollout) -> Health {
     if all.contains(.Failing) { .Failing } else if all.contains(.Rolling) { .Rolling } else { .Ready }
 }
 pub fn Rollout.cause(r: Rollout) -> str { if r.by_molt { "New image" } else { "Changed outside molt" } }
+/// What becomes of a revision that isn't the newest.
+priv fn leaving(a: App, r: Rollout) -> str { if r.pods.is_empty() { "Replaced" } else if a.held > 0 && a.health != .Rolling { "Kept by ${a.hold}" } else { "Being replaced" } }
+/// Short, as `kubectl` abbreviates them.
+pub fn App.short_kind(a: App) -> str { match a.kind { "StatefulSet" => "sts", "DaemonSet" => "ds", _ => "deploy" } }
+/// What has its pods, for each change.
+pub fn App.set_kind(a: App) -> str { if a.kind == "Deployment" { "ReplicaSet" } else { "ControllerRevision" } }
 priv fn ready_in(r: Rollout) -> u64 { [1u64 for p in r.pods if p.ready].len() }
 
 priv fn draw_icon(i: Icon, mut v: web.View<Msg>) {
@@ -82,7 +88,7 @@ pub fn short(digest: str) -> str {
     let hex = digest.replace("sha256:", "")
     if hex.len() > 12 && hex.is_char_boundary(12) { hex[0..12].clone() } else { hex }
 }
-/// Where a name that is too long may be cut: before its end, which tells the parts of one Deployment
+/// Where a name that is too long may be cut: before its end, which tells the parts of one workload
 /// apart.
 pub fn cut(name: str) -> u64 {
     let from = name.len() - std.num.min(name.len(), 11)

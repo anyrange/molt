@@ -14,40 +14,73 @@ pub struct Login {
     pub password: std.Redacted<str>
 }
 
-/// A Deployment that has molt's policy annotation.
-pub struct Deployment {
+/// What molt can update.
+@derive(Copy, Eq, Show)
+pub enum Kind { Deployment, StatefulSet, DaemonSet }
+
+pub const KINDS: [Kind; 3] = [.Deployment, .StatefulSet, .DaemonSet]
+
+pub fn Kind.name(k: Kind) -> str { match k { .Deployment => "Deployment", .StatefulSet => "StatefulSet", .DaemonSet => "DaemonSet" } }
+/// As the Kubernetes API has it in its paths.
+pub fn Kind.plural(k: Kind) -> str { match k { .Deployment => "deployments", .StatefulSet => "statefulsets", .DaemonSet => "daemonsets" } }
+
+/// A container, as the workload describes it.
+@derive(Eq, Show)
+pub struct Slot {
+    pub name: str
+    pub image: str
+    /// Its `imagePullPolicy`. Kubernetes always fills it in.
+    pub pull: str
+    /// Whether it is an init container.
+    pub first: bool = false
+}
+
+/// A Deployment, StatefulSet or DaemonSet that has molt's policy annotation.
+pub struct Workload {
+    pub kind: Kind
     pub space: str
     pub name: str
     /// Kubernetes refuses a write that names an older version than the current one.
     pub version: str
     pub policy: str
-    /// What [[plan]] saved last, or `""`.
+    /// What molt saved last, or `""`.
     pub deployed: str
-    /// Images that Kubernetes pulls again whenever a pod starts.
-    pub images: Vec<str>
+    pub slots: Vec<Slot>
     pub pull_secrets: Vec<str>
+    /// What keeps old pods after a change, as [[holds]] says it, or `""`.
+    pub hold: str = ""
 }
+
+/// What the log calls it. Two kinds can share a name.
+pub fn Workload.label(w: Workload) -> str { if w.kind == .Deployment { "${w.space}/${w.name}" } else { "${w.space}/${w.name} (${w.kind.name()})" } }
+
+/// Another tag for every container that has the image `from`.
+@derive(Eq, Show)
+pub struct Step { pub from: str, pub to: str }
 
 pub shareable service Registry {
     /// The digest that the image's tag points to now.
     fn digest(image: Image, logins: Vec<Login>) -> str fails { Trouble }
+    /// All tags that the image's repository has.
+    fn tags(image: Image, logins: Vec<Login>) -> Vec<str> fails { Trouble }
 }
 
 pub shareable service Cluster {
-    /// The Deployments of a namespace that have a policy annotation.
-    fn deployments(space: str) -> Vec<Deployment> fails { Trouble }
+    /// The workloads of one kind in a namespace that have a policy annotation.
+    fn workloads(space: str, kind: Kind) -> Vec<Workload> fails { Trouble }
     fn logins(space: str, secret: str) -> Vec<Login> fails { Trouble }
-    /// Saves what is deployed, and with `restart` also replaces the pods. Fails without a change if
-    /// the Deployment isn't at `d.version` any more.
-    fn save(d: Deployment, deployed: str, restart: Option<str>) fails { Trouble }
+    /// Saves what is deployed. With `restart` it also changes the pods, along with the images that
+    /// `steps` name, all in one write. Fails without a change if the workload isn't at `w.version`
+    /// any more.
+    fn save(w: Workload, deployed: str, restart: Option<str>, steps: Vec<Step>) fails { Trouble }
 }
 
 /// Hears how each check went, for the page.
 pub shareable service Checks {
-    /// `name` is `""` for the namespace as a whole, and `problem` is `""` if all went well.
-    fn done(space: str, name: str, problem: str)
+    /// `kind` and `name` are `""` for the namespace as a whole, and `problem` is `""` if all went well.
+    fn done(space: str, kind: str, name: str, problem: str)
 }
 
 pub layer Checks.Ignored: Checks {
-    fn done(_space: str, _name: str, _problem: str) {}
+    fn done(_space: str, _kind: str, _name: str, _problem: str) {}
 }

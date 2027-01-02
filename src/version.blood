@@ -1,0 +1,67 @@
+/// Which newer version of an image a policy takes. Nothing here talks to the outside.
+namespace molt
+
+/// What someone asks of molt with the annotation [[POLICY]].
+@derive(Copy, Eq, Show)
+pub enum Policy {
+    /// Keeps the tag, and replaces the pods when its digest changes.
+    Force
+    /// Moves to newer tags with the same `1.2`.
+    Patch
+    /// Moves to newer tags with the same `1`.
+    Minor
+    /// Moves to any newer tag.
+    Major
+}
+
+pub fn Policy.parse(text: str) -> Option<Policy> {
+    match text { "force" => .Some(.Force), "patch" => .Some(.Patch), "minor" => .Some(.Minor), "major" => .Some(.Major), _ => .None }
+}
+
+/// A stable version as [semver](https://semver.org) writes it.
+@derive(Copy, Eq, Show)
+pub struct Version { pub major: u64, pub minor: u64, pub patch: u64 }
+
+/// Reads `1.2.3` and `v1.2.3`. Anything else is `.None`, so also `1.2`, which registries move, and
+/// `1.2.3-rc.1` or `1.2.3-alpine`, of which nobody can tell whether they are stable.
+pub fn Version.parse(tag: str) -> Option<Version> {
+    let parts = tag[marked(tag)..tag.len()].clone().split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(major) = number(parts[0]) else { return .None }
+    let .Some(minor) = number(parts[1]) else { return .None }
+    let .Some(patch) = number(parts[2]) else { return .None }
+    .Some(Version { major, minor, patch })
+}
+
+/// The length of the `v` in front, if there is one.
+priv fn marked(tag: str) -> u64 { if tag.starts_with("v") { 1 } else { 0 } }
+
+priv fn number(text: str) -> Option<u64> {
+    if text.is_empty() || (text.len() > 1 && text.starts_with("0")) { return .None }
+    for i in 0..text.len() { let b = text.byte(i); if b < '0' || b > '9' { return .None } }
+    try std.num.parse_u64(text)
+}
+
+pub fn Version.newer(a: Version, b: Version) -> bool {
+    if a.major != b.major { a.major > b.major } else if a.minor != b.minor { a.minor > b.minor } else { a.patch > b.patch }
+}
+
+/// The highest of `all` that `policy` allows in place of `tag`, or `.None` if there is nothing newer.
+/// It is written like `tag`: with a `v` in front only if that one has it too.
+pub fn newest(policy: Policy, tag: str, all: Vec<str>) -> Option<str> {
+    let .Some(now) = Version.parse(tag) else { return .None }
+    let best = now
+    let out: Option<str> = .None
+    for other in all {
+        if marked(other) != marked(tag) { continue }
+        let .Some(v) = Version.parse(other) else { continue }
+        let allowed = match policy {
+            .Force => false
+            .Patch => v.major == now.major && v.minor == now.minor
+            .Minor => v.major == now.major
+            .Major => true
+        }
+        if allowed && v.newer(best) { best = v; out = .Some(other.clone()) }
+    }
+    out
+}

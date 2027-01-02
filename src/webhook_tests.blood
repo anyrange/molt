@@ -1,0 +1,24 @@
+namespace molt
+
+priv const SECRET: str = "0123456789abcdef"
+
+test "only a POST with the token asks for a check, and many ask for one" {
+    let asked = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move asked)
+    provide { Webhook(asked, std.Redacted.new(SECRET.clone())) } {
+        let server = http.TestServer.new()?
+        for value in ["", "Bearer", "Bearer ", "Bearer 0123456789abcde", "Bearer 0123456789abcdef0", "Basic $SECRET", SECRET.clone()] {
+            let refused = server.call(http.TestReq.post("/webhook").header("Authorization", value).body_text("{}"))
+            assert refused.status == 401 && refused.header("WWW-Authenticate") == .Some("Bearer")
+        }
+        assert server.call(http.TestReq.post("/webhook")).status == 401 && server.call(http.TestReq.get("/")).status == 401
+        assert server.call(http.TestReq.get("/webhook").header("Authorization", "Bearer $SECRET")).status == 405
+        assert server.call(http.TestReq.post("/other").header("Authorization", "Bearer $SECRET")).status == 404
+        assert !was_asked(asked)
+        // Whatever a registry says in its own words.
+        for body in ["", "{\"events\":[{\"action\":\"push\"}]}", "not json"] {
+            assert server.call(http.TestReq.post("/webhook").header("Authorization", "Bearer $SECRET").body_text(body)).status == 202
+        }
+        assert was_asked(asked) && !was_asked(asked)
+    }
+}

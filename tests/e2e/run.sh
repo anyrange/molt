@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 # Runs molt's two images in a throwaway K3s next to a registry that fails on demand, and removes it all
-# afterwards. Needs Docker, Helm, kubectl and openssl.
+# afterwards. Needs Docker, Helm, kubectl, jq and openssl.
 #
 #   tests/e2e/run.sh molt:dev molt:dev-ui          KEEP=1 leaves everything running for a look around.
+#
+# This runs the parts `updates`, `kinds` and `page` at the same time, each in a cluster of its own. A third
+# argument names a single one.
 set -euo pipefail
 
 image="${1:?usage: tests/e2e/run.sh IMAGE UI_IMAGE}"
 ui_image="${2:?usage: tests/e2e/run.sh IMAGE UI_IMAGE}"
+if [ -z "${3:-}" ]; then
+  logs="$(mktemp -d)"; failed=0
+  for part in updates kinds page; do "$0" "$1" "$2" "$part" > "$logs/$part" 2>&1 & eval "pid_$part=$!"; done
+  for part in updates kinds page; do pid="pid_$part"; wait "${!pid}" || failed=1; cat "$logs/$part"; done
+  rm -rf "$logs"; exit $failed
+fi
+part="$3"
 here="$(cd "$(dirname "$0")" && pwd)"
 id="molt-e2e-$$"
 host=registry.molt.test
@@ -50,6 +60,39 @@ at() { [ "$(revision "$1")" = "$2" ]; }
 is_at() { at "$1" "$2" || fail "$1 is at revision $(revision "$1"), not $2"; }
 has_saved() { [ -n "$(saved "$1")" ]; }
 logged() { k -n molt logs deploy/molt | grep -qF "$1"; }
+can() { k auth can-i "$@" --as=system:serviceaccount:molt:molt 2>/dev/null || true; }
+expect() { local want="$1"; shift; [ "$(can "$@")" = "$want" ] || fail "can-i $* is not $want"; }
+ui_on() { h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.enabled=true --set image.tag=ui >/dev/null; }
+password() { k -n molt get secret molt-login -o jsonpath='{.data.password}' | base64 -d; }
+
+# The workloads of every kind
+pod_of() { # NAME, without the pods of the Deployment that shares one
+  k -n kinds get pod -l "app=$1" -o json | jq -r '.items[] | select(.metadata.ownerReferences[0].kind != "ReplicaSet") | "\(.metadata.name) \(.metadata.uid)"' | sort
+}
+up() { k -n kinds rollout status "$1" --timeout=5s; }
+noted() { k -n kinds get "$1" -o jsonpath='{.metadata.annotations.molt/deployed}' | grep -q "$2"; }
+FORCED="statefulset/set statefulset/part statefulset/manual daemonset/daemon daemonset/manual-daemon"
+generation() { # KIND/NAME: how often its pods changed. That of a Deployment also counts new annotations.
+  case "$1" in
+    deployment/*) k -n kinds get "$1" -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}' ;;
+    *) k -n kinds get "$1" -o jsonpath='{.metadata.generation}' ;;
+  esac
+}
+version_in() { k -n kinds logs "$1" -c app 2>/dev/null | grep -q "BusyBox v$2"; }
+start_kinds() {
+  workload set --set kind=StatefulSet --set replicas=2
+  workload part --set kind=StatefulSet --set replicas=2 --set updateStrategy.rollingUpdate.partition=1
+  workload manual --set kind=StatefulSet --set updateStrategy.type=OnDelete
+  workload daemon --set kind=DaemonSet
+  workload manual-daemon --set kind=DaemonSet --set updateStrategy.type=OnDelete
+  # The same name as the StatefulSet's, and a tag that says a version.
+  k -n kinds create deployment set --image="$host/public/app:latest" -- sleep 100000 >/dev/null
+  workload versions --set image="$host/private/versions:1.0.0" --set pull=IfNotPresent --set policy=minor --set pullSecrets='{pull}' --set init=true --set sidecar="$host/public/app:latest"
+}
+wait_kinds() {
+  for w in statefulset/set statefulset/part daemonset/daemon deployment/versions; do until_ok 60 up "$w"; done
+  until_ok 45 k -n kinds wait pod --all --for=condition=Ready --timeout=5s
+}
 
 say "Certificates"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=molt test CA" -keyout "$work/ca.key" -out "$work/ca.crt" \
@@ -75,7 +118,9 @@ docker run -d --name "$id-k3s" --privileged --network "$id" -p 127.0.0.1::6443 -
 port="$(docker port "$id-plain" 5000 | sed 's/.*://')"
 until_ok 20 curl -fs "http://localhost:$port/v2/"
 for version in 1.36 1.37; do copy "mirror.gcr.io/library/busybox:$version" "busybox:$version"; done
-for repo in private/app public/app basic/app; do push 1.36 "$repo"; done
+for repo in private/app public/app basic/app kinds/app; do push 1.36 "$repo"; done
+version() { copy "localhost:$port/busybox:$1" "private/versions:$2"; } # BUSYBOX_VERSION TAG
+version 1.36 1.0.0
 
 # The image under test, plus the test's certificate authority.
 docker create --name "$id-copy" "$image" >/dev/null
@@ -97,25 +142,37 @@ k -n kube-system create configmap coredns-custom --from-file="$work/molt.server"
 until_ok 30 k -n kube-system get deploy coredns
 k -n kube-system rollout restart deploy coredns >/dev/null
 
-say "Apps: two kinds of private registry, a public one, one that is off, one outside molt's namespaces"
-for ns in private public basic off outside; do k create namespace "$ns" >/dev/null; done
+say "Apps: two kinds of private registry, a public one, one that is off, one outside molt's namespaces, and all kinds of workloads"
+for ns in private public basic off outside kinds; do k create namespace "$ns" >/dev/null; done
 k -n private create secret docker-registry pull --docker-server="$host" --docker-username=user --docker-password=secret >/dev/null
+k -n kinds create secret docker-registry pull --docker-server="$host" --docker-username=user --docker-password=secret >/dev/null
 k -n basic create secret docker-registry pull --docker-server="https://$host:5443" --docker-username=user --docker-password=secret >/dev/null
 k -n private create secret generic other --from-literal=a=b >/dev/null
 app() { h upgrade --install app "$here/app" -n "$@" >/dev/null; }
+workload() { h upgrade --install "$1" "$here/app" -n kinds --set image="$host/kinds/app:latest" "${@:2}" >/dev/null; } # NAME OPTIONS...
 app private --set image="$host/private/app:latest" --set pullSecrets='{pull}'
 app basic --set image="$host:5443/basic/app:latest" --set pullSecrets='{pull}'
 app public --set image="$host/public/app:latest"
 app off --set image="$host/public/app:latest" --set policy=
 app outside --set image="$host/public/app:latest"
+if [ "$part" != updates ]; then start_kinds; fi
 for ns in private public basic off outside; do until_ok 45 runs "$ns" 1.36; done
+if [ "$part" != updates ]; then wait_kinds; fi
 
 say "molt saves the digests it finds, without a rollout"
 h install molt "$here/../../chart" -n molt --create-namespace --set image.repository="docker.io/library/$id" --set image.tag=latest \
   --set interval=$interval --set 'namespaces[0].name=private,namespaces[0].pullSecrets={pull}' \
-  --set 'namespaces[1].name=basic,namespaces[1].pullSecrets={pull}' --set 'namespaces[2].name=public' --set 'namespaces[3].name=off' >/dev/null
+  --set 'namespaces[1].name=basic,namespaces[1].pullSecrets={pull}' --set 'namespaces[2].name=public' --set 'namespaces[3].name=off' --set 'namespaces[4].name=kinds,namespaces[4].pullSecrets={pull}' >/dev/null
 for ns in private basic public; do until_ok 45 has_saved "$ns"; is_at "$ns" 1; done
-k -n molt logs deploy/molt
+if [ "$part" != updates ]; then
+  for w in $FORCED; do until_ok 45 noted "$w" "kinds/app:latest@sha256"; done
+  until_ok 45 noted deployment/versions "private/versions:1.0.0@sha256"
+  polls 2
+  for w in $FORCED deployment/versions; do [ "$(generation "$w")" = 1 ] || fail "$w was rolled out"; done
+  k -n molt logs deploy/molt
+fi
+
+if [ "$part" = updates ]; then
 
 say "A push rolls out once, with the new image"
 for repo in private/app public/app basic/app; do push 1.37 "$repo"; done
@@ -158,13 +215,82 @@ say "molt left the others alone"
 for ns in off outside; do is_at "$ns" 1; [ -z "$(saved "$ns")" ] || fail "$ns was touched"; done
 
 say "Permissions"
-can() { k auth can-i "$@" --as=system:serviceaccount:molt:molt 2>/dev/null || true; }
-expect() { local want="$1"; shift; [ "$(can "$@")" = "$want" ] || fail "can-i $* is not $want"; }
 expect yes list deployments.apps -n private
 expect yes patch deployments.apps -n private
+for kind in statefulsets daemonsets; do expect yes list "$kind.apps" -n private; expect yes patch "$kind.apps" -n private; done
 expect yes get secret/pull -n private
 for no in "get secret/other -n private" "list secrets -n private" "get secret/pull -n public" "delete deployments.apps -n private" \
-  "create deployments.apps -n private" "list deployments.apps -n outside" "patch deployments.apps -n molt" "get secrets -A" "list pods -n private" "list services -n private" "list ingresses.networking.k8s.io -n private"; do expect no $no; done
+  "create deployments.apps -n private" "list deployments.apps -n outside" "patch deployments.apps -n molt" "get secrets -A" "list pods -n private" "list services -n private" "list ingresses.networking.k8s.io -n private" "delete statefulsets.apps -n private" "list controllerrevisions.apps -n private"; do expect no $no; done
+
+elif [ "$part" = kinds ]; then
+
+say "StatefulSets and DaemonSets roll out as their strategy says"
+for w in set part manual daemon manual-daemon; do pod_of "$w" > "$work/$w.before"; done
+push 1.37 kinds/app
+for w in $FORCED; do until_ok 45 eval "[ \"\$(generation $w)\" = 2 ]"; done
+for pod in set-0 set-1 part-1; do until_ok 60 version_in "$pod" 1.37; done
+until_ok 60 up daemonset/daemon
+polls 2
+for w in $FORCED; do [ "$(generation "$w")" = 2 ] || fail "$w rolled out more than once"; done
+for w in manual manual-daemon; do [ "$(pod_of "$w")" = "$(cat "$work/$w.before")" ] || fail "$w lost a pod that OnDelete keeps"; done
+[ "$(pod_of part | head -1)" = "$(head -1 "$work/part.before")" ] || fail "the partition didn't keep part-0"
+for w in set daemon; do ! pod_of "$w" | grep -qFf "$work/$w.before" || fail "$w kept an old pod"; done
+k -n kinds delete pod manual-0 --wait >/dev/null
+until_ok 45 version_in manual-0 1.37
+
+say "A policy moves to the newest version that it allows, and changes nothing else"
+image_of() { k -n kinds get deployment versions -o jsonpath="{.spec.template.spec.$1}"; }
+before="$(k -n kinds get deployment versions -o json | jq -S '.spec | del(.template.metadata.annotations)')"
+version 1.37 2.0.0; version 1.37 1.11.0-rc.1; version 1.37 1.11.0-alpine; version 1.37 1.9.0; version 1.37 1.10.0
+until_ok 45 eval "[ \"\$(image_of 'containers[1].image')\" = $host/private/versions:1.10.0 ]"
+until_ok 60 up deployment/versions
+polls 2
+after="$(k -n kinds get deployment versions -o json | jq -S '.spec | del(.template.metadata.annotations)')"
+[ "$after" = "$(sed 's#private/versions:1.0.0#private/versions:1.10.0#' <<<"$before")" ] || { diff <(echo "$before") <(echo "$after") || true; fail "something else changed"; }
+[ "$(image_of 'initContainers[0].image')" = "$host/private/versions:1.10.0" ] || fail "the init container has another version"
+noted deployment/versions "$host/private/versions:1.10.0@sha256:[0-9a-f]*$" || fail "the version isn't saved"
+k -n molt logs deploy/molt | grep "kinds/"
+[ "$(generation deployment/set)" = 1 ] && ! noted deployment/set . || fail "the other one with the same name was touched"
+
+say "A restart of molt changes none of them"
+k -n molt delete pod --all --wait >/dev/null
+k -n molt rollout status deploy/molt --timeout=60s >/dev/null
+polls 3
+for w in $FORCED deployment/versions; do [ "$(generation "$w")" = 2 ] || fail "$w was rolled out"; done
+
+else
+
+say "The webhook makes molt look at once, but only with its token"
+! k -n molt get service,secret -o name | grep -v helm || fail "there is a Service or a Secret"
+! h upgrade molt "$here/../../chart" -n molt --reuse-values --set webhook.enabled=true >/dev/null 2>&1 || fail "the webhook needs no secret"
+token="$(openssl rand -hex 24)"
+k -n molt create secret generic hook --from-literal=token="$token" >/dev/null
+h upgrade molt "$here/../../chart" -n molt --reuse-values --set webhook.enabled=true,webhook.existingSecret=hook --set interval=3600 >/dev/null
+k -n molt rollout status deploy/molt --timeout=60s >/dev/null
+until_ok 15 logged "the webhook is on port 8081"
+k -n molt get service -o name | grep -qx service/molt-webhook || fail "the webhook has no Service"
+hook() { # TOKEN: through the Service, from another pod
+  k -n public exec deploy/app -- sh -c "wget -S -O /dev/null -T 5 --header 'Authorization: Bearer $1' --post-data '{}' http://molt-webhook.molt.svc:8081/webhook 2>&1" | sed -n 's/.*HTTP\/1.1 \([0-9]*\).*/\1/p' | tail -1
+}
+sleep 2 # The poll at the start is over.
+was="$(revision public)"
+push 1.37 public/app
+sleep 5
+[ "$(hook wrong)" = 401 ] || fail "a wrong token is fine"
+sleep 2
+is_at public "$was"
+[ "$(hook "$token")" = 202 ] || fail "the token is refused"
+until_ok 10 at public $((was + 1))
+until_ok 45 runs public 1.37
+logged "the webhook asked for a check" || fail "the log says nothing"
+! k -n molt logs deploy/molt | grep -qF "$token" || fail "the log has the token"
+push 1.36 public/app
+sleep 2
+[ "$(hook "$token")" = 202 ] || fail "the token is refused"
+until_ok 45 at public $((was + 2))
+until_ok 45 runs public 1.36
+h upgrade molt "$here/../../chart" -n molt --reuse-values --set interval=$interval >/dev/null
+k -n molt rollout status deploy/molt --timeout=60s >/dev/null
 
 say "Without the page there is no port, and with it only for this machine"
 page=""
@@ -176,11 +302,8 @@ forward() { # Sets `page` to where the running molt pod's port is on this machin
 }
 forward
 ! curl -fs -m 5 "$page/" >/dev/null || fail "something answers"
-! k -n molt get service,secret -o name | grep -v helm || fail "there is a Service or a Secret"
 ! docker run --rm -e MOLT_UI_PORT=8080 "$image" > "$work/plain.log" 2>&1 || fail "molt without the page doesn't mind being asked for it"
 grep -q "comes without the page" "$work/plain.log" || fail "it doesn't say why"
-ui_on() { h upgrade molt "$here/../../chart" -n molt --reuse-values --set ui.enabled=true --set image.tag=ui >/dev/null; }
-password() { k -n molt get secret molt-login -o jsonpath='{.data.password}' | base64 -d; }
 ui_on
 k -n molt rollout status deploy/molt --timeout=60s >/dev/null
 forward
@@ -230,6 +353,9 @@ until_ok 15 answers 401
 [ "$(log_in "$secret")" = 303 ] || fail "the password is refused"
 
 say "The page shows a rollout and a registry error while they happen"
+push 1.37 kinds/app
+for pod in set-0 set-1 part-1; do until_ok 60 version_in "$pod" 1.37; done
+until_ok 60 up daemonset/daemon
 curl -sN -b "$work/cookies" "$page/live" > "$work/live" &
 shown() { grep -q "$1" "$work/live"; }
 until_ok 15 shown '"loaded":true'
@@ -238,13 +364,21 @@ shown '"services":\[{"name":"app","reach":"ClusterIP","ports":\[80\]' || fail "t
 shown '"ways":\[{"host":"app.example","path":"/","service":"app"}\]' || fail "the page has no Ingress"
 before="$(saved public)"
 push 1.37 public/app
-until_ok 45 at public 5
+until_ok 45 at public 4
 until_ok 45 runs public 1.37
 new="$(saved public)"; new="${new#*@}"
 [ "$before" != "$(saved public)" ] || fail "the saved digest is the same"
-until_ok 15 shown "\"revision\":5,\"at\":[0-9]*,\"by_molt\":true,\"images\":\[{\"image\":\"$host/public/app:latest\",\"digest\":\"$new\""
+until_ok 15 shown "\"revision\":4,\"at\":[0-9]*,\"by_molt\":true,\"images\":\[{\"image\":\"$host/public/app:latest\",\"digest\":\"$new\""
 # What the new pod says that it runs, and not only what molt asked for.
 until_ok 15 shown "\"digest\":\"$new\",\"status\":\"Running\""
+shown '"kind":"StatefulSet","name":"part","policy":"force"' || fail "the page has no StatefulSet"
+until_ok 15 shown '"ready":2,"wanted":2,[^}]*"held":1,"hold":"partition 1"' || fail "the page doesn't say what the partition keeps"
+shown '"kind":"DaemonSet","name":"manual-daemon"' || fail "the page has no DaemonSet"
+real_pods() { for w in set part manual daemon manual-daemon versions; do k -n kinds get pod -l "app=$w" -o json; done | jq -r '.items[] | select(.metadata.ownerReferences[0].name | startswith("set-") | not) | .metadata.name' | sort; }
+page_pods() { grep '"loaded":true' "$work/live" | tail -1 | sed 's/^data: //' | jq -r '.apps[] | select(.space == "kinds") | .rollouts[].pods[].name' | sort; }
+all_pods() { [ "$(real_pods | grep -c .)" = 8 ] && [ "$(real_pods)" = "$(page_pods)" ]; }
+until_ok 15 all_pods
+[ "$(hook "$token")" = 202 ] || fail "there is no webhook next to the page"
 [ "$(code "$page/apps/public/app/app")" = 200 ] || fail "a box of the tree has no page"
 mode error
 until_ok 45 shown "manifests/latest: HTTP 503"
@@ -258,4 +392,6 @@ pod="$(k -n molt get pod -o name)"
 start=$SECONDS; k -n molt delete "$pod" --wait >/dev/null
 [ $((SECONDS - start)) -lt 10 ] || fail "took $((SECONDS - start)) s"
 
-say "Passed"
+fi
+
+say "Passed: $part"

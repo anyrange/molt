@@ -49,9 +49,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(401, [("WWW-Authenticate", challenge)])
         upstream = http.client.HTTPConnection("plain", 5000)
         accept = ", ".join(self.headers.get_all("Accept", []))
-        upstream.request(self.command, self.path, headers={"Accept": accept} if accept else {})
+        # Only two tags at a time, as some registries give fewer than they are asked for.
+        upstream.request(self.command, self.path.replace("n=1000", "n=2"), headers={"Accept": accept} if accept else {})
         answer = upstream.getresponse()
-        keep = {"content-type", "docker-content-digest"} - ({"docker-content-digest"} if mode == "nodigest" else set())
+        keep = {"content-type", "link", "docker-content-digest"} - ({"docker-content-digest"} if mode == "nodigest" else set())
         headers = [(k, v) for k, v in answer.getheaders() if k.lower() in keep]
         if self.command == "HEAD":
             self.send_response(answer.status)

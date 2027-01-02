@@ -1,4 +1,4 @@
-/// The page of one Deployment: what runs, what belongs to it, what ran before, and the details of one
+/// The page of one workload: what runs, what belongs to it, what ran before, and the details of one
 /// part, with what is wrong there.
 namespace molt.ui
 
@@ -8,10 +8,10 @@ priv fn details_id() -> web.Id { drawer_id().child("details") }
 priv fn draw_one(s: State, space: str, name: str, item: str, mut v: web.View<Msg>) {
     let b = s.board
     let found: Option<App> = .None
-    for a in b.apps { if a.space == space && a.name == name { found = .Some(a.clone()) } }
+    for a in b.apps { if a.space == space && a.id() == name { found = .Some(a.clone()) } }
     v.header(class: "top") { v =>
         draw_trail(space, mut v)
-        v.el("h1", key: "heading", tab: .Skip) { v => v.text(name) }
+        v.el("h1", key: "heading", tab: .Skip) { v => v.text(plain(name)) }
     }
     if found is .Some(a) {
         v.div(class: "body one") { v =>
@@ -27,7 +27,7 @@ priv fn draw_one(s: State, space: str, name: str, item: str, mut v: web.View<Msg
         draw_lost(s.link, mut v)
         if !b.loaded { draw_loading(mut v); return }
         v.div(class: "empty") { v =>
-            v.h2 { v => v.text("molt follows no Deployment with this name") }
+            v.h2 { v => v.text("molt follows nothing with this name") }
             v.p { v => v.text("It may be gone from $space, or no longer have the molt/policy annotation.") }
         }
     }
@@ -43,11 +43,12 @@ priv fn draw_active(s: State, a: App, mut v: web.View<Msg>) {
             if !a.rollouts.is_empty() { v.p(class: "soft") { v => v.text("Revision ${a.rollouts[0].revision}") } }
         }
         v.dl { v =>
-            fact("Health", mut v) { v => draw_health(a.health, mut v); if pod_trouble(a) is .Some(_) { draw_why(a, "Why the Deployment is unhealthy", mut v) } }
+            fact("Health", mut v) { v => draw_health(a.health, mut v); if pod_trouble(a) is .Some(_) { draw_why(a, "Why the ${a.kind} is unhealthy", mut v) } }
             fact("Pods", mut v) { v =>
                 if a.wanted == 0 { v.text("None"); return }
                 v.text("${a.ready} of ${a.wanted} ready")
                 if a.health == .Rolling && !a.rollouts.is_empty() { v.text(", ${ready_in(a.rollouts[0])} replaced") }
+                else if a.held > 0 { v.text(", ${a.held} old") }
             }
             fact("Image status", mut v) { v => draw_tag(tag_of(a), mut v); if !a.problem.is_empty() { draw_why(a, "Why molt can't check the image", mut v) } }
             fact(if a.images.len() == 1 { "Image" } else { "Images" }, mut v) { v =>
@@ -66,7 +67,7 @@ priv fn draw_active(s: State, a: App, mut v: web.View<Msg>) {
     }
 }
 priv fn draw_why(a: App, label: str, mut v: web.View<Msg>) {
-    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: DETAILS.clone() }, class: "why", label: label) { v => v.text("Why?") }
+    v.link_to(Route.Item { space: a.space.clone(), name: a.id(), item: DETAILS.clone() }, class: "why", label: label) { v => v.text("Why?") }
 }
 
 /// A line for each rollout, which opens its details.
@@ -78,7 +79,7 @@ priv fn draw_rollouts(s: State, a: App, mut v: web.View<Msg>) {
             v.each(a.rollouts, { r => r.set.clone() }) { r, v =>
                 v.li { v =>
                     v.p { v =>
-                        v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: r.set.clone() }) { v => v.text("Revision ${r.revision}") }
+                        v.link_to(Route.Item { space: a.space.clone(), name: a.id(), item: r.set.clone() }) { v => v.text("Revision ${r.revision}") }
                     }
                     v.p(class: "what") { v =>
                         for i in r.images { v.code { v => v.text(if i.digest.is_empty() { short_image(i.image) } else { short(i.digest) }) } }
@@ -86,7 +87,7 @@ priv fn draw_rollouts(s: State, a: App, mut v: web.View<Msg>) {
                     v.p(class: "soft") { v => v.text(r.cause()) }
                     v.p { v =>
                         if r.set == a.rollouts[0].set { draw_status(r.health().class(), r.health().icon(), if r.health() == .Ready { "Active" } else { r.health().label() }, mut v) }
-                        else { v.span(class: "soft") { v => v.text(if r.pods.is_empty() { "Replaced" } else { "Being replaced" }) } }
+                        else { v.span(class: "soft") { v => v.text(leaving(a, r)) } }
                     }
                     draw_time(r.at, s.board.now, mut v)
                 }
@@ -102,7 +103,7 @@ priv fn draw_troubles(s: State, a: App, mut v: web.View<Msg>) {
             if t.pod.is_empty() { return }
             v.p(class: "soft") { v =>
                 v.text("In ")
-                v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: t.pod.clone() }) { v => v.text(t.pod) }
+                v.link_to(Route.Item { space: a.space.clone(), name: a.id(), item: t.pod.clone() }) { v => v.text(t.pod) }
                 v.text(". To look closer, run:")
             }
             draw_command(s, t.command, mut v)
@@ -153,7 +154,7 @@ priv fn draw_tree(s: State, a: App, item: str, mut v: web.View<Msg>) {
                     v.ul(role: "list") { v =>
                         for e in a.entries { let key = entry_item(e); v.li(key: key) { v => draw_entry_node(a, item, e, mut v) } }
                         for x in a.services { let key = service_item(x.name); v.li(key: key) { v => draw_service_node(a, item, x, mut v) } }
-                        v.li(key: DETAILS) { v => draw_deployment_node(a, item, mut v); draw_sets(s, a, item, mut v) }
+                        v.li(key: DETAILS) { v => draw_workload_node(a, item, mut v); draw_sets(s, a, item, mut v) }
                     }
                 }
             }
@@ -186,7 +187,7 @@ priv fn draw_picked(s: State, a: App, item: str, mut v: web.View<Msg>) {
     v.ul(role: "list") { v =>
         if chosen(s.parts, .None, .Entry) { for e in a.entries { let key = entry_item(e); v.li(key: key) { v => draw_entry_node(a, item, e, mut v) } } }
         if chosen(s.parts, .None, .Service) { for x in a.services { let key = service_item(x.name); v.li(key: key) { v => draw_service_node(a, item, x, mut v) } } }
-        if chosen(s.parts, .Some(a.health), .Deployment) { v.li(key: DETAILS) { v => draw_deployment_node(a, item, mut v) } }
+        if chosen(s.parts, .Some(a.health), .Workload) { v.li(key: DETAILS) { v => draw_workload_node(a, item, mut v) } }
         for r in sets {
             if chosen(s.parts, .Some(r.health()), .Set) { v.li(key: r.set) { v => draw_set_node(a, item, sets, r, mut v) } }
             for pod in r.pods { if chosen(s.parts, .Some(pod.health()), .Pod) { v.li(key: pod.name) { v => draw_pod_node(a, item, pod, s.board.now, mut v) } } }
@@ -198,9 +199,9 @@ priv fn draw_picked(s: State, a: App, item: str, mut v: web.View<Msg>) {
 priv fn draw_state(a: App, mut v: web.View<Msg>) {
     v.span(class: "marks") { v => draw_mark(a.health.icon(), a.health.label(), mut v); draw_mark(tag_of(a).icon(), tag_of(a).label(), mut v) }
 }
-priv fn draw_deployment_node(a: App, item: str, mut v: web.View<Msg>) {
+priv fn draw_workload_node(a: App, item: str, mut v: web.View<Msg>) {
     draw_node(a, item, DETAILS, a.name, mut v) { v =>
-        draw_kind(DEPLOY, "deploy", mut v)
+        draw_kind(DEPLOY, a.short_kind(), mut v)
         draw_name(a.name, mut v)
         draw_state(a, mut v)
         draw_badge("${a.ready} of ${a.wanted}", mut v)
@@ -236,11 +237,11 @@ priv fn draw_set_node(a: App, item: str, sets: Vec<Rollout>, r: Rollout, mut v: 
     // An empty skin, once something new came out of it.
     if r.set != sets[0].set { v.class("shed") }
     draw_node(a, item, r.set, r.set, mut v) { v =>
-        draw_kind(SET, "rs", mut v)
+        draw_kind(SET, if a.kind == "Deployment" { "rs" } else { "rev" }, mut v)
         draw_name(r.set, mut v)
         v.span(class: "marks") { v =>
             draw_mark(r.health().icon(), r.health().label(), mut v)
-            if sets.len() > 1 { v.span { v => v.text(if r.set == sets[0].set { "New" } else { "Being replaced" }) } }
+            if sets.len() > 1 { v.span { v => v.text(if r.set == sets[0].set { "New" } else { leaving(a, r) }) } }
         }
         draw_badge("Revision ${r.revision}", mut v)
     }
@@ -272,7 +273,7 @@ pub fn few(r: Rollout, item: str) -> Vec<Pod> {
 priv fn draw_more(a: App, r: Rollout, some: Vec<Pod>, mut v: web.View<Msg>) {
     let rest = [p.clone() for p in r.pods if ![q.name.clone() for q in some].contains(p.name)]
     let ready = [1u64 for p in rest if p.ready].len()
-    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: r.set.clone() }, class: "node") { v =>
+    v.link_to(Route.Item { space: a.space.clone(), name: a.id(), item: r.set.clone() }, class: "node") { v =>
         draw_kind(POD, "pods", mut v)
         v.span(class: "name") { v => v.text("${rest.len()} ${if some.is_empty() { "pods" } else { "more pods" }}") }
         v.span(class: "marks") { v =>
@@ -284,7 +285,7 @@ priv fn draw_more(a: App, r: Rollout, some: Vec<Pod>, mut v: web.View<Msg>) {
 }
 
 priv fn draw_node(a: App, item: str, part: str, title: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
-    v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: part.clone() }, class: "node", title: title) { v =>
+    v.link_to(Route.Item { space: a.space.clone(), name: a.id(), item: part.clone() }, class: "node", title: title) { v =>
         if part == item { v.aria(.Current("true")) }
         body(mut v)
     }
@@ -301,7 +302,7 @@ priv fn draw_drawer(s: State, a: App, mut v: web.View<Msg>) {
     let now = s.board.now
     v.el("dialog", key: "drawer", class: "drawer", label: "Details") { v =>
         v.div(class: "sheet") { v =>
-            if item == DETAILS { draw_deployment(s, a, mut v); return }
+            if item == DETAILS { draw_workload(s, a, mut v); return }
             for x in a.services { if service_item(x.name) == item { draw_service(a, x, now, mut v); return } }
             for e in a.entries { if entry_item(e) == item { draw_entry(a, e, now, mut v); return } }
             for r in a.rollouts {
@@ -311,7 +312,7 @@ priv fn draw_drawer(s: State, a: App, mut v: web.View<Msg>) {
                     v.dl { v =>
                         fact("Cause", mut v) { v => v.text(r.cause()) }
                         fact("Rolled out", mut v) { v => draw_time(r.at, now, mut v) }
-                        fact("ReplicaSet", mut v) { v => v.code { v => v.text(r.set) } }
+                        fact(a.set_kind(), mut v) { v => v.code { v => v.text(r.set) } }
                     }
                     draw_change(a, r, mut v)
                     v.h3 { v => v.text("Images") }
@@ -322,7 +323,7 @@ priv fn draw_drawer(s: State, a: App, mut v: web.View<Msg>) {
                         v.each(r.pods, { p => p.name.clone() }) { p, v =>
                             v.li { v =>
                                 draw_icon(p.health().icon(), mut v)
-                                v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: p.name.clone() }) { v => v.text(p.name) }
+                                v.link_to(Route.Item { space: a.space.clone(), name: a.id(), item: p.name.clone() }) { v => v.text(p.name) }
                                 v.span(class: "soft") { v => v.text(p.says()) }
                             }
                         }
@@ -337,7 +338,7 @@ priv fn draw_drawer(s: State, a: App, mut v: web.View<Msg>) {
         }
         // A click next to it closes it. The keyboard has Escape and the button for that.
         // It comes last, so that the focus starts in the sheet.
-        v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }, class: "outside", tab: .Skip) { v => v.attr("aria-hidden", "true") }
+        v.link_to(Route.One { space: a.space.clone(), name: a.id() }, class: "outside", tab: .Skip) { v => v.attr("aria-hidden", "true") }
     }
 }
 
@@ -350,7 +351,7 @@ priv fn draw_pod(s: State, a: App, r: Rollout, p: Pod, mut v: web.View<Msg>) {
         v.div(key: "trouble", class: "trouble") { v => v.p { v => v.text(t.text) }; draw_command(s, t.command, mut v) }
     }
     v.dl { v =>
-        fact("Revision", mut v) { v => v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: r.set.clone() }) { v => v.text("${r.revision}") } }
+        fact("Revision", mut v) { v => v.link_to(Route.Item { space: a.space.clone(), name: a.id(), item: r.set.clone() }) { v => v.text("${r.revision}") } }
         fact("Created", mut v) { v => draw_time(p.at, s.board.now, mut v) }
         fact("Node", mut v) { v => v.text(if p.node.is_empty() { "None yet" } else { p.node.clone() }) }
         fact("Restarts", mut v) { v => v.text("${p.restarts}") }
@@ -367,17 +368,19 @@ priv fn draw_pod(s: State, a: App, r: Rollout, p: Pod, mut v: web.View<Msg>) {
 priv fn draw_head(a: App, what: str, name: str, mut v: web.View<Msg>) {
     v.div(class: "head") { v =>
         v.p(class: "soft") { v => v.text(what) }
-        v.link_to(Route.One { space: a.space.clone(), name: a.name.clone() }, class: "close", label: "Close details") { v => draw_icon(CLOSE, mut v) }
+        v.link_to(Route.One { space: a.space.clone(), name: a.id() }, class: "close", label: "Close details") { v => draw_icon(CLOSE, mut v) }
         v.el("h2", key: "details", tab: .Skip) { v => v.text(name) }
     }
 }
 
-priv fn draw_deployment(s: State, a: App, mut v: web.View<Msg>) {
-    draw_head(a, "Deployment", a.name, mut v)
+priv fn draw_workload(s: State, a: App, mut v: web.View<Msg>) {
+    draw_head(a, a.kind, a.name, mut v)
     draw_health(a.health, mut v)
     draw_troubles(s, a, mut v)
     v.dl { v =>
         fact("Pods", mut v) { v => v.text(if a.wanted == 0 { "None" } else { "${a.ready} of ${a.wanted} ready" }) }
+        if a.held > 0 { fact("Old pods", mut v) { v => v.text("${count(a.held, "pod")} kept by ${a.hold}, which molt leaves alone") } }
+        fact("Policy", mut v) { v => v.text(a.policy) }
         fact("Namespace", mut v) { v => v.text(a.space) }
         fact("Registry", mut v) { v => if a.checked == 0 { v.text("First check soon") } else { v.text(if a.problem.is_empty() { "Checked " } else { "Last tried " }); draw_time(a.checked, s.board.now, mut v) } }
     }
@@ -404,7 +407,7 @@ priv fn draw_entry(a: App, e: Entry, now: i64, mut v: web.View<Msg>) {
             v.li { v =>
                 v.code { v => v.text("${if w.host.is_empty() { "*" } else { w.host.clone() }}${w.path}") }
                 draw_icon(ARROW, mut v)
-                v.link_to(Route.Item { space: a.space.clone(), name: a.name.clone(), item: service_item(w.service) }) { v => v.text(w.service) }
+                v.link_to(Route.Item { space: a.space.clone(), name: a.id(), item: service_item(w.service) }) { v => v.text(w.service) }
             }
         }
     }

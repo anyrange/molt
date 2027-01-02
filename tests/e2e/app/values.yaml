@@ -1,6 +1,13 @@
+kind: Deployment
 image: ""
 policy: force
+pull: Always
 pullSecrets: []
 replicas: 1
+# For a StatefulSet or DaemonSet.
+updateStrategy: {}
+# Whether there is an init container with the same image, and the image of another container.
+init: false
+sidecar: ""
 # Changes the pods, as an ordinary deploy does.
 note: one

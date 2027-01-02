@@ -306,3 +306,23 @@ test "the tab says first what the page is about" {
     assert title(.One { space: "shop", name: "web" }) == "web - Molt" && title(.Item { space: "shop", name: "web", item: DETAILS }) == "web - Molt"
     assert title(.Item { space: "shop", name: "web", item: "web-1-a" }) == "web-1-a - web - Molt" && title(.Item { space: "shop", name: "web", item: service_item("front") }) == "front - web - Molt"
 }
+
+test "a StatefulSet and a Deployment of the same name have pages of their own" {
+    let b = board("db")
+    let sts = App { space: "s", kind: "StatefulSet", name: "db", policy: "minor", wanted: 3, ready: 3, held: 1, hold: "partition 1", checked: 50 }
+    sts.rollouts = [Rollout { set: "db-b", revision: 2, pods: [Pod { name: "db-2", status: "Running", ready: true }] }, Rollout { set: "db-a", revision: 1, pods: [Pod { name: "db-0", status: "Running", ready: true }] }]
+    b.apps.push(sts)
+    let t = web.TestApp.new(app(), Props { board: b })?
+    assert t.render_html().contains("/apps/s/db\"") && t.render_html().contains("StatefulSet")
+    t.emit_route("/apps/s/statefulset~db")
+    let html = t.render_html()
+    assert html.contains(">db</h1>") && html.contains("3 of 3 ready, 1 old") && html.contains("Kept by partition 1") && !html.contains("Being replaced")
+    assert html.contains("ControllerRevisions") && !html.contains("ReplicaSet")
+    t.emit_route("/apps/s/statefulset~db/details")
+    assert t.render_html().contains("minor") && t.render_html().contains("which molt leaves alone")
+    t.emit_route("/apps/s/statefulset~db/db-a")
+    assert t.render_html().contains("Close details") && t.render_html().contains("ControllerRevision")
+    assert title(.One { space: "s", name: "statefulset~db" }) == "db - Molt" && title(.Item { space: "s", name: "statefulset~db", item: "db-0" }) == "db-0 - db - Molt"
+    t.emit_route("/apps/s/db")
+    assert !t.render_html().contains("db-2")
+}

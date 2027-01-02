@@ -19,7 +19,7 @@ interval: 60
 # A read-only page that shows what molt follows and what it rolled out. Without a `host`, it only
 # answers connections that come through Kubernetes itself:
 #   kubectl -n molt port-forward svc/molt 8080
-# With this on, molt can also list ReplicaSets, pods, Services, Ingresses and HTTPRoutes in the
+# With this on, molt can also list ReplicaSets, ControllerRevisions, pods, Services, Ingresses and HTTPRoutes in the
 # namespaces above.
 ui:
   enabled: false
@@ -36,6 +36,15 @@ ui:
     annotations: {}
     # A TLS secret in molt's own namespace, if the Ingress controller has no certificate by itself.
     tlsSecret: ""
+
+# Lets a registry or a CI job tell molt that it pushed something, so that molt looks right away and not
+# only at the next poll. This opens port 8081 to the cluster, as the Service <release>-webhook. Anything
+# from outside needs an Ingress of your own, with HTTPS.
+webhook:
+  enabled: false
+  # Required with `enabled`: a secret in molt's own namespace with the key `token`, of 16 characters or
+  # more. Requests need the header `Authorization: Bearer <token>`.
+  existingSecret: ""
 
 resources:
   requests:

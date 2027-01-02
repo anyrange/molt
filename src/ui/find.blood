@@ -1,7 +1,7 @@
-/// What a board means for the people who look at it: what to show, how each Deployment does, and why.
+/// What a board means for the people who look at it: what to show, how each workload does, and why.
 namespace molt.ui
 
-/// How the last check of a Deployment's images went.
+/// How the last check of a workload's images went.
 @derive(Copy, Eq, Show, web.Wire)
 pub enum Tag { Current, Failed, Unchecked }
 
@@ -9,9 +9,9 @@ pub fn tag_of(a: App) -> Tag {
     if !a.problem.is_empty() { .Failed } else if a.checked == 0 { .Unchecked } else { .Current }
 }
 
-/// What the tree of a Deployment is made of.
+/// What the tree of a workload is made of.
 @derive(Copy, Eq, Show, web.Wire)
-pub enum Kind { Entry, Service, Deployment, Set, Pod }
+pub enum Kind { Entry, Service, Workload, Set, Pod }
 
 /// A ticked filter. The list and the tree have those that fit them.
 @derive(Eq, Show, web.Wire)
@@ -35,7 +35,7 @@ priv fn passes(picks: Vec<Pick>, fit: (Pick) -> bool) -> bool {
 
 pub fn shown(a: App, picks: Vec<Pick>, query: str) -> bool {
     if !passes(picks, { p => fits(a, p) }) { return false }
-    let text = "${a.space}/${a.name}"
+    let text = "${a.space}/${a.name} ${a.kind}"
     for i in a.images { text.push(" ${i.image}") }
     std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(query.trim()))
 }
@@ -65,7 +65,7 @@ pub fn running(a: App) -> Vec<Rollout> {
 }
 /// How many parts of a tree fit the picks.
 pub fn count_parts(a: App, picks: Vec<Pick>) -> u64 {
-    let n: u64 = if chosen(picks, .Some(a.health), .Deployment) { 1 } else { 0 }
+    let n: u64 = if chosen(picks, .Some(a.health), .Workload) { 1 } else { 0 }
     if chosen(picks, .None, .Entry) { n += a.entries.len() }
     if chosen(picks, .None, .Service) { n += a.services.len() }
     for r in running(a) {
@@ -86,7 +86,7 @@ pub struct Trouble {
     pub command: str = ""
 }
 
-/// Why the pods of a Deployment are unhealthy.
+/// Why the pods of a workload are unhealthy.
 pub fn pod_trouble(a: App) -> Option<Trouble> {
     if a.health != .Failing { return .None }
     // The newest ones first. A pod that only starts slowly matters less than one that can't start.
@@ -127,7 +127,9 @@ pub fn check_trouble(a: App) -> Option<str> {
     let p = a.problem
     if p.is_empty() { return .None }
     .Some(
-        if p.starts_with("secret ") { "molt can't read the pull secret." }
+        if p.starts_with("no image to follow") { "molt finds no image to follow." }
+        else if p.starts_with("unknown policy") { "molt doesn't know this update policy." }
+        else if p.starts_with("secret ") { "molt can't read the pull secret." }
         else if p.contains("HTTP 401") || p.contains("HTTP 403") { "The registry refused molt's login." }
         else if p.contains("HTTP 404") { "The registry has no such image or tag." }
         else if p.contains("HTTP 429") { "The registry limits how often molt can ask." }
@@ -139,7 +141,7 @@ pub fn check_trouble(a: App) -> Option<str> {
 /// Why molt can't read a namespace, and what helps.
 pub fn blocked_text(why: str) -> str {
     if why.contains("HTTP 403") { "molt isn't allowed to. Check that the namespace exists and is listed under “namespaces” in the values of the chart." }
-    else { "molt tries again every few seconds. Deployments it already knew stay listed as they were." }
+    else { "molt tries again every few seconds. Applications it already knew stay listed as they were." }
 }
 
 /// An image without its registry, which seldom tells two apart.

@@ -16,3 +16,20 @@ spec:
       port: 8080
       targetPort: ui
 {{- end }}
+{{- if (.Values.webhook | default dict).enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-webhook" .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: molt
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  ports:
+    - name: webhook
+      port: 8081
+      targetPort: webhook
+{{- end }}

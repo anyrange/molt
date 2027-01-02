@@ -1,7 +1,7 @@
 /// What the page shows. molt fills this in and sends it to the browser, so nothing secret belongs here.
 namespace molt.ui
 
-/// An image that a Deployment follows, with the digest behind its tag, or `""` when molt doesn't know it.
+/// An image that a workload follows, with the digest behind its tag, or `""` when molt doesn't know it.
 @derive(Eq, Show, web.Wire, std.Json)
 pub struct Tagged { pub image: str = "", pub digest: str = "" }
 
@@ -37,20 +37,21 @@ pub struct Container {
     pub restarts: u64 = 0
 }
 
-/// A ReplicaSet: what one change to the Deployment's pods created.
+/// A ReplicaSet, or the ControllerRevision of the other kinds: what one change to the workload's pods
+/// created.
 @derive(Eq, Show, web.Wire, std.Json)
 pub struct Rollout {
     pub set: str = ""
     pub revision: u64 = 0
     /// All times are in seconds since 1970.
     pub at: i64 = 0
-    /// Whether molt caused it, and not someone who changed the Deployment.
+    /// Whether molt caused it, and not someone who changed the workload.
     pub by_molt: bool = false
     pub images: Vec<Tagged> = []
     pub pods: Vec<Pod> = []
 }
 
-/// A Service that sends traffic to a Deployment's pods.
+/// A Service that sends traffic to a workload's pods.
 @derive(Eq, Show, web.Wire, std.Json)
 pub struct Service {
     pub name: str = ""
@@ -85,15 +86,23 @@ pub enum Health {
     Stopped
 }
 
-/// A Deployment that molt follows.
+/// A workload that molt follows.
 @derive(Eq, Show, web.Wire, std.Json)
 pub struct App {
     pub space: str = ""
+    /// `Deployment`, `StatefulSet` or `DaemonSet`.
+    pub kind: str = "Deployment"
     pub name: str = ""
+    /// As its annotation says it, such as `force`.
+    pub policy: str = ""
     pub images: Vec<Tagged> = []
     pub health: Health = .Ready
     pub ready: u64 = 0
     pub wanted: u64 = 0
+    /// How many pods keep an old revision, and will until someone does something.
+    pub held: u64 = 0
+    /// What can keep them: `OnDelete`, or `partition 2`, or `""`.
+    pub hold: str = ""
     /// When molt last asked the registry, or 0 if it hasn't yet.
     pub checked: i64 = 0
     /// Why molt can't update it, or `""`.
@@ -104,6 +113,9 @@ pub struct App {
     pub services: Vec<Service> = []
     pub entries: Vec<Entry> = []
 }
+
+/// Its name in addresses. Two kinds can share a name, and Kubernetes allows no `~` in one.
+pub fn App.id(a: App) -> str { if a.kind == "Deployment" { a.name.clone() } else { "${std.text.ascii_lower_str(a.kind)}~${a.name}" } }
 
 /// A namespace that molt can't read.
 @derive(Eq, Show, web.Wire, std.Json)

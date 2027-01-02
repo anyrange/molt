@@ -2,6 +2,8 @@
 {{- range required "Set namespaces to the ones molt should watch" .Values.namespaces }}
 {{- $names = append $names .name }}
 {{- end }}
+{{- /* An upgrade with --reuse-values from before 0.3.0 has no `webhook` at all. */}}
+{{- $webhook := .Values.webhook | default dict }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -59,10 +61,27 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.ui.existingSecret | default (printf "%s-login" .Release.Name) | quote }}
                   key: password
+            {{- end }}
+            {{- if $webhook.enabled }}
+            - name: MOLT_WEBHOOK_PORT
+              value: "8081"
+            - name: MOLT_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Set webhook.existingSecret to a secret with the key `token`" $webhook.existingSecret | quote }}
+                  key: token
+            {{- end }}
+          {{- if or .Values.ui.enabled $webhook.enabled }}
           ports:
+            {{- if .Values.ui.enabled }}
             - name: ui
               containerPort: 8080
             {{- end }}
+            {{- if $webhook.enabled }}
+            - name: webhook
+              containerPort: 8081
+            {{- end }}
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

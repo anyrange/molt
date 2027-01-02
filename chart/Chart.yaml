@@ -1,6 +1,6 @@
 apiVersion: v2
 name: molt
-description: Rolls out Deployments when the image behind their tag changes
+description: Rolls out Deployments, StatefulSets and DaemonSets when their images change
 type: application
 version: 0.2.0
 appVersion: 0.2.0

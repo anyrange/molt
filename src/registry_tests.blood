@@ -1,0 +1,34 @@
+namespace molt
+
+/// What a registry answers for a path, with a link to another one unless `next` is `""`.
+priv fn page(target: str, status: u16, body: str, next: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if !next.is_empty() { headers.append("Link", "<$next>; rel=\"next\"")? }
+    http.StubRoute.ok(.Get, .Target { target: target.clone() }, status, move headers, std.bytes.of_str(body))
+}
+
+priv fn tags_from(move routes: Vec<http.StubRoute>) -> Result<Vec<str>, Trouble> {
+    let out: Result<Vec<str>, Trouble> = .Err(trouble("nothing"))
+    let .Some(image) = Image.parse("r.io/o/a:1.0.0") else { return .Err(trouble("image")) }
+    provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }), Registry.Live } {
+        out = try Registry.tags(image, [])
+        // No link leads molt to another host.
+        for r in http.ClientStubCtrl.requests() { assert r.url.starts_with("https://r.io/v2/") }
+    }
+    out
+}
+
+test "tags come from all pages, or not at all" {
+    let first = "/v2/o/a/tags/list?n=1000"
+    let second = "/v2/o/a/tags/list?last=b&n=1000"
+    let got = tags_from([page(first, 200, r#"{"name":"o/a","tags":["a","b"]}"#, second)?, page(second, 200, r#"{"name":"o/a","tags":["c"]}"#, "")?])
+    assert got == .Ok(["a", "b", "c"])
+    assert tags_from([page(first, 200, r#"{"tags":["a"]}"#, "http://elsewhere.example$second")?, page(second, 200, r#"{"tags":null}"#, "")?]) == .Ok(["a"])
+    assert tags_from([page(first, 200, r#"{"tags":["a"]}"#, second)?, page(second, 500, "{}", "")?]) is .Err(_)
+    assert tags_from([page(first, 200, r#"{"tags":["a"]}"#, "tags/list")?]) is .Err(_)
+    assert tags_from([page(first, 200, "<html>", "")?]) is .Err(_)
+    assert tags_from([page(first, 404, "{}", "")?]) is .Err(_)
+    // In circles, of one page and of two.
+    assert tags_from([page(first, 200, r#"{"tags":["a"]}"#, first)?]) is .Err(_)
+    assert tags_from([page(first, 200, r#"{"tags":["a"]}"#, second)?, page(second, 200, r#"{"tags":["b"]}"#, first)?]) is .Err(_)
+}

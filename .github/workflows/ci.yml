@@ -19,13 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Test
-        # The default run tries only 8 random sequences, so the second one tries more.
+        # The default run tries only 8 random sequences, so the others try more.
         run: |
           buildah build --layers --target build-ui -t molt-build .
           podman run --rm molt-build sh -ec '
             blood check
             blood test
-            blood test -k "any sequence" --seeds 0:3000'
+            blood test -k "any sequence" --seeds 0:3000
+            blood test -k "versions only" --seeds 0:3000'
       - name: Build
         run: |
           label="org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
@@ -56,6 +57,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: helm lint chart --set 'namespaces[0].name=test'
       - run: helm lint chart --set 'namespaces[0].name=test' --set ui.enabled=true
+      - run: helm lint chart --set 'namespaces[0].name=test' --set webhook.enabled=true --set webhook.existingSecret=test
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true

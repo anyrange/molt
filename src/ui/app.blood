@@ -8,21 +8,22 @@ pub enum Route {
     /// The same list, with only one namespace.
     @web.Route("/apps/{space}")
     Space { space: str }
+    /// The name is an [[App.id]].
     @web.Route("/apps/{space}/{name}")
     One { space: str, name: str }
-    /// With the details of one part of it: a ReplicaSet or a pod by name, `details` for the Deployment
+    /// With the details of one part of it: a revision or a pod by name, `details` for the workload
     /// itself, or [[service_item]] or [[entry_item]].
     @web.Route("/apps/{space}/{name}/{item}")
     Item { space: str, name: str, item: str }
 }
 
-/// No other part has this name: they start with the Deployment's and have a hash.
+/// No other part has this name: they start with the workload's and have a hash or a number.
 priv const DETAILS: str = "details"
 /// Kubernetes allows no `~` in names.
 priv fn service_item(name: str) -> str { "service~$name" }
 priv fn entry_item(e: Entry) -> str { "${if e.kind == "Ingress" { "ingress" } else { "route" }}~${e.name}" }
 
-/// The page of the same Deployment without details, or none for the list.
+/// The page of the same workload without details, or none for the list.
 priv fn owner(r: Route) -> Option<Route> {
     match r {
         .All | .Space { .. } => .None
@@ -60,7 +61,7 @@ pub struct State {
     /// for the Back button.
     pub hidden: bool = false
     pub picks: Vec<Pick> = []
-    /// The same for the tree of the Deployment on the page.
+    /// The same for the tree of the workload on the page.
     pub parts: Vec<Pick> = []
     /// The namespace that the address picked, or `""`.
     pub linked: str = ""
@@ -241,11 +242,14 @@ pub fn title(route: Route) -> str {
     let about = match route {
         .All => "Applications"
         .Space { space } => space.clone()
-        .One { name, .. } => name.clone()
-        .Item { name, item, .. } => if item == DETAILS { name.clone() } else { "${item.replace("service~", "").replace("ingress~", "").replace("route~", "")} - $name" }
+        .One { name, .. } => plain(name)
+        .Item { name, item, .. } => if item == DETAILS { plain(name) } else { "${item.replace("service~", "").replace("ingress~", "").replace("route~", "")} - ${plain(name)}" }
     }
     "$about - Molt"
 }
+
+/// The name in an [[App.id]].
+priv fn plain(id: str) -> str { let parts = id.split("~"); parts[parts.len() - 1].clone() }
 
 /// What the browser calls. The names are blood-web's.
 @export("bw_call")

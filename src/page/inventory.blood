@@ -2,28 +2,34 @@
 namespace molt.page
 
 pub shareable service Inventory {
-    /// The Deployments of a namespace that have a policy annotation, with their rollouts and pods, and
-    /// what sends traffic to them.
+    /// The workloads of a namespace that have a policy annotation, with their rollouts and pods, and what
+    /// sends traffic to them.
     fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble }
 }
 
-pub layer Inventory.Live(move base: str, move token_path: str): Inventory needs { http.Client, std.sys.Fs } {
+pub layer Inventory.Live(move base: str, move token_path: str): Inventory needs { http.Client, std.sys.Clock, std.sys.Fs } {
     fn apps(space: str) -> Vec<molt.ui.App> fails { molt.Trouble } {
         // Owners first, so that a rollout that starts in between isn't missing its parent.
-        let deployments = molt.read<Listed<RunningDeployment>>(token_path, "$base/apis/apps/v1/namespaces/$space/deployments")?
+        let owners: Vec<(molt.Kind, Vec<Running>)> = []
+        for kind in molt.KINDS { owners.push((kind, molt.read<Listed<Running>>(token_path, "$base/apis/apps/v1/namespaces/$space/${kind.plural()}")?.items)) }
         let sets = molt.read<Listed<ReplicaSet>>(token_path, "$base/apis/apps/v1/namespaces/$space/replicasets")?
+        let revisions = molt.read<Listed<ControllerRevision>>(token_path, "$base/apis/apps/v1/namespaces/$space/controllerrevisions")?
         let pods = molt.read<Listed<PodItem>>(token_path, "$base/api/v1/namespaces/$space/pods")?
         let services = molt.read<Listed<ServiceItem>>(token_path, "$base/api/v1/namespaces/$space/services")?
         let ingresses = molt.read<Listed<IngressItem>>(token_path, "$base/apis/networking.k8s.io/v1/namespaces/$space/ingresses")?
         // Most clusters don't have the Gateway API.
         let routes = molt.find<Listed<HttpRoute>>(token_path, "$base/apis/gateway.networking.k8s.io/v1/namespaces/$space/httproutes")? ?? Listed<HttpRoute> {}
-        apps_of(deployments.items, sets.items, pods.items, Traffic { services: services.items, ingresses: ingresses.items, routes: routes.items })
+        apps_of(owners, Past { sets: sets.items, revisions: revisions.items, pods: pods.items }, now(), Traffic { services: services.items, ingresses: ingresses.items, routes: routes.items })
     }
 }
 
-/// The page shows this many rollouts of a Deployment. Kubernetes keeps 10 old ones by default.
+/// The page shows this many rollouts of a workload. Kubernetes keeps 10 old ones by default.
 priv const ROLLOUTS: u64 = 11
 priv const REVISION: str = "deployment.kubernetes.io/revision"
+/// On the pods of StatefulSets and DaemonSets.
+priv const POD_REVISION: str = "controller-revision-hash"
+/// How long a pod may take to become ready, as Kubernetes has it for Deployments.
+priv const PATIENCE: i64 = 600
 
 @derive(std.Json)
 priv struct Listed<T> { items: Vec<T> = [] }
@@ -38,6 +44,7 @@ priv struct Owned {
     creation_timestamp: str = ""
     deletion_timestamp: str = ""
     annotations: Map<str, str> = Map.new()
+    labels: Map<str, str> = Map.new()
     owner_references: Vec<Owner> = []
 }
 @derive(std.Json)
@@ -49,19 +56,37 @@ priv struct NotedPod { annotations: Map<str, str> = Map.new(), labels: Map<str, 
 priv struct NotedTemplate { metadata: NotedPod = NotedPod {}, spec: molt.PodSpec = molt.PodSpec {} }
 
 @derive(std.Json)
-priv struct RunningSpec { replicas: u64 = 1, template: NotedTemplate = NotedTemplate {} }
+@std.Json(rename_all: "camelCase")
+priv struct RunningSpec { replicas: u64 = 1, template: NotedTemplate = NotedTemplate {}, update_strategy: molt.UpdateStrategy = molt.UpdateStrategy {} }
+/// What all kinds say. Those of a DaemonSet have names of their own.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct RunningStatus { observed_generation: i64 = 0, replicas: u64 = 0, updated_replicas: u64 = 0, ready_replicas: u64 = 0, conditions: Vec<Condition> = [] }
+priv struct RunningStatus {
+    observed_generation: i64 = 0
+    replicas: u64 = 0
+    updated_replicas: u64 = 0
+    ready_replicas: u64 = 0
+    conditions: Vec<Condition> = []
+    desired_number_scheduled: u64 = 0
+    current_number_scheduled: u64 = 0
+    updated_number_scheduled: u64 = 0
+    number_ready: u64 = 0
+}
 @derive(std.Json)
 priv struct Condition { reason: str = "", message: str = "" }
 @derive(std.Json)
-priv struct RunningDeployment { metadata: Owned = Owned {}, spec: RunningSpec = RunningSpec {}, status: RunningStatus = RunningStatus {} }
+priv struct Running { metadata: Owned = Owned {}, spec: RunningSpec = RunningSpec {}, status: RunningStatus = RunningStatus {} }
 
 @derive(std.Json)
 priv struct ReplicaSetSpec { template: NotedTemplate = NotedTemplate {} }
 @derive(std.Json)
 priv struct ReplicaSet { metadata: Owned = Owned {}, spec: ReplicaSetSpec = ReplicaSetSpec {} }
+
+/// What a StatefulSet or DaemonSet has instead of ReplicaSets.
+@derive(std.Json)
+priv struct ControllerRevision { metadata: Owned = Owned {}, revision: u64 = 0, data: RevisionData = RevisionData {} }
+@derive(std.Json)
+priv struct RevisionData { spec: ReplicaSetSpec = ReplicaSetSpec {} }
 
 @derive(std.Json)
 priv struct Reason { reason: str = "" }
@@ -121,28 +146,58 @@ priv struct HttpRoute { metadata: Owned = Owned {}, spec: RouteSpec = RouteSpec 
 /// What can lead to the pods of a namespace.
 priv struct Traffic { services: Vec<ServiceItem> = [], ingresses: Vec<IngressItem> = [], routes: Vec<HttpRoute> = [] }
 
-priv fn apps_of(deployments: Vec<RunningDeployment>, sets: Vec<ReplicaSet>, pods: Vec<PodItem>, traffic: Traffic) -> Vec<molt.ui.App> {
+/// What the workloads of a namespace left behind and have now.
+priv struct Past { sets: Vec<ReplicaSet> = [], revisions: Vec<ControllerRevision> = [], pods: Vec<PodItem> = [] }
+
+priv fn apps_of(owners: Vec<(molt.Kind, Vec<Running>)>, past: Past, now: i64, traffic: Traffic) -> Vec<molt.ui.App> {
     let out: Vec<molt.ui.App> = []
-    for d in deployments {
-        if !d.metadata.annotations.contains(molt.POLICY) { continue }
-        let saved = d.metadata.annotations.lookup(molt.DEPLOYED) ?? ""
-        let images = tagged(d.spec.template.spec, saved)
-        let rollouts = rollouts_of(d, [s.clone() for s in sets if owns(d.metadata, s.metadata)], images, pods)
-        let services = services_of(d.spec.template.metadata.labels, traffic.services)
-        let entries = entries_of(d.metadata.r#namespace, [s.name.clone() for s in services], traffic)
+    for pair in owners { for w in pair.1 {
+        let .Some(policy) = w.metadata.annotations.lookup(molt.POLICY) else { continue }
+        let saved = w.metadata.annotations.lookup(molt.DEPLOYED) ?? ""
+        let images = tagged(policy, w.spec.template.spec, saved)
+        let rollouts = rollouts_of(policy, turns_of(pair.0, w, past), images)
+        let services = services_of(w.spec.template.metadata.labels, traffic.services)
+        let entries = entries_of(w.metadata.r#namespace, [s.name.clone() for s in services], traffic)
+        let pods = counted(pair.0, w)
         out.push(molt.ui.App {
-            space: d.metadata.r#namespace.clone()
-            name: d.metadata.name.clone()
+            space: w.metadata.r#namespace.clone()
+            kind: pair.0.name()
+            name: w.metadata.name.clone()
+            policy
             images
-            health: health_of(d, rollouts)
-            ready: d.status.ready_replicas
-            wanted: d.spec.replicas
+            health: health_of(pair.0, w, pods, rollouts, now)
+            ready: pods.ready
+            wanted: pods.wanted
+            held: pods.held
+            hold: if pair.0 == .Deployment { "" } else { molt.holds(w.spec.update_strategy) }
             rollouts
             services
             entries
         })
-    }
-    out.sort_by({ (a: molt.ui.App, b: molt.ui.App) -> Ordering => a.name.cmp(b.name) })
+    } }
+    out.sort_by({ (a: molt.ui.App, b: molt.ui.App) -> Ordering => a.id().cmp(b.id()) })
+    out
+}
+
+/// The pods of a workload, in numbers.
+@derive(Copy, Eq, Show)
+priv struct Counted {
+    wanted: u64
+    all: u64
+    updated: u64
+    ready: u64
+    /// Old ones that stay, because of `OnDelete` or a partition.
+    held: u64 = 0
+}
+
+priv fn counted(kind: molt.Kind, w: Running) -> Counted {
+    let s = w.status
+    let out = if kind == .DaemonSet { Counted { wanted: s.desired_number_scheduled, all: s.current_number_scheduled, updated: s.updated_number_scheduled, ready: s.number_ready } }
+        else { Counted { wanted: w.spec.replicas, all: s.replicas, updated: s.updated_replicas, ready: s.ready_replicas } }
+    if kind == .Deployment { return out }
+    let strategy = w.spec.update_strategy
+    let most = if strategy.r#type == "OnDelete" { out.wanted } else { std.num.min(strategy.kept(), out.wanted) }
+    out.held = std.num.min(out.all - std.num.min(out.updated, out.all), most)
     out
 }
 
@@ -190,36 +245,58 @@ priv fn owns(owner: Owned, child: Owned) -> bool {
 }
 
 /// The images that molt follows, with their digests as an annotation has them.
-priv fn tagged(pod: molt.PodSpec, saved: str) -> Vec<molt.ui.Tagged> {
+priv fn tagged(policy: str, pod: molt.PodSpec, saved: str) -> Vec<molt.ui.Tagged> {
     let digests = molt.saved_digests(saved)
-    [molt.ui.Tagged { image: image.clone(), digest: digests.lookup(image) ?? "" } for image in molt.followed(pod)]
+    // With a policy that molt doesn't know, it follows nothing.
+    let .Some(policy) = molt.Policy.parse(policy) else { return [] }
+    [molt.ui.Tagged { image: image.clone(), digest: digests.lookup(image) ?? "" } for image in molt.followed(policy, pod.slots())]
 }
+
+/// One description of a workload's pods, and the pods made from it.
+priv struct Turn { name: str, revision: u64, made: i64, template: NotedTemplate, pods: Vec<molt.ui.Pod>, last: bool = false }
+
+/// Oldest first.
+priv fn turns_of(kind: molt.Kind, w: Running, past: Past) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    if kind == .Deployment {
+        for s in past.sets {
+            if !owns(w.metadata, s.metadata) { continue }
+            let pods = [pod_of(p) for p in past.pods if owns(s.metadata, p.metadata)]
+            out.push(Turn { name: s.metadata.name.clone(), revision: revision(s.metadata), made: seconds(s.metadata.creation_timestamp), template: s.spec.template.clone(), pods, last: revision(s.metadata) == revision(w.metadata) })
+        }
+    }
+    else {
+        for r in past.revisions {
+            if !owns(w.metadata, r.metadata) { continue }
+            // The label of a StatefulSet's pod is the whole name, and that of a DaemonSet's only its end.
+            let pods = [pod_of(p) for p in past.pods if owns(w.metadata, p.metadata) && made_from(w.metadata.name, r.metadata.name, p.metadata.labels.lookup(POD_REVISION) ?? "")]
+            out.push(Turn { name: r.metadata.name.clone(), revision: r.revision, made: seconds(r.metadata.creation_timestamp), template: r.data.spec.template.clone(), pods })
+        }
+    }
+    out.sort_by({ (a: Turn, b: Turn) -> Ordering => a.revision.cmp(b.revision) })
+    // Going back to an old revision gives it the highest number.
+    if kind != .Deployment && !out.is_empty() { let end = out.len() - 1; out[end].last = true }
+    for t in mut out { t.pods.sort_by({ (a: molt.ui.Pod, b: molt.ui.Pod) -> Ordering => a.name.cmp(b.name) }) }
+    out
+}
+
+priv fn made_from(owner: str, revision: str, label: str) -> bool { !label.is_empty() && (label == revision || "$owner-$label" == revision) }
 
 /// Newest first. A ReplicaSet copies the annotations of the Deployment's pods, so one that someone
 /// else caused still has the time of molt's last rollout. Only a later time than in all earlier
 /// revisions is molt's doing.
-priv fn rollouts_of(d: RunningDeployment, move sets: Vec<ReplicaSet>, now: Vec<molt.ui.Tagged>, pods: Vec<PodItem>) -> Vec<molt.ui.Rollout> {
-    sets.sort_by({ (a: ReplicaSet, b: ReplicaSet) -> Ordering => revision(a.metadata).cmp(revision(b.metadata)) })
+priv fn rollouts_of(policy: str, turns: Vec<Turn>, now: Vec<molt.ui.Tagged>) -> Vec<molt.ui.Rollout> {
     let out: Vec<molt.ui.Rollout> = []
     let last: i64 = 0
-    for s in sets {
-        let notes = s.spec.template.metadata.annotations
+    for t in turns {
+        let notes = t.template.metadata.annotations
         let restarted = seconds(notes.lookup(molt.RESTARTED) ?? "")
         let by_molt = restarted > last
         last = std.num.max(last, restarted)
         // The digests in a copied annotation can be older than what the pods really run.
-        let images = tagged(s.spec.template.spec, if by_molt { notes.lookup(molt.DEPLOYED) ?? "" } else { "" })
-        if revision(s.metadata) == revision(d.metadata) { images = now.clone() }
-        let mine = [pod_of(p) for p in pods if owns(s.metadata, p.metadata)]
-        mine.sort_by({ (a: molt.ui.Pod, b: molt.ui.Pod) -> Ordering => a.name.cmp(b.name) })
-        out.push(molt.ui.Rollout {
-            set: s.metadata.name.clone()
-            revision: revision(s.metadata)
-            at: if by_molt { restarted } else { seconds(s.metadata.creation_timestamp) }
-            by_molt
-            images
-            pods: mine
-        })
+        let images = tagged(policy, t.template.spec, if by_molt { notes.lookup(molt.DEPLOYED) ?? "" } else { "" })
+        if t.last { images = now.clone() }
+        out.push(molt.ui.Rollout { set: t.name.clone(), revision: t.revision, at: if by_molt { restarted } else { t.made }, by_molt, images, pods: t.pods.clone() })
     }
     out.reverse()
     out.truncate(ROLLOUTS)
@@ -274,17 +351,24 @@ priv fn stuck(c: ContainerStatus) -> Option<str> {
     .None
 }
 
-priv fn health_of(d: RunningDeployment, rollouts: Vec<molt.ui.Rollout>) -> molt.ui.Health {
-    let s = d.status
-    if d.spec.replicas == 0 { return .Stopped }
-    // Kubernetes says this once all pods of a rollout have been ready, and until the next one.
+priv fn health_of(kind: molt.Kind, w: Running, pods: Counted, rollouts: Vec<molt.ui.Rollout>, now: i64) -> molt.ui.Health {
+    let seen = w.status.observed_generation >= w.metadata.generation
+    // A DaemonSet wants none before Kubernetes has looked at it.
+    if pods.wanted == 0 && (seen || kind != .DaemonSet) { return .Stopped }
+    // Kubernetes says this once all pods of a rollout have been ready, and until the next one. Only
+    // Deployments have it.
     let arrived = false
-    for c in s.conditions {
+    for c in w.status.conditions {
         if c.reason == "ProgressDeadlineExceeded" { return .Failing }
         if c.reason == "NewReplicaSetAvailable" { arrived = true }
     }
-    for r in rollouts { for p in r.pods { if p.broken() { return .Failing } } }
-    if s.observed_generation < d.metadata.generation || s.updated_replicas < d.spec.replicas || s.replicas > s.updated_replicas { return .Rolling }
-    if s.ready_replicas < d.spec.replicas { return if arrived { .Failing } else { .Rolling } }
+    for r in rollouts {
+        for p in r.pods {
+            if p.broken() { return .Failing }
+            if kind != .Deployment && !p.ready && now - p.at > PATIENCE { return .Failing }
+        }
+    }
+    if !seen || pods.updated + pods.held < pods.wanted || pods.all > pods.updated + pods.held { return .Rolling }
+    if pods.ready < pods.wanted { return if arrived { .Failing } else { .Rolling } }
     .Ready
 }

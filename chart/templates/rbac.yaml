@@ -7,11 +7,11 @@ metadata:
   namespace: {{ .name | quote }}
 rules:
   - apiGroups: [apps]
-    resources: [deployments]
+    resources: [deployments, statefulsets, daemonsets]
     verbs: [list, patch]
   {{- if $.Values.ui.enabled }}
   - apiGroups: [apps]
-    resources: [replicasets]
+    resources: [replicasets, controllerrevisions]
     verbs: [list]
   - apiGroups: [""]
     resources: [pods, services]
